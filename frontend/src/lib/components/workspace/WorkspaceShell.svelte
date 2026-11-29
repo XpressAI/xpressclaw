@@ -43,12 +43,13 @@
 	import SidebarTasks from './SidebarTasks.svelte';
 	import SidebarAutomations from './SidebarAutomations.svelte';
 	import SidebarProjects from './SidebarProjects.svelte';
+	import DesktopTitlebar from '../DesktopTitlebar.svelte';
 	import WorkspaceStatusBar from './WorkspaceStatusBar.svelte';
 	import WorkspacePane from './WorkspacePane.svelte';
 	import WorkspaceCanvas from '$lib/components/canvas/WorkspaceCanvas.svelte';
 	import type { WorkspaceViewMode } from '$lib/canvas';
 
-	let { children }: { children: Snippet } = $props();
+	let { children, desktopTitlebar = false }: { children: Snippet; desktopTitlebar?: boolean } = $props();
 	type WorkspaceContextMenu =
 		| { kind: 'project'; agent: Agent; x: number; y: number }
 		| { kind: 'tab'; paneId: string; tab: WorkspaceTab; x: number; y: number };
@@ -1447,6 +1448,9 @@
 </script>
 
 <div use:workspaceViewport={updateViewport} data-workspace-shell data-foldable={foldable || undefined} class="workspace-shell flex h-[100dvh] min-w-0 flex-col overflow-hidden pt-[env(safe-area-inset-top)] lg:pb-[env(safe-area-inset-bottom)] pl-[env(safe-area-inset-left)] pr-[env(safe-area-inset-right)]">
+	{#if desktopTitlebar}
+		<div class="flex shrink-0 border-b border-border bg-background px-2 {sidebarCollapsed || foldable ? '' : 'lg:hidden'}"><DesktopTitlebar /></div>
+	{/if}
 	<div class="flex min-h-0 flex-1 min-w-0 overflow-hidden">
 	<aside data-workspace-sidebar class="hidden shrink-0 flex-col border-r border-border/60 transition-[width] duration-200 lg:flex {sidebarCollapsed ? 'w-14' : 'w-64'}" style="background: hsl(var(--sidebar))">
 		<div class="flex h-11 shrink-0 items-center {sidebarCollapsed ? 'justify-center' : 'gap-2 px-3'}">
@@ -1454,7 +1458,9 @@
 				<img src="/icon-32.png" alt="" class="h-5 w-5 rounded" />
 				{#if !sidebarCollapsed}<span class="min-w-0 flex-1 truncate text-xs font-semibold text-muted-foreground">xpressclaw</span>{/if}
 			</a>
-			{#if !sidebarCollapsed}<span class="min-w-0 flex-1"></span>{/if}
+			{#if !sidebarCollapsed}
+				{#if desktopTitlebar}<DesktopTitlebar />{:else}<span class="min-w-0 flex-1"></span>{/if}
+			{/if}
 			<button type="button" onclick={() => { sidebarCollapsed = !sidebarCollapsed; persistWorkspace(); }} class="flex h-7 w-7 items-center justify-center rounded-md text-muted-foreground hover:bg-accent/50 hover:text-foreground" title={sidebarCollapsed ? 'Expand sidebar' : 'Collapse sidebar'} aria-label={sidebarCollapsed ? 'Expand sidebar' : 'Collapse sidebar'}>
 				<svg class="h-3.5 w-3.5 {sidebarCollapsed ? 'rotate-180' : ''}" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M15.75 19.5 8.25 12l7.5-7.5" /></svg>
 			</button>

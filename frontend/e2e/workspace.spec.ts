@@ -6126,6 +6126,7 @@ test('Harness discovery links use the identity-checked opener for remote Desktop
 			__TAURI_INTERNALS__: { invoke: (command: string, args: Record<string, unknown>) => Promise<unknown> };
 		}).__TAURI_INTERNALS__ = {
 			invoke: async (command: string, args: Record<string, unknown>) => {
+				if (command === 'desktop_window_action') return true;
 				if (command === 'get_active_instance_profile') {
 					return { identity_status: 'matched', navigation_status: 'ready', local: false };
 				}

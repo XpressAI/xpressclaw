@@ -42,6 +42,42 @@ pub async fn open_external_url(
     open::that(url.as_str()).map_err(|e| e.to_string())
 }
 
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum WindowAction {
+    EnableTitlebar,
+    Drag,
+    Minimize,
+    ToggleMaximize,
+    Close,
+}
+
+/// Controls only the calling window, including while its login page is visible.
+#[tauri::command]
+pub async fn desktop_window_action(
+    webview: tauri::WebviewWindow,
+    state: tauri::State<'_, ProfileState>,
+    action: WindowAction,
+) -> Result<bool, String> {
+    crate::profiles::verify_active_profile_origin(&state, &webview)?;
+    match action {
+        WindowAction::EnableTitlebar if !cfg!(target_os = "linux") => return Ok(false),
+        WindowAction::EnableTitlebar => webview.set_decorations(false),
+        WindowAction::Drag => webview.start_dragging(),
+        WindowAction::Minimize => webview.minimize(),
+        WindowAction::ToggleMaximize => {
+            if webview.is_maximized().map_err(|error| error.to_string())? {
+                webview.unmaximize()
+            } else {
+                webview.maximize()
+            }
+        }
+        WindowAction::Close => webview.close(),
+    }
+    .map_err(|error| error.to_string())?;
+    Ok(true)
+}
+
 fn external_http_url(url: &str) -> Result<reqwest::Url, String> {
     let url = reqwest::Url::parse(url).map_err(|_| "Invalid external URL".to_string())?;
     if !matches!(url.scheme(), "http" | "https") || url.host_str().is_none() {
