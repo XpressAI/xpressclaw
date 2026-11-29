@@ -1160,8 +1160,7 @@ async fn execute_conversation_turn_once(
             },
         )
         .await;
-    record_disconnected_container_exit(&docker, &live.container_id, &live.process, &mut result)
-        .await;
+    record_container_exit_on_failure(&docker, &live.container_id, &mut result).await;
     if let Err(error) =
         DashboardManager::new(db.clone()).record_git_snapshot("conversation_turn", &turn.id, true)
     {
@@ -2024,7 +2023,7 @@ async fn execute_item_once(runtime: NativeAttemptRuntime, item: QueueItem) -> Re
         ),
     )
     .await;
-    record_disconnected_container_exit(&docker, &live.container_id, &live.process, &mut turn).await;
+    record_container_exit_on_failure(&docker, &live.container_id, &mut turn).await;
     if capture_task_dashboard_metrics {
         if let Err(error) =
             DashboardManager::new(db.clone()).record_git_snapshot("attempt", attempt_id, true)
@@ -2139,18 +2138,16 @@ async fn execute_item_once(runtime: NativeAttemptRuntime, item: QueueItem) -> Re
     Ok(TurnOutcome::Finished)
 }
 
-async fn record_disconnected_container_exit(
+async fn record_container_exit_on_failure(
     docker: &DockerManager,
     container_id: &str,
-    process: &AcpProcess,
     result: &mut Result<AcpTurnResult>,
 ) {
     let Err(Error::Backend(message)) = result else {
         return;
     };
-    if process.is_alive() {
-        return;
-    }
+    // The request error can reach the worker before the ACP actor observes EOF.
+    // The bounded engine probe also covers that ordering.
     if let Some(detail) = docker.container_exit_detail(container_id).await {
         *message = format!("{detail}.\n\n{message}");
     }
@@ -5214,12 +5211,19 @@ mod tests {
     #[tokio::test]
     #[ignore = "requires a memory-capable Docker/Podman engine and XPRESSCLAW_RETENTION_TEST_IMAGE"]
     async fn memory_killed_runner_reports_its_limit_in_the_task() {
-        use crate::tasks::board::CreateTask;
-        use futures_util::FutureExt;
-
         let Ok(image) = std::env::var("XPRESSCLAW_RETENTION_TEST_IMAGE") else {
             return;
         };
+        for error_before_exit in [false, true] {
+            check_memory_killed_runner(&image, error_before_exit).await;
+        }
+    }
+
+    async fn check_memory_killed_runner(image: &str, error_before_exit: bool) {
+        use crate::tasks::board::CreateTask;
+        use bollard::container::KillContainerOptions;
+        use futures_util::FutureExt;
+
         let docker =
             DockerManager::connect_for_installation(&format!("oom-test-{}", uuid::Uuid::new_v4()))
                 .await
@@ -5238,13 +5242,21 @@ mod tests {
         let item = queue.claim("agent").unwrap().unwrap();
         let attempt_id = item.attempt_id.as_deref().unwrap();
         let script = r#"
-            const blocks = [];
+            function exhaustMemory() {
+                const blocks = [];
+                for (let i = 0; i < 64; i++) blocks.push(Buffer.alloc(4 * 1024 * 1024, 1));
+                process.exit(1); // A runner without enforced limits must fail the test.
+            }
+            process.on('SIGUSR2', exhaustMemory);
             require('readline').createInterface({input:process.stdin}).on('line', line => {
-                const {id, method} = JSON.parse(line);
+                const {id, method, params} = JSON.parse(line);
                 if (method === 'session/prompt') {
                     console.error('Unexpected case: {"type":"system","subtype":"permission_check_status","status":"done"}');
-                    for (let i = 0; i < 64; i++) blocks.push(Buffer.alloc(4 * 1024 * 1024, 1));
-                    process.exit(1); // A runner without enforced limits must fail the test.
+                    if (params.prompt[0].text === 'error first') {
+                        console.log(JSON.stringify({jsonrpc:'2.0', id, error:{code:-32603, message:'worker disconnected'}}));
+                        return;
+                    }
+                    exhaustMemory();
                 }
                 const result = method === 'initialize'
                     ? {protocolVersion:1, agentCapabilities:{}, authMethods:[]}
@@ -5253,7 +5265,7 @@ mod tests {
             });
         "#;
         let spec = ContainerSpec {
-            image,
+            image: image.to_owned(),
             memory_limit: Some(96 * 1024 * 1024),
             expose_port: None,
             cmd: Some(vec!["node".into(), "-e".into(), script.into()]),
@@ -5275,19 +5287,26 @@ mod tests {
                 ),
                 AcpSessionStart::New,
                 Path::new("/workspace"),
-                "Run",
+                if error_before_exit { "error first" } else { "Run" },
                 AcpTurnOptions::default(),
             );
             let mut result = tokio::time::timeout(Duration::from_secs(45), turn)
                 .await
                 .expect("the killed process must release the turn");
-            record_disconnected_container_exit(
-                &docker,
-                &live.container_id,
-                &live.process,
-                &mut result,
-            )
-            .await;
+            let diagnostic = record_container_exit_on_failure(&docker, &live.container_id, &mut result);
+            if error_before_exit {
+                // Deliver the request error while the actor still accepts commands,
+                // then let the container die while the worker checks the failure.
+                assert!(live.process.is_alive());
+                let ((), signal) = tokio::join!(
+                    biased;
+                    diagnostic,
+                    docker.client().kill_container(&live.container_id, Some(KillContainerOptions { signal: "SIGUSR2" })),
+                );
+                signal.unwrap();
+            } else {
+                diagnostic.await;
+            }
             let error = result.unwrap_err().to_string();
             fail_item(&db, &item, &error, &Arc::new(ConversationEventBus::new())).unwrap();
             let attempt = SessionManager::new(db.clone())
