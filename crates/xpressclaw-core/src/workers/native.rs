@@ -59,7 +59,7 @@ use crate::visualizations::{
 };
 use crate::workers::acp::{
     AcpElicitationBroker, AcpEventRecorder, AcpProcess, AcpSessionStart, AcpTurnControlBroker,
-    AcpTurnOptions, AcpTurnRuntime, DispatchPermit, RetryCapacity,
+    AcpTurnOptions, AcpTurnResult, AcpTurnRuntime, DispatchPermit, RetryCapacity,
 };
 use crate::workers::github;
 use crate::workers::presentations::{
@@ -497,18 +497,25 @@ impl ProjectAcpProcesses {
         Ok(started)
     }
 
-    async fn invalidate(&self, agent_id: &str, process: &AcpProcess) -> bool {
+    async fn stop_if_current(
+        &self,
+        docker: &DockerManager,
+        agent_id: &str,
+        process: &AcpProcess,
+    ) -> Result<()> {
         let slot = self.slot(agent_id);
         let mut entry = slot.lock().await;
         if entry
             .as_ref()
             .is_some_and(|current| current.process.same_process(process))
         {
+            // get_or_start can install a new process in this same container.
+            // Keep the slot locked until the old process's stop request finishes.
+            let result = docker.stop_preserving(agent_id).await;
             entry.take();
-            true
-        } else {
-            false
+            result?;
         }
+        Ok(())
     }
 
     async fn retire_agent(&self, agent_id: &str) -> bool {
@@ -1134,7 +1141,7 @@ async fn execute_conversation_turn_once(
     ) {
         warn!(%error, turn_id = turn.id, "failed to capture conversation Git baseline");
     }
-    let result = live
+    let mut result = live
         .process
         .run_turn(
             AcpTurnRuntime::for_conversation(recorder, elicitation_broker, turn_controls.clone())
@@ -1152,6 +1159,8 @@ async fn execute_conversation_turn_once(
                 image_attachments: prompt.attachments,
             },
         )
+        .await;
+    record_disconnected_container_exit(&docker, &live.container_id, &live.process, &mut result)
         .await;
     if let Err(error) =
         DashboardManager::new(db.clone()).record_git_snapshot("conversation_turn", &turn.id, true)
@@ -1838,8 +1847,9 @@ async fn execute_item_once(runtime: NativeAttemptRuntime, item: QueueItem) -> Re
     };
     docker.restore_forwards(&db, workload_id).await;
     if let Err(error) = sessions.set_container(attempt_id, &live.container_id) {
-        processes.invalidate(workload_id, &live.process).await;
-        let _ = docker.stop_preserving(workload_id).await;
+        let _ = processes
+            .stop_if_current(&docker, workload_id, &live.process)
+            .await;
         return Err(error);
     }
     let running = match sessions.transition_attempt(
@@ -1855,16 +1865,22 @@ async fn execute_item_once(runtime: NativeAttemptRuntime, item: QueueItem) -> Re
     ) {
         Ok(running) => running,
         Err(error) => {
-            processes.invalidate(workload_id, &live.process).await;
-            if docker.stop_preserving(workload_id).await.is_ok() {
+            if processes
+                .stop_if_current(&docker, workload_id, &live.process)
+                .await
+                .is_ok()
+            {
                 let _ = sessions.clear_container(attempt_id);
             }
             return Err(error);
         }
     };
     if attempt_is_terminal(&running.status) {
-        processes.invalidate(workload_id, &live.process).await;
-        if docker.stop_preserving(workload_id).await.is_ok() {
+        if processes
+            .stop_if_current(&docker, workload_id, &live.process)
+            .await
+            .is_ok()
+        {
             let _ = sessions.clear_container(attempt_id);
         }
         let current = sessions.get_attempt(attempt_id)?;
@@ -1984,7 +2000,7 @@ async fn execute_item_once(runtime: NativeAttemptRuntime, item: QueueItem) -> Re
         docker.container_files(workload_id, request)
     })
     .await?;
-    let turn = crate::tasks::directories::track(
+    let mut turn = crate::tasks::directories::track(
         &db,
         &docker,
         &item.task_id,
@@ -2008,6 +2024,7 @@ async fn execute_item_once(runtime: NativeAttemptRuntime, item: QueueItem) -> Re
         ),
     )
     .await;
+    record_disconnected_container_exit(&docker, &live.container_id, &live.process, &mut turn).await;
     if capture_task_dashboard_metrics {
         if let Err(error) =
             DashboardManager::new(db.clone()).record_git_snapshot("attempt", attempt_id, true)
@@ -2015,11 +2032,10 @@ async fn execute_item_once(runtime: NativeAttemptRuntime, item: QueueItem) -> Re
             warn!(%error, attempt_id, "failed to finalize task Git metrics");
         }
     }
-    if turn.is_err()
-        && !live.process.is_alive()
-        && processes.invalidate(workload_id, &live.process).await
-    {
-        docker.stop_preserving(workload_id).await?;
+    if turn.is_err() && !live.process.is_alive() {
+        processes
+            .stop_if_current(&docker, workload_id, &live.process)
+            .await?;
     }
     sessions.clear_container(attempt_id)?;
     let current = sessions.get_attempt(attempt_id)?;
@@ -2121,6 +2137,23 @@ async fn execute_item_once(runtime: NativeAttemptRuntime, item: QueueItem) -> Re
         },
     );
     Ok(TurnOutcome::Finished)
+}
+
+async fn record_disconnected_container_exit(
+    docker: &DockerManager,
+    container_id: &str,
+    process: &AcpProcess,
+    result: &mut Result<AcpTurnResult>,
+) {
+    let Err(Error::Backend(message)) = result else {
+        return;
+    };
+    if process.is_alive() {
+        return;
+    }
+    if let Some(detail) = docker.container_exit_detail(container_id).await {
+        *message = format!("{detail}.\n\n{message}");
+    }
 }
 
 fn attempt_is_terminal(status: &str) -> bool {
@@ -5178,6 +5211,108 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    #[ignore = "requires a memory-capable Docker/Podman engine and XPRESSCLAW_RETENTION_TEST_IMAGE"]
+    async fn memory_killed_runner_reports_its_limit_in_the_task() {
+        use crate::tasks::board::CreateTask;
+        use futures_util::FutureExt;
+
+        let Ok(image) = std::env::var("XPRESSCLAW_RETENTION_TEST_IMAGE") else {
+            return;
+        };
+        let docker =
+            DockerManager::connect_for_installation(&format!("oom-test-{}", uuid::Uuid::new_v4()))
+                .await
+                .unwrap();
+        let db = Arc::new(Database::open_memory().unwrap());
+        add_test_agent(&db, "agent");
+        let task = TaskBoard::new(db.clone())
+            .create(&CreateTask {
+                title: "Memory ceiling".into(),
+                agent_id: Some("agent".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        let queue = TaskQueue::new(db.clone());
+        queue.enqueue(&task.id, "agent").unwrap();
+        let item = queue.claim("agent").unwrap().unwrap();
+        let attempt_id = item.attempt_id.as_deref().unwrap();
+        let script = r#"
+            const blocks = [];
+            require('readline').createInterface({input:process.stdin}).on('line', line => {
+                const {id, method} = JSON.parse(line);
+                if (method === 'session/prompt') {
+                    console.error('Unexpected case: {"type":"system","subtype":"permission_check_status","status":"done"}');
+                    for (let i = 0; i < 64; i++) blocks.push(Buffer.alloc(4 * 1024 * 1024, 1));
+                    process.exit(1); // A runner without enforced limits must fail the test.
+                }
+                const result = method === 'initialize'
+                    ? {protocolVersion:1, agentCapabilities:{}, authMethods:[]}
+                    : {sessionId:'oom-session'};
+                console.log(JSON.stringify({jsonrpc:'2.0', id, result}));
+            });
+        "#;
+        let spec = ContainerSpec {
+            image,
+            memory_limit: Some(96 * 1024 * 1024),
+            expose_port: None,
+            cmd: Some(vec!["node".into(), "-e".into(), script.into()]),
+            ..Default::default()
+        };
+        let check = std::panic::AssertUnwindSafe(async {
+            let processes = ProjectAcpProcesses::default();
+            let live = processes
+                .get_or_start(&docker, "agent", &spec, "claude")
+                .await
+                .unwrap();
+            let controls = Arc::new(AcpTurnControlBroker::new());
+            controls.begin_attempt(attempt_id);
+            let turn = live.process.run_turn(
+                AcpTurnRuntime::new(
+                    AcpEventRecorder::new(db.clone(), "agent", attempt_id, &task.id, "claude"),
+                    Arc::new(AcpElicitationBroker::new()),
+                    controls,
+                ),
+                AcpSessionStart::New,
+                Path::new("/workspace"),
+                "Run",
+                AcpTurnOptions::default(),
+            );
+            let mut result = tokio::time::timeout(Duration::from_secs(45), turn)
+                .await
+                .expect("the killed process must release the turn");
+            record_disconnected_container_exit(
+                &docker,
+                &live.container_id,
+                &live.process,
+                &mut result,
+            )
+            .await;
+            let error = result.unwrap_err().to_string();
+            fail_item(&db, &item, &error, &Arc::new(ConversationEventBus::new())).unwrap();
+            let attempt = SessionManager::new(db.clone())
+                .get_attempt(attempt_id)
+                .unwrap();
+            let message = attempt.error_message.unwrap();
+            assert!(
+                message.contains("ran out of memory and was killed"),
+                "{message}"
+            );
+            assert!(message.contains("96 MiB"), "{message}");
+            assert!(!message.contains("permission_check_status"), "{message}");
+            let messages = TaskConversation::new(db.clone())
+                .get_messages(&task.id)
+                .unwrap();
+            assert!(messages.last().unwrap().content.contains(&message));
+        })
+        .catch_unwind()
+        .await;
+        docker.remove_owned_workload("agent").await.unwrap();
+        if let Err(panic) = check {
+            std::panic::resume_unwind(panic);
+        }
+    }
+
     /// Exercise the worker's actual image-update path with a live ACP process
     /// and an unlabelled agent-created container sharing its network namespace.
     #[tokio::test]
@@ -5235,6 +5370,9 @@ mod tests {
             docker.stop_preserving("agent").await.unwrap();
             let recovered = processes.get_or_start(&docker, "agent", &updated, "codex").await.unwrap();
             assert_eq!(recovered.container_id, parent_id);
+            assert!(!recovered.process.same_process(&parent.process));
+            processes.stop_if_current(&docker, "agent", &parent.process).await.unwrap();
+            assert!(docker.is_container_running(&recovered.container_id).await, "late cleanup stopped the replacement process");
             assert_eq!(exec_text(&docker, "console.log(require('fs').readFileSync('/tmp/package-installed-later','utf8'))").await.trim(), "installed");
         }).catch_unwind().await;
         let _ = engine

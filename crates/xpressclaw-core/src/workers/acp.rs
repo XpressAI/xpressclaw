@@ -1811,10 +1811,11 @@ async fn serve_process(
                                 json!({ "runner": recorder.runner }),
                             );
                         }
+                        let turn_stderr = failure_stderr(&recorder.runner, &turn_stderr);
                         let detail = if turn_stderr.trim().is_empty() {
                             error.to_string()
                         } else {
-                            format!("{error}: {}", turn_stderr.trim())
+                            format!("{error}\nRunner stderr:\n{}", turn_stderr.trim())
                         };
                         let _ = response
                             .send(Err(Error::Backend(format!("ACP turn failed: {detail}"))));
@@ -2888,6 +2889,28 @@ fn truncate_chars(value: &str, max: usize) -> String {
     }
 }
 
+/// Claude ACP logs these SDK progress frames through its unknown-case logger.
+fn failure_stderr(runner: &str, stderr: &str) -> String {
+    if runner != "claude" {
+        return stderr.to_owned();
+    }
+    stderr
+        .lines()
+        .filter(|line| {
+            let Some(frame) = line.trim().strip_prefix("Unexpected case: ") else {
+                return true;
+            };
+            let Ok(frame) = serde_json::from_str::<Value>(frame) else {
+                return true;
+            };
+            !(frame["type"] == "system"
+                && frame["subtype"] == "permission_check_status"
+                && matches!(frame["status"].as_str(), Some("checking" | "done")))
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 fn truncate_bytes(value: &str, max: usize) -> String {
     if value.len() <= max {
         return value.to_string();
@@ -2914,6 +2937,25 @@ mod tests {
     use tokio_stream::wrappers::ReceiverStream;
 
     use crate::docker::manager::ContainerInfo;
+
+    #[test]
+    fn claude_permission_progress_does_not_mask_runner_failures() {
+        let frame = |status| {
+            format!(
+                "Unexpected case: {}",
+                json!({"type":"system", "subtype":"permission_check_status", "status":status})
+            )
+        };
+        let stderr = format!(
+            "{}\n{}\n{}",
+            frame("checking"),
+            frame("done"),
+            "connection reset"
+        );
+        assert_eq!(failure_stderr("claude", &stderr), "connection reset");
+        assert_eq!(failure_stderr("codex", &stderr), stderr);
+        assert_eq!(failure_stderr("claude", &frame("failed")), frame("failed"));
+    }
 
     const OAUTH_REFRESH_CONFLICT: &str = "Failed to refresh OAuth token: another Claude Code process is refreshing it or exited mid-refresh. This is usually transient; retry in a minute, and if it persists close other Claude Code processes or sign in again";
 

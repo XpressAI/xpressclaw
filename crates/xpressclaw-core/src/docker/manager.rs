@@ -558,6 +558,60 @@ impl DockerManager {
         }
     }
 
+    /// Read the engine's terminal state before the retained container is cleaned
+    /// up or restarted. An unavailable engine should not delay a failed turn.
+    pub(crate) async fn container_exit_detail(&self, container_id: &str) -> Option<String> {
+        use bollard::models::ContainerStateStatusEnum::{DEAD, EXITED};
+
+        let inspection = async {
+            // The attach stream can reach EOF before the engine publishes its
+            // final state. A nonzero exit is itself a wait error in Bollard.
+            let _ = self
+                .docker
+                .wait_container::<String>(container_id, None)
+                .next()
+                .await;
+            self.docker.inspect_container(container_id, None).await
+        };
+        let container = tokio::time::timeout(Duration::from_secs(2), inspection)
+            .await
+            .ok()?
+            .ok()?;
+        let state = container.state?;
+        if !matches!(state.status, Some(EXITED | DEAD)) {
+            return None;
+        }
+        let oom = state.oom_killed == Some(true);
+        let mut detail = if oom && state.exit_code == Some(137) {
+            String::from("The agent's container ran out of memory and was killed")
+        } else {
+            String::from("Runner container exited")
+        };
+        if let Some(code) = state.exit_code {
+            detail.push_str(&format!(" (exit code {code})"));
+        }
+        if oom {
+            // The flag can also describe a child killed earlier in this run.
+            if state.exit_code != Some(137) {
+                detail.push_str(
+                    ". The container engine recorded an out-of-memory kill during this run",
+                );
+            }
+            if let Some(limit) = container
+                .host_config
+                .and_then(|config| config.memory)
+                .filter(|limit| *limit > 0)
+            {
+                detail.push_str(&format!(
+                    ". The container memory limit was {} MiB",
+                    limit / (1024 * 1024)
+                ));
+            }
+            detail.push_str(". Reduce the workload's memory use before retrying");
+        }
+        Some(detail)
+    }
+
     /// Check capabilities on the image that actually backs the retained
     /// environment, even if its tag has moved or configuration selects an update.
     pub async fn retained_project_image(&self, agent_id: &str) -> Result<Option<String>> {
@@ -2127,6 +2181,42 @@ pub(crate) mod tests {
             "Config": {"Image": spec.image, "Labels": project_container_labels(&container_spec_fingerprint(spec).unwrap(), "installation", "agent")},
             "State": {"Running": true}
         })).unwrap()
+    }
+
+    #[tokio::test]
+    async fn runner_exit_diagnostics_distinguish_oom_from_other_kills() {
+        let mut responses = HashMap::new();
+        for (id, status, code, oom) in [
+            ("oom", "exited", 137, true),
+            ("child", "exited", 1, true),
+            ("kill", "exited", 137, false),
+            ("live", "running", 0, false),
+        ] {
+            responses.insert(
+                format!("GET /containers/{id}/json"),
+                (
+                    200,
+                    serde_json::json!({
+                        "State": {"Status": status, "ExitCode": code, "OOMKilled": oom},
+                        "HostConfig": {"Memory": 4294967296_i64}
+                    }),
+                ),
+            );
+        }
+        let (docker, _, server) = mock_engine(responses).await;
+        assert_eq!(docker.container_exit_detail("oom").await.as_deref(),
+            Some("The agent's container ran out of memory and was killed (exit code 137). The container memory limit was 4096 MiB. Reduce the workload's memory use before retrying"));
+        assert_eq!(
+            docker.container_exit_detail("kill").await.as_deref(),
+            Some("Runner container exited (exit code 137)")
+        );
+        let child = docker.container_exit_detail("child").await.unwrap();
+        assert!(child.contains("exit code 1"));
+        assert!(child.contains("out-of-memory kill during this run"));
+        assert!(!child.contains("container ran out of memory and was killed"));
+        assert_eq!(docker.container_exit_detail("live").await, None);
+        assert_eq!(docker.container_exit_detail("missing").await, None);
+        server.abort();
     }
 
     #[test]
