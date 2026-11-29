@@ -5440,12 +5440,13 @@ test('tab context menus create native webview windows in the desktop app', async
 		Object.defineProperty(window, 'isTauri', { value: true });
 		(window as unknown as { __workspaceWindowCalls: unknown[] }).__workspaceWindowCalls = [];
 		(window as unknown as {
-			__TAURI_INTERNALS__: { invoke: (command: string, args: unknown) => Promise<unknown> };
+			__TAURI_INTERNALS__: { invoke: (command: string, args?: Record<string, unknown>) => Promise<unknown> };
 		}).__TAURI_INTERNALS__ = {
-			invoke: async (command: string, args: unknown) => {
+			invoke: async (command, args) => {
 				if (command === 'get_active_instance_profile') {
 					return { identity_status: 'matched', local: true };
 				}
+				if (command === 'desktop_window_action' && args?.action === 'enableTitlebar') return true;
 				(window as unknown as { __workspaceWindowCalls: unknown[] }).__workspaceWindowCalls.push({ command, args });
 				return null;
 			},

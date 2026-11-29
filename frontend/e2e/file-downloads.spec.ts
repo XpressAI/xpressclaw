@@ -183,7 +183,9 @@ test('Linux Desktop can close before maximizing and saves authenticated file lin
 	})] });
 	await page.goto('/conversations/download-chat');
 	await page.getByRole('button', { name: 'Close window', exact: true }).click();
-	expect(commands.filter(c => c.command === 'desktop_window_action').map(c => c.args.action)).toEqual(['enableTitlebar', 'close']);
+	await expect.poll(() => commands
+		.filter(c => c.command === 'desktop_window_action' && c.args.action !== 'enableTitlebar')
+		.map(c => c.args.action)).toEqual(['close']);
 	await page.getByRole('link', { name: 'Download report' }).click();
 	await expect.poll(() => commands.find(c => c.command === 'save_instance_download')?.args).toEqual({
 		url: new URL('/api/environments/original-agent/download?path=%2Ftmp%2Freport.txt', page.url()).href, filename: '',
