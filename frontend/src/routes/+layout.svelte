@@ -4,11 +4,14 @@
 	import { goto } from '$app/navigation';
 	import { page } from '$app/stores';
 	import WorkspaceShell from '$lib/components/workspace/WorkspaceShell.svelte';
+	import { invoke, isTauri } from '@tauri-apps/api/core';
+	import DesktopTitlebar from '$lib/components/DesktopTitlebar.svelte';
 	import ExternalLinks from '$lib/components/ExternalLinks.svelte';
 	import { auth, type AuthBootstrap } from '$lib/api';
 	import { initializeTheme } from '$lib/theme';
 
 	let { children } = $props();
+	let desktopTitlebar = $state(false);
 	let setupRoute = $derived($page.url.pathname.startsWith('/setup'));
 	let loginRoute = $derived($page.url.pathname === '/login');
 	let authenticationReady = $state(false);
@@ -44,7 +47,6 @@
 
 		if ('__TAURI_INTERNALS__' in window) {
 			try {
-				const { invoke } = await import('@tauri-apps/api/core');
 				const active = await invoke<ActiveDesktopProfile>('get_active_instance_profile');
 				if (active.identity_status === 'changed') {
 					// Identity recovery belongs to the login page even when the
@@ -83,6 +85,11 @@
 
 	onMount(() => {
 		initializeTheme();
+		if (isTauri() && navigator.platform.startsWith('Linux')) {
+			void invoke<boolean>('desktop_window_action', { action: 'enableTitlebar' })
+				.then(enabled => desktopTitlebar = enabled)
+				.catch(() => { /* Older Desktop versions retain their native titlebar. */ });
+		}
 		if (
 			!('__TAURI_INTERNALS__' in window) &&
 			'serviceWorker' in navigator &&
@@ -105,6 +112,10 @@
 
 <ExternalLinks />
 
+{#if desktopTitlebar && (loginRoute || setupRoute || !authenticationReady)}
+	<div class="sticky top-0 z-50 flex bg-background px-2"><DesktopTitlebar /></div>
+{/if}
+
 {#if loginRoute}
 	{@render children()}
 {:else if !authenticationReady}
@@ -114,5 +125,5 @@
 {:else if setupRoute}
 	{@render children()}
 {:else}
-	<WorkspaceShell>{@render children()}</WorkspaceShell>
+	<WorkspaceShell {desktopTitlebar}>{@render children()}</WorkspaceShell>
 {/if}

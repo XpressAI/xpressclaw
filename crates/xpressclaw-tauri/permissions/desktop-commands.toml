@@ -7,6 +7,8 @@ commands.allow = [
   "get_status",
   "open_browser",
   "open_external_url",
+  "desktop_window_action",
+  "save_instance_download",
   "list_instance_profiles",
   "save_instance_profile",
   "select_instance_profile",
@@ -19,9 +21,11 @@ commands.allow = [
 
 [[permission]]
 identifier = "desktop-profile-commands"
-description = "Allows one explicitly selected remote XpressClaw origin to manage Desktop instance profiles, authenticate through the OS keychain, and open identity-checked HTTP(S) links."
+description = "Allows one explicitly selected remote XpressClaw origin to manage its instance profile, control its own window, open browser links, and save files from the selected instance."
 commands.allow = [
   "open_external_url",
+  "desktop_window_action",
+  "save_instance_download",
   "list_instance_profiles",
   "save_instance_profile",
   "select_instance_profile",

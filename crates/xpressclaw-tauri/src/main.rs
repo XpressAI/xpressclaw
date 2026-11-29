@@ -2,6 +2,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod commands;
+mod downloads;
 mod profiles;
 mod tray;
 
@@ -127,11 +128,19 @@ fn main() {
                 })
                 .build(),
         )
-        .plugin(tauri_plugin_shell::init())
         .plugin(tauri_plugin_clipboard_manager::init())
         .plugin(tauri_plugin_dialog::init())
-        .plugin(tauri_plugin_fs::init())
-        .plugin(tauri_plugin_opener::init());
+        .plugin(tauri_plugin_fs::init());
+
+    // Older remote frontends and network error pages still need native controls.
+    #[cfg(target_os = "linux")]
+    {
+        builder = builder.on_page_load(|webview, payload| {
+            if matches!(payload.event(), tauri::webview::PageLoadEvent::Started) {
+                let _ = webview.window().set_decorations(true);
+            }
+        });
+    }
 
     // Prevent multiple instances on desktop
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -408,6 +417,8 @@ fn main() {
             commands::get_status,
             commands::open_browser,
             commands::open_external_url,
+            commands::desktop_window_action,
+            downloads::save_instance_download,
             profiles::list_instance_profiles,
             profiles::save_instance_profile,
             profiles::select_instance_profile,
@@ -463,7 +474,7 @@ async fn show_preferred_startup(
         }
     } else if !local_profile {
         // A remote profile is independent of local listener health and gets
-        // only identity-checked custom commands, never direct plugin access.
+        // only scoped application commands.
         if let Err(error) = enable_profile_capabilities(&handle, &url, local_profile) {
             warn!(%error, "failed to enable selected profile capabilities");
         }
@@ -614,8 +625,7 @@ fn enable_workspace_window_capability(app: &tauri::AppHandle, url: &str) -> taur
 
 /// Grant the selected profile's exact origin only its required Desktop
 /// capabilities. Local content retains the legacy status/browser commands;
-/// remote content receives only profile/login commands. No capability uses a
-/// wildcard host or port.
+/// remote content receives profile-scoped application commands.
 pub(crate) fn enable_profile_capabilities(
     app: &tauri::AppHandle,
     url: &str,
@@ -644,10 +654,9 @@ pub(crate) fn enable_profile_capabilities(
 fn profile_capability_permissions(local_profile: bool) -> Vec<&'static str> {
     if !local_profile {
         // Runtime capabilities cannot be revoked after an origin is replaced
-        // or deselected. Remote pages therefore receive only custom commands,
-        // whose handlers revalidate the selected origin and pinned instance
-        // identity on every call. In particular, never grant a remote origin
-        // direct clipboard or window-plugin access.
+        // or deselected. Custom handlers check the current origin. File and
+        // browser operations also require the pinned identity; window controls
+        // act on the calling window and must work on the recovery screen.
         return vec!["desktop-profile-commands"];
     }
 
@@ -733,7 +742,7 @@ mod tests {
     }
 
     #[test]
-    fn remote_profile_capabilities_expose_only_identity_checked_commands() {
+    fn remote_profile_capabilities_expose_only_scoped_app_commands() {
         assert_eq!(
             profile_capability_permissions(false),
             vec!["desktop-profile-commands"]

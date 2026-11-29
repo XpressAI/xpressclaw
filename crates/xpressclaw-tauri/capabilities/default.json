@@ -5,23 +5,11 @@
   "permissions": [
     "desktop-local-commands",
     "core:default",
-    "shell:allow-open",
-    {
-      "identifier": "shell:allow-spawn",
-      "allow": [
-        {
-          "name": "binaries/xpressclaw",
-          "sidecar": true,
-          "args": true
-        }
-      ]
-    },
     "clipboard-manager:allow-read-text",
     "clipboard-manager:allow-write-text",
     "clipboard-manager:allow-read-image",
     "clipboard-manager:allow-write-image",
     "dialog:default",
-    "fs:default",
-    "opener:default"
+    "fs:default"
   ]
 }

@@ -158,3 +158,45 @@ test('user messages and old replies without a known author never guess a contain
 	await expect(page.getByRole('link', { name: 'User file' })).toHaveAttribute('href', '/tmp/user.txt');
 	await expect(page.locator('[data-transcript-kind="message"] a[download]')).toHaveCount(0);
 });
+
+test('Linux Desktop can close before maximizing and saves authenticated file links through the window', async ({ page }) => {
+	const commands: { command: string; args: Record<string, unknown> }[] = [];
+	await page.exposeFunction('recordDesktopCommand', (command: string, args: Record<string, unknown>) => {
+		commands.push({ command, args });
+		return true;
+	});
+	await page.addInitScript(() => {
+		Object.defineProperty(window, 'isTauri', { value: true });
+		Object.defineProperty(navigator, 'platform', { value: 'Linux x86_64' });
+		const desktop = window as unknown as {
+			recordDesktopCommand: (command: string, args: Record<string, unknown>) => Promise<boolean>;
+			__TAURI_INTERNALS__: { invoke: (command: string, args: Record<string, unknown>) => Promise<unknown> };
+		};
+		desktop.__TAURI_INTERNALS__ = {
+			invoke: async (command, args) => command === 'get_active_instance_profile'
+				? { identity_status: 'matched', navigation_status: 'ready', local: true }
+				: desktop.recordDesktopCommand(command, args),
+		};
+	});
+	await mockApi(page, { messages: [message('[Download report](/tmp/report.txt)\n\n[Open dashboard](/dashboard)', {
+		attachments: [{ id: 'slide-1', name: '資料.pptx', mime_type: 'application/vnd.openxmlformats-officedocument.presentationml.presentation', size: 42 }],
+	})] });
+	await page.goto('/conversations/download-chat');
+	await page.getByRole('button', { name: 'Close window', exact: true }).click();
+	await expect.poll(() => commands
+		.filter(c => c.command === 'desktop_window_action' && c.args.action !== 'enableTitlebar')
+		.map(c => c.args.action)).toEqual(['close']);
+	await page.getByRole('link', { name: 'Download report' }).click();
+	await expect.poll(() => commands.find(c => c.command === 'save_instance_download')?.args).toEqual({
+		url: new URL('/api/environments/original-agent/download?path=%2Ftmp%2Freport.txt', page.url()).href, filename: '',
+	});
+	const attachment = page.getByRole('link', { name: /資料.pptx/ });
+	await expect(attachment).toHaveAttribute('target', '_blank');
+	await attachment.click();
+	await expect.poll(() => commands.filter(c => c.command === 'save_instance_download').at(-1)?.args).toEqual({
+		url: new URL('/api/conversations/download-chat/attachments/slide-1', page.url()).href, filename: '資料.pptx',
+	});
+	await page.getByRole('link', { name: 'Open dashboard' }).click({ modifiers: ['Control'] });
+	await expect.poll(() => commands.find(c => c.command === 'open_external_url')?.args.url).toBe(new URL('/dashboard', page.url()).href);
+	await expect(page).toHaveURL(/\/conversations\/download-chat$/);
+});

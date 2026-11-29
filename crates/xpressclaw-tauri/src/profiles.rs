@@ -1256,7 +1256,7 @@ fn active_profile_navigation_status(
 }
 
 /// Dynamic Tauri capabilities cannot be revoked after a profile switch. Keep
-/// even the two recovery-safe commands bound to the origin that is selected
+/// even recovery and titlebar commands bound to the origin that is selected
 /// *now* so a previously selected instance cannot reuse a stale capability.
 fn require_active_profile_origin(
     state: &ProfileState,
@@ -1284,6 +1284,39 @@ async fn require_active_profile_identity(
 ) -> Result<(StoredProfile, Bootstrap), String> {
     let profile = require_active_profile_origin(state, webview)?;
     require_active_profile_identity_for(state, webview, profile, false).await
+}
+
+pub(crate) fn verify_active_profile_origin(
+    state: &ProfileState,
+    webview: &tauri::WebviewWindow,
+) -> Result<(), String> {
+    require_active_profile_origin(state, webview).map(|_| ())
+}
+
+/// Cookies are host-scoped. Read the session for this exact instance while
+/// profile switches (including their cookie cleanup) are excluded.
+pub(crate) async fn download_session_cookie(
+    state: &ProfileState,
+    webview: &tauri::WebviewWindow,
+    url: &reqwest::Url,
+) -> Result<Option<Cookie<'static>>, String> {
+    let _guard = state.mutation_lock.lock().await;
+    let (profile, _) = require_active_profile_identity(state, webview).await?;
+    if !download_url_allowed(&profile.url, url) {
+        return Err("The file must belong to the selected Desktop instance".into());
+    }
+    Ok(webview
+        .cookies_for_url(url.clone())
+        .map_err(|error| error.to_string())?
+        .into_iter()
+        .find(|cookie| cookie.name() == BROWSER_SESSION_COOKIE))
+}
+
+fn download_url_allowed(origin: &str, url: &reqwest::Url) -> bool {
+    matches!(url.scheme(), "http" | "https")
+        && url.username().is_empty()
+        && url.password().is_none()
+        && urls_have_same_origin(origin, url)
 }
 
 pub(crate) async fn verify_active_profile_identity(
@@ -1953,13 +1986,17 @@ async fn read_bounded_json<T: serde::de::DeserializeOwned>(
     serde_json::from_slice(&body).map_err(|_| invalid_message.to_string())
 }
 
-pub(crate) fn http_client() -> Result<reqwest::Client, String> {
+pub(crate) fn http_client_builder() -> reqwest::ClientBuilder {
     reqwest::Client::builder()
         .no_proxy()
         // A malicious or misconfigured profile endpoint must not redirect a
         // credential-bearing ticket request to another origin.
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(Duration::from_secs(4))
+}
+
+pub(crate) fn http_client() -> Result<reqwest::Client, String> {
+    http_client_builder()
         .timeout(Duration::from_secs(8))
         .build()
         .map_err(|error| error.to_string())
@@ -2308,6 +2345,18 @@ mod tests {
         assert!(normalize_url("https://user:secret@host.example").is_err());
         assert!(normalize_url("https://host.example/path").is_err());
         assert!(normalize_url("file:///tmp/xpressclaw").is_err());
+    }
+
+    #[test]
+    fn download_sessions_stay_on_the_verified_origin() {
+        let origin = "https://example.test:8935";
+        let allowed = |value| download_url_allowed(origin, &reqwest::Url::parse(value).unwrap());
+        assert!(allowed("https://example.test:8935/api/file"));
+        assert!(!allowed("https://example.test:8936/api/file"));
+        assert!(!allowed("http://example.test:8935/api/file"));
+        assert!(!allowed("https://other.test:8935/api/file"));
+        assert!(!allowed("https://user@example.test:8935/api/file"));
+        assert!(!allowed("file:///home/user/file"));
     }
 
     #[test]
