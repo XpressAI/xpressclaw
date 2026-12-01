@@ -68,7 +68,7 @@
 	role="group"
 	aria-label="Workspace pane"
 >
-	<div style:display={showTabs ? 'flex' : 'none'} class="h-9 shrink-0 items-stretch border-b border-border bg-[hsl(var(--field))]">
+	<div style:display={showTabs ? 'flex' : 'none'} class="h-9 shrink-0 items-stretch pr-[var(--pane-titlebar-width,0px)] border-b border-border bg-[hsl(var(--field))]">
 		{#if onbrowse}<button type="button" onclick={onbrowse} aria-label="Browse workspace" class="flex h-9 w-9 shrink-0 items-center justify-center text-muted-foreground hover:bg-accent"><svg class="h-4 w-4" fill="none" stroke="currentColor" stroke-width="1.8" viewBox="0 0 24 24" aria-hidden="true"><path stroke-linecap="round" d="M4 6h16M4 12h16M4 18h16" /></svg></button>{/if}
 		<TabStripDropZone
 			paneId={pane.id}

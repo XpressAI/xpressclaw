@@ -9,7 +9,7 @@
 	}
 </script>
 
-<div role="group" aria-label="Window controls" class="flex min-w-0 flex-1 select-none items-center text-muted-foreground">
+<div role="group" aria-label="Window controls" class="flex min-w-0 flex-1 select-none self-stretch items-center text-muted-foreground">
 	<!-- svelte-ignore a11y_no_static_element_interactions -->
 	<div class="h-7 min-w-4 flex-1 cursor-move" title="Drag to move window"
 		onmousedown={(event) => { if (event.button === 0) control(event.detail === 2 ? 'toggleMaximize' : 'drag'); }}></div>
@@ -23,6 +23,6 @@
 {/if}
 
 <style>
-	button { display: grid; place-items: center; width: 1.75rem; height: 1.75rem; border-radius: .25rem; }
+	button { display: grid; place-items: center; width: 1.75rem; min-height: 1.75rem; align-self: stretch; border-radius: .25rem; }
 	button:hover { background: hsl(var(--accent)); color: hsl(var(--foreground)); }
 </style>
