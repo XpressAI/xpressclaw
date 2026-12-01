@@ -1586,7 +1586,7 @@
 		tabindex="-1"
 		data-canvas-hud
 		onpointerdown={(event) => event.stopPropagation()}
-		class="pointer-events-auto absolute left-3 right-3 top-3 z-40 flex flex-wrap items-center gap-2"
+		class="pointer-events-auto absolute left-3 right-[calc(0.75rem+var(--desktop-titlebar-width,0px))] top-3 z-40 flex flex-wrap items-center gap-2"
 	>
 		<!-- Project spatial pills (selecting a project isolates and deactivates other projects) -->
 		<div class="flex max-w-full items-center gap-1 overflow-x-auto rounded-xl border border-border bg-card/95 p-1 shadow-[var(--shadow-overlay)] backdrop-blur scrollbar-hide">

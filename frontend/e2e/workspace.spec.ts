@@ -5435,9 +5435,10 @@ test('tab context menus open isolated browser windows', async ({ page }) => {
 	await popup.close();
 });
 
-test('tab context menus create native webview windows in the desktop app', async ({ page }) => {
+async function mockDesktopWindows(page: Page) {
 	await page.addInitScript(() => {
 		Object.defineProperty(window, 'isTauri', { value: true });
+		Object.defineProperty(navigator, 'platform', { value: 'Linux x86_64' });
 		(window as unknown as { __workspaceWindowCalls: unknown[] }).__workspaceWindowCalls = [];
 		(window as unknown as {
 			__TAURI_INTERNALS__: { invoke: (command: string, args?: Record<string, unknown>) => Promise<unknown> };
@@ -5452,6 +5453,10 @@ test('tab context menus create native webview windows in the desktop app', async
 			},
 		};
 	});
+}
+
+test('tab context menus create native webview windows in the desktop app', async ({ page }) => {
+	await mockDesktopWindows(page);
 	await mockApi(page);
 	await page.goto(`/tasks/${taskId}`);
 
@@ -5539,6 +5544,54 @@ async function dragTabAndDrop(page: Page, source: Locator, target: Locator, land
 	const drop = await dragTab(page, source, target, land);
 	await drop();
 }
+
+test('Linux window controls stay at the upper right as the workspace layout changes', async ({ page }, testInfo) => {
+	await mockDesktopWindows(page);
+	await seedWorkspace(page, {
+		focusedPaneId: 'primary',
+		panes: [{ id: 'primary', activeTabId: TAB_PROJECTS.id, width: 1, tabs: [TAB_NEW_WORK, TAB_SETTINGS, TAB_PROJECTS] }],
+	});
+	await page.setViewportSize({ width: 1200, height: 847 });
+	await page.goto('/projects');
+
+	const controls = page.getByRole('group', { name: 'Window controls' });
+	const close = controls.getByRole('button', { name: 'Close window' });
+	async function expectUpperRight(neighbor?: Locator) {
+		await expect(controls).toHaveCount(1);
+		await close.click({ trial: true });
+		await expect.poll(() => close.evaluate(el => {
+			const rect = el.getBoundingClientRect();
+			return Math.max(rect.top, Math.abs(window.innerWidth - rect.right));
+		})).toBeLessThanOrEqual(1);
+		if (neighbor) {
+			await expect(neighbor).toBeVisible();
+			const bounds = (await neighbor.boundingBox())!;
+			expect(bounds.y).toBeLessThan(20);
+			expect(bounds.x + bounds.width).toBeLessThanOrEqual((await controls.boundingBox())!.x + 1);
+		}
+	}
+
+	const split = page.getByRole('button', { name: 'Split active tab right' });
+	await expectUpperRight(split);
+	await page.mouse.move(600, 250);
+	await page.screenshot({ path: testInfo.outputPath('linux-window-controls.png'), scale: 'css' });
+	await page.getByRole('button', { name: 'Collapse sidebar' }).click();
+	await expectUpperRight(split);
+	await split.click();
+	await expect(page.locator('[data-workspace-pane]:visible')).toHaveCount(2);
+	await expectUpperRight(split.last());
+
+	await page.setViewportSize({ width: 1600, height: 847 });
+	await split.last().click();
+	await expect(page.locator('[data-workspace-pane]:visible')).toHaveCount(3);
+	await page.setViewportSize({ width: 1200, height: 847 });
+	await expectUpperRight(page.getByRole('group', { name: 'Open tabs' }));
+	await page.getByRole('button', { name: 'Expand sidebar' }).click();
+	await page.getByRole('button', { name: 'Canvas', exact: true }).click();
+	await expectUpperRight(page.getByRole('toolbar', { name: 'Canvas controls' }));
+	await page.setViewportSize({ width: 800, height: 700 });
+	await expectUpperRight();
+});
 
 test('dragging a tab reorders it inside its pane and survives a reload', async ({ page }) => {
 	await seedWorkspace(page, {

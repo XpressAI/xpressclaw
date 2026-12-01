@@ -1447,9 +1447,9 @@
 	});
 </script>
 
-<div use:workspaceViewport={updateViewport} data-workspace-shell data-foldable={foldable || undefined} class="workspace-shell flex h-[100dvh] min-w-0 flex-col overflow-hidden pt-[env(safe-area-inset-top)] lg:pb-[env(safe-area-inset-bottom)] pl-[env(safe-area-inset-left)] pr-[env(safe-area-inset-right)]">
+<div use:workspaceViewport={updateViewport} data-workspace-shell class:inline-titlebar={desktopTitlebar && viewport.width >= 1024 && !foldable && workspacePath($page.url.pathname)} data-foldable={foldable || undefined} class="workspace-shell flex h-[100dvh] min-w-0 flex-col overflow-hidden pt-[env(safe-area-inset-top)] lg:pb-[env(safe-area-inset-bottom)] pl-[env(safe-area-inset-left)] pr-[env(safe-area-inset-right)]">
 	{#if desktopTitlebar}
-		<div class="flex shrink-0 border-b border-border bg-background px-2 {sidebarCollapsed || foldable ? '' : 'lg:hidden'}"><DesktopTitlebar /></div>
+		<div class="workspace-titlebar z-50 flex shrink-0 items-center border-b border-border bg-[hsl(var(--field))]"><DesktopTitlebar /></div>
 	{/if}
 	<div class="flex min-h-0 flex-1 min-w-0 overflow-hidden">
 	<aside data-workspace-sidebar class="hidden shrink-0 flex-col border-r border-border/60 transition-[width] duration-200 lg:flex {sidebarCollapsed ? 'w-14' : 'w-64'}" style="background: hsl(var(--sidebar))">
@@ -1458,9 +1458,7 @@
 				<img src="/icon-32.png" alt="" class="h-5 w-5 rounded" />
 				{#if !sidebarCollapsed}<span class="min-w-0 flex-1 truncate text-xs font-semibold text-muted-foreground">xpressclaw</span>{/if}
 			</a>
-			{#if !sidebarCollapsed}
-				{#if desktopTitlebar}<DesktopTitlebar />{:else}<span class="min-w-0 flex-1"></span>{/if}
-			{/if}
+			{#if !sidebarCollapsed}<span class="min-w-0 flex-1"></span>{/if}
 			<button type="button" onclick={() => { sidebarCollapsed = !sidebarCollapsed; persistWorkspace(); }} class="flex h-7 w-7 items-center justify-center rounded-md text-muted-foreground hover:bg-accent/50 hover:text-foreground" title={sidebarCollapsed ? 'Expand sidebar' : 'Collapse sidebar'} aria-label={sidebarCollapsed ? 'Expand sidebar' : 'Collapse sidebar'}>
 				<svg class="h-3.5 w-3.5 {sidebarCollapsed ? 'rotate-180' : ''}" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M15.75 19.5 8.25 12l7.5-7.5" /></svg>
 			</button>
@@ -1608,7 +1606,7 @@
 					role="group"
 					aria-label="Open tabs"
 					style={`display:${workspaceMode === 'tabs' && showGlobalTabs ? 'flex' : 'none'};${layout.regions[0] ? `max-width:${layout.regions[0].width}px;margin-left:${layout.regions[0].x}px` : ''}`}
-					class="workspace-mobile-tabs h-9 shrink-0 items-stretch overflow-x-auto border-b border-border bg-[hsl(var(--field))] scrollbar-hide"
+					class="workspace-mobile-tabs mr-[var(--desktop-titlebar-width,0px)] h-9 shrink-0 items-stretch overflow-x-auto border-b border-border bg-[hsl(var(--field))] scrollbar-hide"
 				>
 					{#each openTabs as item (item.tab.id)}
 						<SortableTab
@@ -1636,6 +1634,7 @@
 				{#each panes as pane, index (pane.id)}
 					{@const region = layout.regions[index - paneStart]}
 					<div data-workspace-pane data-pane-id={pane.id} class="min-w-0 flex-col overflow-hidden"
+						style:--pane-titlebar-width={!showGlobalTabs && index === paneEnd - 1 ? 'var(--desktop-titlebar-width)' : undefined}
 						style={`display:${index >= paneStart && index < paneEnd ? 'flex' : 'none'};${region ? regionStyle(region) : `flex:${pane.width} 1 0%;min-width:${paneEnd - paneStart > 1 ? 280 : 0}px`}`}>
 						<WorkspacePane
 							{pane}
@@ -1754,6 +1753,18 @@
 {/if}
 
 <style>
+	/* The window owns the controls. The topmost tab strip or Canvas toolbar leaves room for them. */
+	.workspace-shell.inline-titlebar {
+		position: relative;
+		--desktop-titlebar-width: 8rem;
+	}
+	.inline-titlebar .workspace-titlebar {
+		position: absolute;
+		top: env(safe-area-inset-top, 0px);
+		right: env(safe-area-inset-right, 0px);
+		width: var(--desktop-titlebar-width);
+		height: 2.25rem;
+	}
 	.workspace-shell[data-foldable] {
 		position: fixed;
 		inset-inline: 0;
