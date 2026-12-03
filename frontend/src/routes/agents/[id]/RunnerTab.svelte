@@ -1,5 +1,7 @@
 <script lang="ts">
 	import { onDestroy, onMount } from 'svelte';
+	import McpHeaderFields from '$lib/components/McpHeaderFields.svelte';
+	import { buildMcpHeaders, editMcpHeaders } from '$lib/mcpHeaders';
 	import { agents, mcpServers, sessions, setup } from '$lib/api';
 	import { useReportPaneRetainState } from '$lib/liveUpdates';
 	import { canonicalHarnessKind, harnessName, inferHarnessKindFromBackend, openExternal } from '$lib/utils';
@@ -45,7 +47,8 @@
 	let mcpCommandOrUrl = $state('');
 	let mcpArgs = $state('');
 	let mcpEnvironment = $state('');
-	let mcpHeaders = $state('');
+	let mcpHeaderDraft = $state(editMcpHeaders());
+	let mcpHeaderResult = $derived(mcpType === 'stdio' ? null : buildMcpHeaders(mcpHeaderDraft));
 	let editingMcpName = $state<string | null>(null);
 	let confirmDeleteMcp = $state<string | null>(null);
 	let mcpError = $state('');
@@ -367,7 +370,7 @@
 		mcpCommandOrUrl = '';
 		mcpArgs = '';
 		mcpEnvironment = '';
-		mcpHeaders = '';
+		mcpHeaderDraft = editMcpHeaders();
 		mcpError = '';
 	}
 
@@ -383,14 +386,14 @@
 		mcpCommandOrUrl = server.type === 'stdio' ? (server.command ?? '') : (server.url ?? '');
 		mcpArgs = server.args.join('\n');
 		mcpEnvironment = formatKeyValueLines(server.env);
-		mcpHeaders = formatKeyValueLines(server.headers);
+		mcpHeaderDraft = editMcpHeaders(server.headers);
 		mcpError = '';
 		addingMcp = true;
 	}
 
 	async function saveMcpServer() {
 		mcpError = '';
-		if (!mcpName.trim() || !mcpCommandOrUrl.trim()) return;
+		if (!mcpName.trim() || !mcpCommandOrUrl.trim() || mcpHeaderResult?.error) return;
 		try {
 			const definition: McpServerDefinition = {
 				name: mcpName.trim(), type: mcpType,
@@ -398,7 +401,7 @@
 				url: mcpType === 'stdio' ? null : mcpCommandOrUrl.trim(),
 				args: mcpType === 'stdio' ? mcpArgs.split('\n').map((line) => line.trim()).filter(Boolean) : [],
 				env: mcpType === 'stdio' ? parseKeyValueLines(mcpEnvironment) : {},
-				headers: mcpType === 'stdio' ? {} : parseKeyValueLines(mcpHeaders)
+				headers: mcpHeaderResult?.headers ?? {}
 			};
 			await mcpServers.upsert(definition);
 			mcpVerification = Object.fromEntries(Object.entries(mcpVerification).filter(([key]) => key !== definition.name));
@@ -653,21 +656,24 @@
 		{/if}
 
 		{#if addingMcp}
-			<div class="mt-4 space-y-3 rounded-lg border border-border bg-background/50 p-3">
+			<div role="group" aria-label="MCP server configuration" class="mt-4 space-y-3 rounded-lg border border-border bg-background/50 p-3">
 				<div class="grid gap-3 sm:grid-cols-3">
-					<input bind:value={mcpName} disabled={editingMcpName !== null} placeholder="Server name" class="rounded-md border border-input bg-background px-3 py-2 text-sm disabled:opacity-60" />
-					<select bind:value={mcpType} class="rounded-md border border-input bg-background px-3 py-2 text-sm"><option value="stdio">stdio</option><option value="http">HTTP</option><option value="sse">SSE</option></select>
-					<input bind:value={mcpCommandOrUrl} placeholder={mcpType === 'stdio' ? '/absolute/path/in/container' : 'https://server.example/mcp'} class="rounded-md border border-input bg-background px-3 py-2 font-mono text-xs" />
+					<label class="min-w-0"><span class="mb-1 block text-xs font-medium text-muted-foreground">Server name</span>
+						<input bind:value={mcpName} disabled={editingMcpName !== null} placeholder="Server name" class="w-full rounded-md border border-input bg-background px-3 py-2 text-sm disabled:opacity-60" /></label>
+					<label class="min-w-0"><span class="mb-1 block text-xs font-medium text-muted-foreground">Transport</span>
+						<select bind:value={mcpType} class="w-full rounded-md border border-input bg-background px-3 py-2 text-sm"><option value="stdio">stdio</option><option value="http">HTTP</option><option value="sse">SSE</option></select></label>
+					<label class="min-w-0"><span class="mb-1 block text-xs font-medium text-muted-foreground">{mcpType === 'stdio' ? 'Command inside the runner' : 'Server URL'}</span>
+						<input bind:value={mcpCommandOrUrl} placeholder={mcpType === 'stdio' ? '/absolute/path/in/container' : 'https://server.example/mcp'} class="w-full rounded-md border border-input bg-background px-3 py-2 font-mono text-xs" /></label>
 				</div>
 				{#if mcpType === 'stdio'}
 					<textarea bind:value={mcpArgs} rows="3" placeholder="One argument per line" class="w-full rounded-md border border-input bg-background px-3 py-2 font-mono text-xs"></textarea>
 					<textarea bind:value={mcpEnvironment} rows="3" placeholder={'Environment, one KEY=value per line\nAPI_TOKEN=...'} class="w-full rounded-md border border-input bg-background px-3 py-2 font-mono text-xs"></textarea>
 				{:else}
-					<textarea bind:value={mcpHeaders} rows="3" placeholder={'HTTP headers, one Name=value per line\nAuthorization=Bearer ...'} class="w-full rounded-md border border-input bg-background px-3 py-2 font-mono text-xs"></textarea>
+					{#key mcpHeaderDraft}<McpHeaderFields bind:draft={mcpHeaderDraft} error={mcpHeaderResult?.error} />{/key}
 				{/if}
 				<p class="text-[11px] text-muted-foreground">Values are stored in the local XpressClaw configuration and supplied only to harnesses that enable this server.</p>
 				{#if mcpError}<p class="text-xs text-destructive">{mcpError}</p>{/if}
-				<div class="flex justify-end gap-2"><button type="button" onclick={resetMcpForm} class="rounded-md border border-border px-3 py-1.5 text-xs">Cancel</button><button type="button" onclick={saveMcpServer} disabled={!mcpName.trim() || !mcpCommandOrUrl.trim()} class="rounded-md bg-primary px-3 py-1.5 text-xs text-primary-foreground disabled:opacity-40">{editingMcpName ? 'Save' : 'Add and enable'}</button></div>
+				<div class="flex justify-end gap-2"><button type="button" onclick={resetMcpForm} class="rounded-md border border-border px-3 py-1.5 text-xs">Cancel</button><button type="button" onclick={saveMcpServer} disabled={!mcpName.trim() || !mcpCommandOrUrl.trim() || !!mcpHeaderResult?.error} class="rounded-md bg-primary px-3 py-1.5 text-xs text-primary-foreground disabled:opacity-40">{editingMcpName ? 'Save' : 'Add and enable'}</button></div>
 			</div>
 		{/if}
 	</div>
