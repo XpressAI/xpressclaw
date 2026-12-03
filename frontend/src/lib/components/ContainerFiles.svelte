@@ -100,7 +100,7 @@
   <div class="flex min-h-[20rem] min-w-0 flex-1 flex-col">
    {#if file}
     <div class="flex items-center justify-between gap-2 border-b border-border p-2 text-xs"><span class="truncate" title={file.path}>{file.path}{dirty ? ' •' : ''}</span>{#if savedVersion}<span>Saved Git version</span>{:else}<button type="button" onclick={save} disabled={!dirty || busy} class="rounded bg-primary px-3 py-1 text-primary-foreground disabled:opacity-50">Save</button>{/if}</div>
-    <div class="min-h-0 flex-1">{#key file.path}<MonacoEditor value={content} path={file.path} readOnly={savedVersion} onChange={(value) => (content = value)} onSave={save} />{/key}</div>
+    <div class="min-h-0 flex-1">{#key file.path}<MonacoEditor {agentId} container value={content} path={file.path} readOnly={savedVersion} onChange={(value) => (content = value)} onSave={save} />{/key}</div>
    {:else if busy || !fileOnly}<p class="m-auto p-6 text-center text-sm text-muted-foreground">{busy ? 'Loading…' : 'Browse the container, edit text files, or download files and folders. Folders download as .tar.gz archives.'}</p>{/if}
   </div>
  </div>

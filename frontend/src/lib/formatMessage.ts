@@ -132,6 +132,20 @@ function renderMarkdown(content: string, allowDetails = false, downloadAgentId?:
 	return result;
 }
 
+// File previews use ordinary GFM paragraphs and entities. Raw HTML in a file
+// stays visible as source, and generated Markdown is sanitized before display.
+const documentMarkdown = new Marked({ renderer: { html: ({ text }) => escapeHtml(text) } });
+
+export function renderMarkdownDocument(content: string, resolveUrl: (href: string, kind: 'link' | 'image') => string): string {
+	const html = documentMarkdown.parse(content, {
+		async: false,
+		walkTokens(token) {
+			if (token.type === 'link' || token.type === 'image') token.href = resolveUrl(token.href, token.type);
+		},
+	});
+	return DOMPurify.sanitize(html);
+}
+
 function formatLinks(html: string, options: RenderContentOptions): string {
 	const template = document.createElement('template');
 	template.innerHTML = html;

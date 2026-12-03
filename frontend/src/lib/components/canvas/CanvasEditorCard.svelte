@@ -359,6 +359,7 @@
 					<div class="min-h-0 flex-1">
 						{#key `${nodeId}:${activeAgentId}:${selectedFile.path}`}
 							<MonacoEditor
+								agentId={activeAgentId}
 								value={editorValue}
 								path={selectedFile.path}
 								modelId={`${nodeId}:${activeAgentId}`}

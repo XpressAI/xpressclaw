@@ -463,10 +463,10 @@
 							<div class="flex h-full items-center justify-center text-xs text-muted-foreground">Loading file…</div>
 						{:else if viewMode === 'code' && selectedFile}
 							{#key selectedPath}
-								<MonacoEditor value={editorValue} path={selectedPath} onChange={(value) => (editorValue = value)} onSave={saveFile} />
+								<MonacoEditor {agentId} value={editorValue} path={selectedPath} onChange={(value) => (editorValue = value)} onSave={saveFile} />
 							{/key}
 						{:else}
-							<MonacoEditor value={fileDiff?.diff || 'No tracked diff is available for this file.'} path={`${selectedPath}.diff`} language="diff" readOnly />
+							<MonacoEditor {agentId} value={fileDiff?.diff || 'No tracked diff is available for this file.'} path={`${selectedPath}.diff`} language="diff" readOnly />
 						{/if}
 					</div>
 				{:else}
