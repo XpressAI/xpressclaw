@@ -32,6 +32,7 @@
 	let expanded = $state<string[]>(['']);
 	let git = $state<WorkspaceGitStatus | null>(null);
 	let selectedPath = $state('');
+	let fileEditor = $state<ReturnType<typeof MonacoEditor>>();
 	let selectedFile = $state<WorkspaceFile | null>(null);
 	let editorValue = $state('');
 	let fileDiff = $state<WorkspaceGitDiff | null>(null);
@@ -287,9 +288,12 @@
 			</button>
 		{/if}
 		{#if selectedFile}
-			<div class="inline-flex rounded border border-border bg-background p-0.5 text-[10px]">
-				<button type="button" onclick={() => (viewMode = 'code')} class="rounded px-1.5 py-0.5 {viewMode === 'code' ? 'bg-accent text-accent-foreground font-medium' : 'text-muted-foreground'}">Code</button>
-				<button type="button" onclick={() => (viewMode = 'diff')} class="rounded px-1.5 py-0.5 {viewMode === 'diff' ? 'bg-accent text-accent-foreground font-medium' : 'text-muted-foreground'}">Diff</button>
+			<div class="inline-flex shrink-0 items-center gap-1">
+				{@render fileEditor?.markdownViewControls()}
+				<div class="inline-flex rounded border border-border bg-background p-0.5 text-[10px]">
+					<button type="button" onclick={() => (viewMode = 'code')} class="rounded px-1.5 py-0.5 {viewMode === 'code' ? 'bg-accent text-accent-foreground font-medium' : 'text-muted-foreground'}">Code</button>
+					<button type="button" onclick={() => (viewMode = 'diff')} class="rounded px-1.5 py-0.5 {viewMode === 'diff' ? 'bg-accent text-accent-foreground font-medium' : 'text-muted-foreground'}">Diff</button>
+				</div>
 			</div>
 			<button
 				type="button"
@@ -359,6 +363,8 @@
 					<div class="min-h-0 flex-1">
 						{#key `${nodeId}:${activeAgentId}:${selectedFile.path}`}
 							<MonacoEditor
+								bind:this={fileEditor}
+								agentId={activeAgentId}
 								value={editorValue}
 								path={selectedFile.path}
 								modelId={`${nodeId}:${activeAgentId}`}

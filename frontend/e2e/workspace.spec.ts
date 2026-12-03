@@ -4544,14 +4544,16 @@ test('agent files browse Git changes and save Monaco edits with a revision', asy
 	const editor = page.locator('[data-monaco-editor]');
 	await editor.locator('.view-lines').click();
 	await page.keyboard.press('Control+A');
-	await page.keyboard.type('export const greeting = "edited";');
+	const longLine = `export const greeting = "${'hello world '.repeat(40)}";`;
+	await page.keyboard.insertText(longLine);
+	await expect(editor.locator('.view-line').nth(1)).toBeVisible();
 	const saveButton = page.getByRole('button', { name: 'Save' });
 	await expect(saveButton).toBeEnabled();
 	await saveButton.click();
 
 	await expect.poll(() => workspaceSaveRequests).toEqual([{
 		path: 'src/main.ts',
-		content: 'export const greeting = "edited";',
+		content: longLine,
 		expected_revision: 'revision-before-save',
 	}]);
 	await expect(page.getByText('Saved')).toBeVisible();
@@ -4566,6 +4568,56 @@ test('agent files browse Git changes and save Monaco edits with a revision', asy
 	await expect(tree).toBeVisible();
 	await expect(page.locator('[data-monaco-editor]')).toBeVisible();
 	expect(await page.evaluate(() => document.documentElement.scrollWidth <= document.documentElement.clientWidth)).toBe(true);
+});
+
+test('Markdown preview renders the unsaved file and preserves source undo', async ({ page }) => {
+	const writes: { path: string; content: string; expected_revision: string }[] = [];
+	await mockApi(page, { workspaceSaveRequests: writes });
+	const path = 'docs/guide.markdown';
+	const content = '# Draft guide\n\n**Important**\n\n[Notes](../notes%20here.md)\n\n![Diagram](images/diagram.png)\n\n<em>literal HTML</em>';
+	await page.route(`**/api/workspaces/${agentId}/file?**`, route => {
+		if (route.request().method() !== 'GET') return route.fallback();
+		return route.fulfill({ json: { path, content, revision: 'markdown-revision', size: content.length } });
+	});
+	await page.goto(`/agents/${agentId}?tab=files&path=docs%2Fguide.markdown`);
+	const editor = page.locator('[data-monaco-editor]');
+	const controls = page.getByRole('group', { name: 'Markdown view' });
+	const source = controls.getByRole('button', { name: 'Source', exact: true });
+	const showPreview = controls.getByRole('button', { name: 'Preview', exact: true });
+	await expect(source).toHaveAttribute('aria-pressed', 'true');
+	await expect(showPreview).toHaveAttribute('title', 'Markdown preview');
+	const icons = (await controls.boundingBox())!;
+	const code = (await page.getByRole('button', { name: 'Code', exact: true }).boundingBox())!;
+	expect(icons.x + icons.width).toBeLessThanOrEqual(code.x);
+	expect(Math.abs((icons.y + icons.height / 2) - (code.y + code.height / 2))).toBeLessThan(2);
+	await editor.locator('.view-line').first().click({ position: { x: 160, y: 5 } });
+	await page.keyboard.insertText('!');
+	await showPreview.click();
+	const preview = editor.getByRole('article', { name: 'Markdown preview' });
+	await expect(preview.getByRole('heading', { name: 'Draft guide!', exact: true })).toBeVisible();
+	await expect(preview.locator('strong')).toHaveText('Important');
+	await expect(preview.getByRole('link', { name: 'Notes' })).toHaveAttribute('href', `/agents/${agentId}?tab=files&path=notes+here.md`);
+	await expect(preview.getByRole('img', { name: 'Diagram' })).toHaveAttribute('src', `/api/workspaces/${agentId}/raw?path=docs%2Fimages%2Fdiagram.png`);
+	await expect(preview).toContainText('<em>literal HTML</em>');
+	await expect(preview.locator('em')).toHaveCount(0);
+	await expect(showPreview).toHaveAttribute('aria-pressed', 'true');
+	await source.focus();
+	await page.keyboard.press('Enter');
+	await page.keyboard.press('Control+z');
+	await showPreview.click();
+	await expect(preview.getByRole('heading', { name: 'Draft guide', exact: true })).toBeVisible();
+	await page.getByRole('button', { name: 'Diff', exact: true }).click();
+	await expect(controls).toHaveCount(0);
+
+	await page.setViewportSize({ width: 1040, height: 880 });
+	await page.getByRole('button', { name: 'Split active tab right' }).click();
+	const narrowPane = page.locator('[data-workspace-pane]:visible').last();
+	await narrowPane.getByRole('button', { name: 'Preview', exact: true }).click();
+	await expect(narrowPane.getByRole('heading', { name: 'Draft guide', exact: true })).toBeVisible();
+	const bounds = (await narrowPane.boundingBox())!;
+	const save = (await narrowPane.getByRole('button', { name: 'Save', exact: true }).boundingBox())!;
+	expect(save.x + save.width).toBeLessThanOrEqual(bounds.x + bounds.width);
+	expect(writes).toEqual([]);
 });
 
 test('workspace save preserves edits typed while the request is in flight', async ({ page }) => {
@@ -4635,14 +4687,14 @@ test('registered task directories open live files and saved Git versions in the 
 	await page.route(url => url.pathname === `/api/workspaces/${agentId}/git/status` && url.searchParams.has('directories'),
 		route => route.fulfill({ json: { directories: [{ id: 'registered', path: root, notice: null, files: [
 			{ path: 'src/result.ts', status: 'A', has_version: true },
-			{ path: 'src/removed.ts', status: 'D', has_version: true },
+			{ path: 'src/removed.md', status: 'D', has_version: true },
 		] }] } }));
 	await page.route(url => url.pathname === `/api/environments/${agentId}/tree`,
 		route => route.fulfill({ json: { path: root + '/src', entries: [], truncated: false } }));
 	await page.route(url => url.pathname === `/api/environments/${agentId}/file` && url.searchParams.get('path') === root + '/src/result.ts',
 		route => route.fulfill({ json: { path: root + '/src/result.ts', content: 'export const result = 42;', size: 25, revision: 'file-revision' } }));
-	await page.route(url => url.pathname === `/api/environments/${agentId}/tasks/${taskId}/directories/registered/version` && url.searchParams.get('path') === root + '/src/removed.ts',
-		route => route.fulfill({ json: { content: 'export const removed = true;' } }));
+	await page.route(url => url.pathname === `/api/environments/${agentId}/tasks/${taskId}/directories/registered/version` && url.searchParams.get('path') === root + '/src/removed.md',
+		route => route.fulfill({ json: { content: '# Archived guide\n\n[Result](result.ts)' } }));
 	await page.goto(`/tasks/${taskId}`);
 	const changed = page.locator('[data-task-changed-files]');
 	await expect(changed.getByRole('link', { name: root })).toBeVisible();
@@ -4650,9 +4702,13 @@ test('registered task directories open live files and saved Git versions in the 
 	const editor = page.locator('[data-container-files] .view-lines');
 	await expect(editor).toContainText('result = 42', { timeout: 20_000 });
 	await page.goto(`/tasks/${taskId}`);
-	await changed.getByTitle('src/removed.ts').click();
-	await expect(editor).toContainText('removed = true', { timeout: 20_000 });
+	await changed.getByTitle('src/removed.md').click();
+	await expect(editor).toContainText('Archived guide', { timeout: 20_000 });
 	await expect(page.getByText('Saved Git version')).toBeVisible();
+	await page.getByRole('button', { name: 'Preview', exact: true }).click();
+	const preview = page.getByRole('article', { name: 'Markdown preview' });
+	await expect(preview.getByRole('heading', { name: 'Archived guide' })).toBeVisible();
+	await expect(preview.getByRole('link', { name: 'Result' })).toHaveAttribute('href', `/api/environments/${agentId}/download?path=${encodeURIComponent(root + '/src/result.ts')}`);
 	await expect(page.locator('[data-container-files]').getByRole('button', { name: 'Save', exact: true })).toHaveCount(0);
 });
 
