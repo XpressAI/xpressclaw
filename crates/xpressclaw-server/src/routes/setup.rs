@@ -1857,7 +1857,7 @@ fn remote_verification_from_status(status: StatusCode) -> McpVerificationResult 
             "authentication_required",
             format!("The MCP endpoint responded with {status}; authentication is required."),
             Some(
-                "Add a valid Authorization header to this server configuration, then verify again."
+                "Edit the server's Authentication or HTTP headers, save, and verify again."
                     .to_string(),
             ),
         );
@@ -2188,7 +2188,7 @@ mod tests {
         assert!(result
             .suggestion
             .as_deref()
-            .is_some_and(|suggestion| suggestion.contains("Authorization")));
+            .is_some_and(|suggestion| suggestion.contains("Authentication")));
     }
 
     #[tokio::test]

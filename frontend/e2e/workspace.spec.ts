@@ -1,6 +1,7 @@
 import { expect, test, type Locator, type Page, type Route } from '@playwright/test';
 import yaml from 'js-yaml';
-import type { ProjectStorage } from '../src/lib/api';
+import { buildMcpHeaders, editMcpHeaders } from '../src/lib/mcpHeaders';
+import type { McpServerDefinition, ProjectStorage } from '../src/lib/api';
 
 const taskId = 'task-browser-test';
 const agentId = 'project-browser-test';
@@ -6129,6 +6130,109 @@ test('agent, task, and automation lists remain scrollable on mobile', async ({ b
 	await mobile.close();
 });
 
+test('MCP header form saves Bearer and Basic credentials across the Harness and shared catalog', async ({ page }, testInfo) => {
+	await mockApi(page);
+	let saved: McpServerDefinition | undefined;
+	await page.route('**/api/setup/mcp-servers', route => {
+		if (route.request().method() === 'POST') {
+			saved = route.request().postDataJSON();
+			return route.fulfill({ json: { success: true, name: saved?.name } });
+		}
+		return route.fulfill({ json: { servers: saved ? [saved] : [] } });
+	});
+	const harness = `/agents/${agentId}?tab=runner`;
+	await page.goto(harness);
+	await page.getByRole('button', { name: '+ Server', exact: true }).click();
+	const form = page.getByRole('group', { name: 'MCP server configuration' });
+	await form.getByLabel('Server name').fill('Documents');
+	await form.getByLabel('Transport').selectOption('http');
+	await form.getByLabel('Server URL').fill('https://documents.example/mcp');
+	const auth = form.getByRole('combobox', { name: 'Authentication', exact: true });
+	await auth.selectOption('bearer');
+	const token = form.getByLabel('Bearer token', { exact: true });
+	const add = form.getByRole('button', { name: 'Add and enable' });
+	await token.evaluate(input => {
+		const clipboardData = new DataTransfer();
+		clipboardData.setData('text/plain', 'abc\ndef');
+		input.dispatchEvent(new ClipboardEvent('paste', { clipboardData, bubbles: true, cancelable: true }));
+	});
+	await expect(form).toContainText('position 4');
+	await expect(add).toBeDisabled();
+	await token.fill('  Bearer sample-token==  ');
+	await form.getByRole('button', { name: 'Add header' }).click();
+	await expect(token).toHaveValue('sample-token==');
+	await expect(token).toHaveAttribute('type', 'password');
+	await form.getByLabel('Show values').check();
+	await expect(token).toHaveAttribute('type', 'text');
+	await form.getByLabel('Header 1 name').fill('  X-Workspace ');
+	await form.getByLabel('Header 1 value').fill('  west region=1  ');
+	await form.getByRole('button', { name: 'Add header' }).click();
+	await form.getByLabel('Header 2 name').fill('x-workspace');
+	await expect(form).toContainText('repeats an earlier header name');
+	await expect(add).toBeDisabled();
+	await form.getByLabel('Header 2 name').fill('authORization');
+	await expect(form).toContainText('duplicates the Authorization header');
+	await form.getByRole('button', { name: 'Remove header 2' }).click();
+	await form.getByLabel('Show values').uncheck();
+	await form.screenshot({ path: testInfo.outputPath('mcp-header-form.png'), scale: 'css' });
+	await add.click();
+	await expect.poll(() => saved?.headers).toEqual({ Authorization: 'Bearer sample-token==', 'X-Workspace': 'west region=1' });
+	await expect(page.locator('[data-mcp-server="Documents"]').getByRole('checkbox')).toBeChecked();
+
+	await page.goto('/settings/mcp');
+	await page.locator('[data-mcp-server="Documents"]').getByRole('button', { name: 'Edit' }).click();
+	await expect(auth).toHaveValue('bearer');
+	await expect(token).toHaveValue('sample-token==');
+	await expect(token).toHaveAttribute('type', 'password');
+	await form.getByLabel('Transport').selectOption('sse');
+	await auth.selectOption('basic');
+	await form.getByLabel('Username').fill('wrong:name');
+	await form.getByLabel('Password').fill(' päss:word ');
+	const save = form.getByRole('button', { name: 'Save server' });
+	await expect(save).toBeDisabled();
+	await form.getByLabel('Username').fill('利用者');
+	await expect(form).toContainText('password starts or ends with whitespace');
+	await save.click();
+	await expect.poll(() => saved?.headers).toEqual({
+		Authorization: 'Basic ' + Buffer.from('利用者: päss:word ', 'utf8').toString('base64'),
+		'X-Workspace': 'west region=1'
+	});
+	await page.goto(harness);
+	await page.locator('[data-mcp-server="Documents"]').getByRole('button', { name: 'Edit' }).click();
+	await expect(form.getByLabel('Transport')).toHaveValue('sse');
+	await expect(auth).toHaveValue('basic');
+	await expect(form.getByLabel('Username')).toHaveValue('利用者');
+	await expect(form.getByLabel('Password')).toHaveValue(' päss:word ');
+	await auth.selectOption('none');
+	await form.getByRole('button', { name: 'Save', exact: true }).click();
+	await expect.poll(() => saved?.headers).toEqual({ 'X-Workspace': 'west region=1' });
+	await page.locator('[data-mcp-server="Documents"]').getByRole('button', { name: 'Edit' }).click();
+	await form.getByLabel('Transport').selectOption('stdio');
+	await form.getByLabel('Command inside the runner').fill('/usr/bin/documents');
+	await expect(auth).toHaveCount(0);
+	await form.getByRole('button', { name: 'Save', exact: true }).click();
+	await expect.poll(() => saved?.headers).toEqual({});
+});
+
+test('MCP header form preserves custom Authorization and legacy Basic encodings', () => {
+	for (const value of ['Token opaque=signature', 'Basic /zo=', 'Basic not-base64!', 'Basic Og==']) {
+		const draft = editMcpHeaders({ authorization: value });
+		expect(draft.auth).toBe('none');
+		expect(buildMcpHeaders(draft).headers).toEqual({ authorization: value });
+	}
+	const empty = editMcpHeaders();
+	empty.auth = 'bearer';
+	empty.token = ' Bearer  ';
+	expect(buildMcpHeaders(empty).error).toBe('Enter a bearer token.');
+	const draft = editMcpHeaders({ AUTHORIZATION: ' bearer   example ', Accept: 'text/event-stream' });
+	expect(draft.auth).toBe('bearer');
+	expect(buildMcpHeaders(draft).headers).toEqual({ Authorization: 'Bearer example', Accept: 'text/event-stream' });
+	draft.rows[0].name = 'X Bad';
+	expect(buildMcpHeaders(draft).error).toContain('invalid name');
+	draft.rows[0] = { name: 'X-Project', value: 'one\r\ntwo' };
+	expect(buildMcpHeaders(draft).error).toContain('line breaks');
+});
+
 test('MCP verification reports authentication and runner executable failures in context', async ({ page }) => {
 	const verificationRequests: { name: string; agent_id: string | null }[] = [];
 	await mockApi(page, {
@@ -6158,7 +6262,7 @@ test('MCP verification reports authentication and runner executable failures in 
 				ok: false,
 				status: 'authentication_required',
 				message: 'The MCP endpoint responded with 401 Unauthorized; authentication is required.',
-				suggestion: 'Add a valid Authorization header, then verify again.',
+				suggestion: "Edit the server's Authentication or HTTP headers, save, and verify again.",
 			},
 			playwright: {
 				ok: false,
