@@ -55,7 +55,7 @@
 				minimap: { enabled: true, maxColumn: 100 },
 				scrollBeyondLastLine: false,
 				renderWhitespace: 'selection',
-				wordWrap: 'off',
+				wordWrap: 'on',
 				bracketPairColorization: { enabled: true },
 				padding: { top: 10, bottom: 10 },
 			});

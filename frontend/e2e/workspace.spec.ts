@@ -4543,14 +4543,16 @@ test('agent files browse Git changes and save Monaco edits with a revision', asy
 	const editor = page.locator('[data-monaco-editor]');
 	await editor.locator('.view-lines').click();
 	await page.keyboard.press('Control+A');
-	await page.keyboard.type('export const greeting = "edited";');
+	const longLine = `export const greeting = "${'hello world '.repeat(40)}";`;
+	await page.keyboard.insertText(longLine);
+	await expect(editor.locator('.view-line').nth(1)).toBeVisible();
 	const saveButton = page.getByRole('button', { name: 'Save' });
 	await expect(saveButton).toBeEnabled();
 	await saveButton.click();
 
 	await expect.poll(() => workspaceSaveRequests).toEqual([{
 		path: 'src/main.ts',
-		content: 'export const greeting = "edited";',
+		content: longLine,
 		expected_revision: 'revision-before-save',
 	}]);
 	await expect(page.getByText('Saved')).toBeVisible();
