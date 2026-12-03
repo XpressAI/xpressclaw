@@ -1,5 +1,7 @@
 <script lang="ts">
 	import { onMount } from 'svelte';
+	import McpHeaderFields from '$lib/components/McpHeaderFields.svelte';
+	import { buildMcpHeaders, editMcpHeaders } from '$lib/mcpHeaders';
 	import { mcpServers } from '$lib/api';
 	import { openExternal } from '$lib/utils';
 	import type { McpServerDefinition, McpVerificationResult } from '$lib/api';
@@ -13,7 +15,8 @@
 	let commandOrUrl = $state('');
 	let argsText = $state('');
 	let environmentText = $state('');
-	let headersText = $state('');
+	let headerDraft = $state(editMcpHeaders());
+	let headerResult = $derived(serverType === 'stdio' ? null : buildMcpHeaders(headerDraft));
 	let saving = $state(false);
 	let deleting = $state<string | null>(null);
 	let confirmDelete = $state<string | null>(null);
@@ -58,7 +61,7 @@
 		commandOrUrl = '';
 		argsText = '';
 		environmentText = '';
-		headersText = '';
+		headerDraft = editMcpHeaders();
 		error = '';
 	}
 
@@ -75,12 +78,12 @@
 		commandOrUrl = serverType === 'stdio' ? server.command ?? '' : server.url ?? '';
 		argsText = server.args.join('\n');
 		environmentText = keyValueLines(server.env);
-		headersText = keyValueLines(server.headers);
+		headerDraft = editMcpHeaders(server.headers);
 		error = '';
 	}
 
 	async function save() {
-		if (!name.trim() || !commandOrUrl.trim() || saving) return;
+		if (!name.trim() || !commandOrUrl.trim() || saving || headerResult?.error) return;
 		saving = true;
 		error = '';
 		try {
@@ -92,7 +95,7 @@
 				args: serverType === 'stdio' ? argsText.split('\n').map((line) => line.trim()).filter(Boolean) : [],
 				env: serverType === 'stdio' ? parseKeyValueLines(environmentText) : {},
 				url: serverType === 'stdio' ? null : commandOrUrl.trim(),
-				headers: serverType === 'stdio' ? {} : parseKeyValueLines(headersText)
+				headers: headerResult?.headers ?? {}
 			});
 			verification = Object.fromEntries(Object.entries(verification).filter(([key]) => key !== savedName));
 			resetForm();
@@ -200,7 +203,7 @@
 	</div>
 
 	{#if showForm}
-		<div class="rounded-xl border border-border bg-card p-4 sm:p-5">
+		<div role="group" aria-label="MCP server configuration" class="rounded-xl border border-border bg-card p-4 sm:p-5">
 			<h2 class="text-sm font-semibold">{editingName ? `Edit ${editingName}` : 'Add MCP server'}</h2>
 			<div class="mt-4 grid gap-4 sm:grid-cols-2">
 				<div>
@@ -223,13 +226,15 @@
 					<div><label for="mcp-env" class="mb-1 block text-xs font-medium text-muted-foreground">Environment</label><textarea id="mcp-env" bind:value={environmentText} rows="4" placeholder={'One KEY=value per line\nAPI_TOKEN=…'} class="w-full rounded-md border border-input bg-background px-3 py-2 font-mono text-xs"></textarea></div>
 				</div>
 			{:else}
-				<div class="mt-4"><label for="mcp-headers" class="mb-1 block text-xs font-medium text-muted-foreground">HTTP headers</label><textarea id="mcp-headers" bind:value={headersText} rows="4" placeholder={'One Name=value per line\nAuthorization=Bearer …'} class="w-full rounded-md border border-input bg-background px-3 py-2 font-mono text-xs"></textarea></div>
+				<div class="mt-4">
+					{#key headerDraft}<McpHeaderFields bind:draft={headerDraft} error={headerResult?.error} />{/key}
+				</div>
 			{/if}
 			<p class="mt-3 text-[11px] leading-relaxed text-muted-foreground">Credentials are stored in the local XpressClaw configuration and supplied only to agents that explicitly attach this server.</p>
 			{#if error}<p class="mt-3 rounded-md border border-destructive/30 bg-destructive/5 px-3 py-2 text-xs text-destructive">{error}</p>{/if}
 			<div class="mt-4 flex justify-end gap-2">
 				<button type="button" onclick={resetForm} class="rounded-md border border-border px-3 py-2 text-xs hover:bg-accent">Cancel</button>
-				<button type="button" onclick={save} disabled={saving || !name.trim() || !commandOrUrl.trim()} class="rounded-md bg-primary px-3 py-2 text-xs font-medium text-primary-foreground hover:bg-primary/90 disabled:opacity-50">{saving ? 'Saving…' : 'Save server'}</button>
+				<button type="button" onclick={save} disabled={saving || !name.trim() || !commandOrUrl.trim() || !!headerResult?.error} class="rounded-md bg-primary px-3 py-2 text-xs font-medium text-primary-foreground hover:bg-primary/90 disabled:opacity-50">{saving ? 'Saving…' : 'Save server'}</button>
 			</div>
 		</div>
 	{/if}
