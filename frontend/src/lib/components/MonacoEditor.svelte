@@ -1,7 +1,10 @@
 <script lang="ts">
 	import { onMount, tick } from 'svelte';
+	import { CodeXml, Eye } from '@lucide/svelte';
 	import MarkdownPreview from './MarkdownPreview.svelte';
 	import type { Monaco } from '$lib/monaco';
+
+	export { markdownViewControls };
 
 	interface Props {
 		value: string;
@@ -17,6 +20,7 @@
 
 	let { value, path, agentId, container = false, modelId, readOnly = false, language, onChange, onSave }: Props = $props();
 	const instanceId = $props.id();
+	const viewButtonClass = "grid h-6 w-6 place-items-center rounded text-muted-foreground hover:bg-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring aria-pressed:bg-accent aria-pressed:text-foreground";
 	let host = $state<HTMLDivElement>();
 	let ready = $state(false);
 	let preview = $state(false);
@@ -115,19 +119,26 @@
 	}
 </script>
 
-<div class="flex h-full min-h-[18rem] w-full flex-col overflow-hidden bg-background" data-monaco-editor>
+{#snippet markdownViewControls()}
 	{#if editorLanguage === 'markdown'}
-		<div role="group" aria-label="Markdown view" class="flex shrink-0 gap-1 border-b border-border px-2 py-1 text-xs">
-			<button type="button" aria-pressed={!preview} onclick={showSource} class="rounded px-2 py-1 hover:bg-accent aria-pressed:bg-accent">Source</button>
-			<button type="button" aria-pressed={preview} onclick={() => preview = true} class="rounded px-2 py-1 hover:bg-accent aria-pressed:bg-accent">Preview</button>
+		<div role="group" aria-label="Markdown view" class="inline-flex shrink-0 items-center rounded-md border border-border p-0.5">
+			<button type="button" aria-label="Source" title="Markdown source" aria-pressed={!preview} onclick={showSource}
+				class={viewButtonClass}>
+				<CodeXml aria-hidden="true" size={14} />
+			</button>
+			<button type="button" aria-label="Preview" title="Markdown preview" aria-pressed={preview} onclick={() => preview = true}
+				class={viewButtonClass}>
+				<Eye aria-hidden="true" size={14} />
+			</button>
 		</div>
 	{/if}
-	<div class="relative min-h-0 flex-1">
-		<div bind:this={host} class="absolute inset-0" class:invisible={showPreview} inert={showPreview}></div>
-		{#if showPreview}
-			<MarkdownPreview {value} {path} {agentId} {container} />
-		{:else if !ready}
-			<div class="absolute inset-0 flex items-center justify-center text-xs text-muted-foreground">Loading editor…</div>
-		{/if}
-	</div>
+{/snippet}
+
+<div class="relative h-full min-h-[18rem] w-full overflow-hidden bg-background" data-monaco-editor>
+	<div bind:this={host} class="absolute inset-0" class:invisible={showPreview} inert={showPreview}></div>
+	{#if showPreview}
+		<MarkdownPreview {value} {path} {agentId} {container} />
+	{:else if !ready}
+		<div class="absolute inset-0 flex items-center justify-center text-xs text-muted-foreground">Loading editor…</div>
+	{/if}
 </div>

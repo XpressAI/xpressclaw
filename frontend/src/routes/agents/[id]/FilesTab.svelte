@@ -23,6 +23,7 @@
 	let directories = $state<Record<string, WorkspaceEntry[]>>({});
 	let expanded = $state<string[]>(['']);
 	let selectedPath = $state('');
+	let fileEditor = $state<ReturnType<typeof MonacoEditor>>();
 	let selectedFile = $state<WorkspaceFile | null>(null);
 	let editorValue = $state('');
 	let fileDiff = $state<WorkspaceGitDiff | null>(null);
@@ -396,7 +397,7 @@
 	{:else}
 		<div class="flex min-h-0 flex-1 flex-col md:flex-row">
 			{#if showTree}
-			<div class="flex max-h-60 w-full shrink-0 flex-col border-b border-border md:max-h-none md:w-64 md:border-b-0 md:border-r">
+			<div class="flex max-h-60 w-full shrink-0 flex-col border-b border-border md:max-h-none md:w-64 md:max-w-[35%] md:border-b-0 md:border-r">
 				{#if git?.files.length}
 					<div class="shrink-0 border-b border-border">
 						<div class="px-3 py-2 text-[10px] font-semibold uppercase tracking-wider text-muted-foreground">Changes</div>
@@ -446,7 +447,8 @@
 							<span class="truncate text-xs" title={selectedPath}>{basename(selectedPath)}</span>
 							{#if dirty}<span class="h-1.5 w-1.5 rounded-full bg-amber-500" title="Unsaved changes"></span>{/if}
 						</div>
-						<div class="flex items-center gap-1.5">
+						<div class="flex shrink-0 items-center gap-1.5">
+							{@render fileEditor?.markdownViewControls()}
 							<div class="flex rounded-md border border-border p-0.5">
 								<button type="button" onclick={() => (viewMode = 'code')} disabled={!selectedFile} class="rounded px-2 py-0.5 text-[10px] disabled:opacity-40 {viewMode === 'code' ? 'bg-accent text-foreground' : 'text-muted-foreground'}">Code</button>
 								<button type="button" onclick={() => (viewMode = 'diff')} class="rounded px-2 py-0.5 text-[10px] {viewMode === 'diff' ? 'bg-accent text-foreground' : 'text-muted-foreground'}">Diff</button>
@@ -463,7 +465,7 @@
 							<div class="flex h-full items-center justify-center text-xs text-muted-foreground">Loading file…</div>
 						{:else if viewMode === 'code' && selectedFile}
 							{#key selectedPath}
-								<MonacoEditor {agentId} value={editorValue} path={selectedPath} onChange={(value) => (editorValue = value)} onSave={saveFile} />
+								<MonacoEditor bind:this={fileEditor} {agentId} value={editorValue} path={selectedPath} onChange={(value) => (editorValue = value)} onSave={saveFile} />
 							{/key}
 						{:else}
 							<MonacoEditor {agentId} value={fileDiff?.diff || 'No tracked diff is available for this file.'} path={`${selectedPath}.diff`} language="diff" readOnly />
