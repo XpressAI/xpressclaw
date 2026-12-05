@@ -627,3 +627,127 @@ test("planning board preserves SSE invalidations received during a cancelled dra
     page.locator('[data-planning-card="task-mid-drag"]'),
   ).toContainText("Urgent hotfix added mid-drag");
 });
+
+test("planning graph renders dependency chains, traces upstream/downstream, and supports controls", async ({
+  page,
+}, info) => {
+  await page.setViewportSize({ width: 1440, height: 960 });
+  const state = await planningApi(page);
+
+  // Wire a multi-hop chain: task-7 (done) -> task-0 (queue) -> task-4 (blocked) -> task-12 (blocked)
+  // plus a delegated subtask task-2 (parent task-0) so all edge types are exercised.
+  state.rows[0].depends_on = ["task-7"];
+  state.rows[4].depends_on = ["task-0"];
+  state.rows[12].depends_on = ["task-4"];
+  state.rows[2].parent_task_id = "task-0";
+
+  await page.goto("/tasks?view=board");
+  await page
+    .getByRole("navigation", { name: "Task views" })
+    .getByRole("button", { name: "Graph", exact: true })
+    .click();
+
+  await expect(page.locator("[data-task-graph]")).toBeVisible();
+  await expect(page.locator("[data-graph-viewport]")).toBeVisible();
+  expect(
+    await page.evaluate(() => localStorage.getItem("xpressclaw.tasks.view")),
+  ).toBe("graph");
+
+  // Under default "Active" status, completed prerequisite task-7 renders as an external reference node.
+  const externalPrereq = page.locator(
+    '[data-graph-node="task-7"][data-graph-external="true"]',
+  );
+  await expect(externalPrereq).toBeVisible();
+  await expect(
+    page.locator('[data-graph-edge="dep:task-7->task-0"]'),
+  ).toHaveAttribute("data-edge-status", "external");
+
+  // Clicking "Show all lanes" includes completed tasks and resolves task-7 to a satisfied dependency.
+  await page.getByRole("button", { name: /Show all lanes/ }).click();
+  await expect(
+    page.locator('[data-graph-node="task-7"][data-graph-external="true"]'),
+  ).toHaveCount(0);
+  await expect(page.locator('[data-graph-node="task-7"]')).toBeVisible();
+  await expect(
+    page.locator('[data-graph-edge="dep:task-7->task-0"]'),
+  ).toHaveAttribute("data-edge-status", "satisfied");
+  await expect(
+    page.locator('[data-graph-edge="dep:task-0->task-4"]'),
+  ).toHaveAttribute("data-edge-status", "blocking");
+  await expect(
+    page.locator('[data-graph-edge="del:task-0->task-2"]'),
+  ).toHaveAttribute("data-edge-kind", "delegation");
+
+  // Topological left-to-right ordering: task-7 < task-0 < task-4 < task-12.
+  const xOf = async (id: string) =>
+    (await page.locator(`[data-graph-node="${id}"]`).boundingBox())!.x;
+  expect(await xOf("task-7")).toBeLessThan(await xOf("task-0"));
+  expect(await xOf("task-0")).toBeLessThan(await xOf("task-4"));
+  expect(await xOf("task-4")).toBeLessThan(await xOf("task-12"));
+
+  // Click task-4 to trace its transitive upstream (task-0, task-7) and downstream (task-12).
+  await page
+    .locator('[data-graph-node="task-4"]')
+    .getByRole("button", { name: /Trace dependencies for/ })
+    .click();
+
+  const traceBar = page.locator("[data-graph-trace-bar]");
+  await expect(traceBar).toBeVisible();
+  await expect(traceBar).toContainText("2 upstream (1 blocking) · 1 downstream");
+  await expect(page.locator('[data-graph-node="task-4"]')).toHaveAttribute(
+    "data-graph-relation",
+    "focus",
+  );
+  await expect(page.locator('[data-graph-node="task-0"]')).toHaveAttribute(
+    "data-graph-relation",
+    "upstream",
+  );
+  await expect(page.locator('[data-graph-node="task-7"]')).toHaveAttribute(
+    "data-graph-relation",
+    "upstream",
+  );
+  await expect(page.locator('[data-graph-node="task-12"]')).toHaveAttribute(
+    "data-graph-relation",
+    "downstream",
+  );
+  await expect(page.locator('[data-graph-node="task-2"]')).toHaveAttribute(
+    "data-graph-relation",
+    "dimmed",
+  );
+
+  await page.screenshot({
+    path: info.outputPath("planning-graph-desktop.png"),
+  });
+
+  // Isolate chain hides dimmed nodes; clearing trace restores them.
+  await traceBar.getByLabel("Isolate chain").check();
+  await expect(page.locator('[data-graph-node="task-2"]')).toHaveCount(0);
+  await traceBar.getByRole("button", { name: "Clear trace" }).click();
+  await expect(traceBar).toHaveCount(0);
+  await expect(page.locator('[data-graph-node="task-2"]')).toBeVisible();
+
+  // Delegation toggle hides/shows parent->subtask edges.
+  await page.getByLabel("Delegation links").uncheck();
+  await expect(
+    page.locator('[data-graph-edge="del:task-0->task-2"]'),
+  ).toHaveCount(0);
+  await page.getByLabel("Delegation links").check();
+  await expect(
+    page.locator('[data-graph-edge="del:task-0->task-2"]'),
+  ).toBeVisible();
+
+  // Standalone tasks section can be hidden with "With dependencies only".
+  await expect(page.locator("[data-graph-standalone]")).toBeVisible();
+  await page.getByLabel("With dependencies only").check();
+  await expect(page.locator("[data-graph-standalone]")).toHaveCount(0);
+  await page.getByLabel("With dependencies only").uncheck();
+
+  // Opening task planning actions works directly from a graph node.
+  await page
+    .locator('[data-graph-node="task-0"]')
+    .getByRole("button", { name: "Actions for Plan API rollout" })
+    .click();
+  await expect(
+    page.getByRole("dialog", { name: "Plan Plan API rollout" }),
+  ).toBeVisible();
+});

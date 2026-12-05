@@ -100,7 +100,7 @@
 
 {#if !compact}
  <div class="mb-3 flex gap-2 px-2 text-[11px] text-muted-foreground" aria-label="Task planning views">
-  <a href="/tasks?view=board" onclick={onnavigate}>Board</a><a href="/tasks?view=timeline" onclick={onnavigate}>Timeline</a><a href="/tasks?view=list" onclick={onnavigate}>List</a>
+  <a href="/tasks?view=board" onclick={onnavigate}>Board</a><a href="/tasks?view=timeline" onclick={onnavigate}>Timeline</a><a href="/tasks?view=graph" onclick={onnavigate}>Graph</a><a href="/tasks?view=list" onclick={onnavigate}>List</a>
  </div>
 {/if}
 {#if compact}
