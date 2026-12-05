@@ -437,27 +437,118 @@ function buildEdgePath(from: GraphNode, to: GraphNode, allNodes: GraphNode[]): s
     return `M ${x1} ${y1} C ${x1 + 48} ${topY}, ${x2 - 48} ${topY}, ${x2} ${y2}`;
   }
 
-  // Multi-column skip edge: gently bow above or below if an intermediate node sits in the corridor.
-  if (to.rank - from.rank > 1 && Math.abs(y2 - y1) < 34) {
-    const midY = (y1 + y2) / 2;
-    const obstructed = allNodes.some(
+  const dx = Math.max(40, Math.min(140, (x2 - x1) * 0.45));
+
+  // Multi-column skip edge: if the direct Bezier intersects any intervening node,
+  // route around all intervening node bounds through a clear horizontal channel.
+  if (to.rank - from.rank > 1) {
+    const intervening = allNodes.filter(
       (n) =>
         n.componentIndex === from.componentIndex &&
         n.rank > from.rank &&
-        n.rank < to.rank &&
-        n.y - 10 <= midY &&
-        n.y + n.height + 10 >= midY,
+        n.rank < to.rank,
     );
-    if (obstructed) {
-      const bow = y1 <= y2 ? -56 : 56;
-      const ctrlX1 = x1 + (x2 - x1) * 0.35;
-      const ctrlX2 = x1 + (x2 - x1) * 0.65;
-      return `M ${x1} ${y1} C ${ctrlX1} ${y1 + bow}, ${ctrlX2} ${y2 + bow}, ${x2} ${y2}`;
+    if (
+      intervening.length > 0 &&
+      cubicIntersectsNodes(x1, y1, x1 + dx, y1, x2 - dx, y2, x2, y2, intervening, to.rank - from.rank)
+    ) {
+      const laneY = pickClearHorizontalLane(y1, y2, intervening);
+      const minInterveningX = Math.min(...intervening.map((n) => n.x));
+      const maxInterveningRight = Math.max(...intervening.map((n) => n.x + n.width));
+      const gutterMargin = 10;
+      const entryX = Math.max(x1 + 12, minInterveningX - gutterMargin);
+      const exitX = Math.min(x2 - 12, maxInterveningRight + gutterMargin);
+      const entryDx = (entryX - x1) * 0.5;
+      const exitDx = (x2 - exitX) * 0.5;
+      return [
+        `M ${x1} ${y1}`,
+        `C ${x1 + entryDx} ${y1}, ${entryX - entryDx} ${laneY}, ${entryX} ${laneY}`,
+        `L ${exitX} ${laneY}`,
+        `C ${exitX + exitDx} ${laneY}, ${x2 - exitDx} ${y2}, ${x2} ${y2}`,
+      ].join(" ");
     }
   }
 
-  const dx = Math.max(40, Math.min(140, (x2 - x1) * 0.45));
   return `M ${x1} ${y1} C ${x1 + dx} ${y1}, ${x2 - dx} ${y2}, ${x2} ${y2}`;
+}
+
+function cubicIntersectsNodes(
+  x0: number,
+  y0: number,
+  cx1: number,
+  cy1: number,
+  cx2: number,
+  cy2: number,
+  x3: number,
+  y3: number,
+  nodes: GraphNode[],
+  rankSpan: number,
+): boolean {
+  const pad = 8;
+  const steps = Math.max(24, rankSpan * 16);
+  for (let i = 1; i < steps; i++) {
+    const t = i / steps;
+    const u = 1 - t;
+    const u2 = u * u;
+    const t2 = t * t;
+    const bx = u2 * u * x0 + 3 * u2 * t * cx1 + 3 * u * t2 * cx2 + t2 * t * x3;
+    const by = u2 * u * y0 + 3 * u2 * t * cy1 + 3 * u * t2 * cy2 + t2 * t * y3;
+    for (const n of nodes) {
+      if (
+        bx >= n.x - pad &&
+        bx <= n.x + n.width + pad &&
+        by >= n.y - pad &&
+        by <= n.y + n.height + pad
+      ) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+function pickClearHorizontalLane(
+  y1: number,
+  y2: number,
+  intervening: GraphNode[],
+): number {
+  const outerClearance = 18;
+  const minGap = 16;
+  const sorted = intervening
+    .map((n) => ({ start: n.y, end: n.y + n.height }))
+    .sort((a, b) => a.start - b.start);
+
+  const bands: { start: number; end: number }[] = [];
+  for (const seg of sorted) {
+    const prev = bands[bands.length - 1];
+    if (!prev || seg.start > prev.end) {
+      bands.push({ ...seg });
+    } else if (seg.end > prev.end) {
+      prev.end = seg.end;
+    }
+  }
+
+  const candidates: number[] = [
+    bands[0].start - outerClearance,
+    bands[bands.length - 1].end + outerClearance,
+  ];
+  for (let i = 0; i < bands.length - 1; i++) {
+    if (bands[i + 1].start - bands[i].end >= minGap) {
+      candidates.push((bands[i].end + bands[i + 1].start) / 2);
+    }
+  }
+
+  let best = candidates[0];
+  let bestCost = Math.abs(best - y1) + Math.abs(best - y2);
+  for (let i = 1; i < candidates.length; i++) {
+    const candidate = candidates[i];
+    const cost = Math.abs(candidate - y1) + Math.abs(candidate - y2);
+    if (cost < bestCost - 1e-6) {
+      best = candidate;
+      bestCost = cost;
+    }
+  }
+  return best;
 }
 
 /**

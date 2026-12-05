@@ -795,3 +795,57 @@ test("planning graph blocking trace excludes external prerequisites and includes
     "Blocking",
   );
 });
+
+test("planning graph routes multi-column skip edges around intermediate card bounds", async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 1440, height: 960 });
+  const state = await planningApi(page);
+
+  // Isolate a simple chain A -> B -> C plus direct skip edge A -> C.
+  for (const row of state.rows) {
+    row.depends_on = [];
+    row.parent_task_id = null;
+  }
+  state.rows[1].depends_on = ["task-0"];
+  state.rows[2].depends_on = ["task-1", "task-0"];
+
+  await page.goto("/tasks?view=graph");
+  await expect(page.locator("[data-task-graph]")).toBeVisible();
+
+  const skipEdge = page.locator('[data-graph-edge="dep:task-0->task-2"]');
+  await expect(skipEdge).toBeVisible();
+
+  // Sample points along the rendered SVG path in stage coordinates and verify
+  // none pass through intermediate card task-1's bounds.
+  const overlapCount = await page.evaluate(() => {
+    const path = document.querySelector(
+      '[data-graph-edge="dep:task-0->task-2"]',
+    ) as SVGPathElement | null;
+    const midCard = document.querySelector(
+      '[data-graph-node="task-1"]',
+    ) as HTMLElement | null;
+    if (!path || !midCard) return -1;
+
+    const left = parseFloat(midCard.style.left);
+    const top = parseFloat(midCard.style.top);
+    const width = parseFloat(midCard.style.width);
+    const height = parseFloat(midCard.style.height);
+    const total = path.getTotalLength();
+    let hits = 0;
+    for (let i = 0; i <= 80; i++) {
+      const pt = path.getPointAtLength((total * i) / 80);
+      if (
+        pt.x >= left &&
+        pt.x <= left + width &&
+        pt.y >= top &&
+        pt.y <= top + height
+      ) {
+        hits++;
+      }
+    }
+    return hits;
+  });
+
+  expect(overlapCount).toBe(0);
+});
