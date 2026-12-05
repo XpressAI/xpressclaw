@@ -1,6 +1,6 @@
 # Plan tasks across projects
 
-Open **Tasks** and choose **Board**, **Timeline / Gantt**, or **List**. The Tasks
+Open **Tasks** and choose **Board**, **Timeline / Gantt**, **Graph**, or **List**. The Tasks
 sidebar also links to these views. Filters narrow the same task collection by
 Project, Agent, and status. Search includes task text and saved conversation
 history. Project and Agent names remain on every card. Durable subtasks appear
@@ -66,6 +66,26 @@ estimates. Tasks without a planned start remain visible as Unscheduled. Dependen
 links open their existing task details. Group by Project or Agent and navigate
 by two-week windows, or enter a date. Dragging a marker preserves its local time
 on the chosen day; the picker gives precise control.
+
+## Dependency graph
+
+The **Graph** view arranges connected tasks from left (prerequisites) to right
+(dependents) in topological layers so dependency chains are easy to trace:
+
+![Task dependency graph view](assets/task-dependency-graph.png)
+
+- **Blocking dependencies** (unfinished prerequisites) use amber arrows;
+  **completed dependencies** use green arrows; **delegated subtasks** use dashed
+  violet arrows (toggleable with **Delegation links**).
+- Click any task node to highlight its full transitive upstream prerequisites
+  and downstream dependents, inspect counts in the trace bar, jump to directly
+  connected nodes, or **Isolate chain** to hide unrelated tasks.
+- Prerequisites outside the active filter (for example, completed tasks when
+  viewing **Active** tasks) appear as dashed reference nodes with a one-click
+  **Show all lanes** shortcut.
+- Tasks without dependencies in the current view appear in a compact
+  **Independent tasks** grid below the canvas (or can be hidden with
+  **With dependencies only**).
 
 ## Phone and narrow panes
 

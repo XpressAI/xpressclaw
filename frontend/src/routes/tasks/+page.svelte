@@ -26,6 +26,7 @@
   import TaskCard from "$lib/components/planning/TaskCard.svelte";
   import TaskActions from "$lib/components/planning/TaskActions.svelte";
   import TaskTimeline from "$lib/components/planning/TaskTimeline.svelte";
+  import TaskGraph from "$lib/components/planning/TaskGraph.svelte";
   import CreateTask from "$lib/components/planning/CreateTask.svelte";
   let { route = "/tasks" }: { route?: string } = $props();
   const paneActive = usePaneActive();
@@ -40,7 +41,7 @@
         appliedRoute = next;
         const url = new URL(next, location.origin);
         const mode = url.searchParams.get("view");
-        if (mode && ["board", "timeline", "list"].includes(mode))
+        if (mode && ["board", "timeline", "graph", "list"].includes(mode))
           view = mode as View;
         applyRouteFilters(url);
         reset();
@@ -58,7 +59,7 @@
       (button ?? root).focus();
     });
   }
-  type View = "board" | "timeline" | "list";
+  type View = "board" | "timeline" | "graph" | "list";
   type Sort = "planning" | "newest";
   let root: HTMLDivElement;
   let scroller: HTMLDivElement;
@@ -94,7 +95,7 @@
   let dragging = $state<Task | null>(null);
   let saving = $state(false);
   let generation = 0;
-  const pageSize = $derived(view === "list" ? 20 : 100);
+  const pageSize = $derived(view === "list" ? 20 : view === "graph" ? 200 : 100);
   const pages = $derived(Math.max(1, Math.ceil(total / pageSize)));
   const columns = $derived(
     lanes.filter(
@@ -126,7 +127,7 @@
     const saved =
       url.searchParams.get("view") ??
       localStorage.getItem("xpressclaw.tasks.view");
-    if (["board", "timeline", "list"].includes(saved ?? ""))
+    if (["board", "timeline", "graph", "list"].includes(saved ?? ""))
       view = saved as View;
     applyRouteFilters(url);
     void Promise.all([agents.list(), projects.list()])
@@ -424,7 +425,7 @@
   </header>
   <div class="top-controls">
     <nav aria-label="Task views">
-      {#each [["board", "Board"], ["timeline", "Timeline / Gantt"], ["list", "List"]] as [id, label]}<button
+      {#each [["board", "Board"], ["timeline", "Timeline / Gantt"], ["graph", "Graph"], ["list", "List"]] as [id, label]}<button
           aria-pressed={view === id}
           onclick={() => setView(id as View)}>{label}</button
         >{/each}
@@ -590,6 +591,13 @@
         onactions={(task) => openActions(task, true)}
         ondrag={startDrag}
         ondate={dropDate}
+      />{:else if view === "graph"}<TaskGraph
+        {taskList}
+        {status}
+        {projectName}
+        {agentName}
+        onactions={(task) => openActions(task)}
+        onshowall={() => setStatus("all")}
       />{:else}<div class="task-list" data-task-list>
         {#each taskList as task (task.id)}<div
             data-task-row
@@ -623,7 +631,7 @@
       </nav>{/if}
   </div>
   <footer role="group" class="mobile-controls" aria-label="Task controls">
-    {#each [["board", "Board"], ["timeline", "Timeline"], ["list", "List"]] as [id, label]}<button
+    {#each [["board", "Board"], ["timeline", "Timeline"], ["graph", "Graph"], ["list", "List"]] as [id, label]}<button
         aria-pressed={view === id}
         onclick={() => setView(id as View)}>{label}</button
       >{/each}<button onclick={openFilters}>Filters</button
