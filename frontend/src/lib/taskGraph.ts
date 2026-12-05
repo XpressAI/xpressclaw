@@ -85,11 +85,6 @@ interface RawEdge {
   status: GraphEdgeStatus;
 }
 
-function isTaskDone(task: Task | null): boolean {
-  if (!task) return false;
-  return task.status === "completed" || task.status === "cancelled" || taskLane(task) === "done";
-}
-
 export function buildTaskGraph(
   taskList: Task[],
   options: TaskGraphOptions,
@@ -473,9 +468,7 @@ export function computeTaskTrace(
   layout: TaskGraphLayout,
   focusId: string | null,
 ): TaskGraphTrace | null {
-  if (!focusId) return null;
-  const nodeById = new Map(layout.nodes.map((node) => [node.id, node]));
-  if (!nodeById.has(focusId)) return null;
+  if (!focusId || !layout.nodes.some((node) => node.id === focusId)) return null;
 
   const incoming = new Map<string, GraphEdge[]>();
   const outgoing = new Map<string, GraphEdge[]>();
@@ -498,13 +491,12 @@ export function computeTaskTrace(
     for (const edge of incoming.get(curr) ?? []) {
       upstreamEdgeIds.add(edge.id);
       if (curr === focusId) directUpstreamNodes.add(edge.from);
+      if (edge.from !== focusId && edge.status === "blocking") {
+        blockingUpstreamNodes.add(edge.from);
+      }
       if (!upVisited.has(edge.from)) {
         upVisited.add(edge.from);
         upstreamNodes.add(edge.from);
-        const srcNode = nodeById.get(edge.from);
-        if (edge.kind === "dependency" && srcNode && !isTaskDone(srcNode.task)) {
-          blockingUpstreamNodes.add(edge.from);
-        }
         upQueue.push(edge.from);
       }
     }

@@ -751,3 +751,47 @@ test("planning graph renders dependency chains, traces upstream/downstream, and 
     page.getByRole("dialog", { name: "Plan Plan API rollout" }),
   ).toBeVisible();
 });
+
+test("planning graph blocking trace excludes external prerequisites and includes cancelled prerequisites", async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 1440, height: 960 });
+  const state = await planningApi(page);
+
+  // Completed prerequisite outside the default Active filter: task-7 -> task-0 -> task-4.
+  state.rows[0].depends_on = ["task-7"];
+  state.rows[4].depends_on = ["task-0"];
+
+  // Cancelled prerequisite still blocks execution: task-15 (cancelled) -> task-20 (blocked).
+  state.rows[15].status = "cancelled";
+  state.rows[15].planning.lane = "done";
+  state.rows[20].depends_on = ["task-15"];
+
+  await page.goto("/tasks?view=graph");
+  await expect(page.locator("[data-task-graph]")).toBeVisible();
+
+  // Under default Active filter, external prerequisite task-7 must not be counted as a confirmed blocker.
+  await expect(
+    page.locator('[data-graph-edge="dep:task-7->task-0"]'),
+  ).toHaveAttribute("data-edge-status", "external");
+  await page
+    .locator('[data-graph-node="task-4"]')
+    .getByRole("button", { name: /Trace dependencies for/ })
+    .click();
+  const traceBar = page.locator("[data-graph-trace-bar]");
+  await expect(traceBar).toContainText("2 upstream (1 blocking) · 0 downstream");
+
+  // Switching to all lanes resolves task-15 as cancelled; its edge and trace count remain blocking.
+  await page.getByRole("button", { name: /Show all lanes/ }).click();
+  await expect(
+    page.locator('[data-graph-edge="dep:task-15->task-20"]'),
+  ).toHaveAttribute("data-edge-status", "blocking");
+  await page
+    .locator('[data-graph-node="task-20"]')
+    .getByRole("button", { name: /Trace dependencies for/ })
+    .click();
+  await expect(traceBar).toContainText("1 upstream (1 blocking) · 0 downstream");
+  await expect(page.locator('[data-graph-node="task-15"]')).toContainText(
+    "Blocking",
+  );
+});
