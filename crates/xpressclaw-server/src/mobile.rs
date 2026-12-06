@@ -1271,6 +1271,24 @@ const NOTIFY_RETRY_BASE: Duration = Duration::from_secs(5);
 const NOTIFY_RETRY_MAX: Duration = Duration::from_secs(120);
 const NOTIFY_RETRY_MAX_ATTEMPTS: u32 = 6;
 const RTDB_SSE_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(20);
+const RTDB_HEALTHY_STREAM_THRESHOLD: Duration = Duration::from_secs(30);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StreamExit {
+    PlannedRefresh,
+    DisabledOrSwitched,
+    UnexpectedDisconnect,
+}
+
+fn next_reconnect_backoff(current: Duration, stream_uptime: Duration) -> (Duration, Duration) {
+    let delay = if stream_uptime >= RTDB_HEALTHY_STREAM_THRESHOLD {
+        RTDB_RECONNECT_BASE
+    } else {
+        current
+    };
+    let next = (delay * 2).min(RTDB_RECONNECT_MAX);
+    (delay, next)
+}
 
 #[derive(Debug, Default)]
 struct NotifyRetryState {
@@ -1427,7 +1445,6 @@ pub async fn run(state: AppState) {
 
         let mut response = match sse_connect {
             Ok(Ok(resp)) if resp.status().is_success() => {
-                backoff = RTDB_RECONNECT_BASE;
                 // Mark online presence once the SSE stream is established.
                 let _ = rtdb_put(
                     &rest_client,
@@ -1480,6 +1497,7 @@ pub async fn run(state: AppState) {
             }
         };
 
+        let connected_at = Instant::now();
         let mut line_buf: Vec<u8> = Vec::new();
         let mut current_event = String::new();
         let mut current_data = String::new();
@@ -1506,7 +1524,7 @@ pub async fn run(state: AppState) {
             }
         }
 
-        loop {
+        let stream_exit = loop {
             let token_sleep =
                 tokio::time::sleep_until(tokio::time::Instant::from_std(auth.refresh_at));
             let retry_sleep = async {
@@ -1520,13 +1538,13 @@ pub async fn run(state: AppState) {
             tokio::select! {
                 _ = token_sleep => {
                     // Refresh Firebase ID token cleanly (~once per 55 minutes).
-                    break;
+                    break StreamExit::PlannedRefresh;
                 }
                 _ = retry_sleep => {
                     notify_retry.next_attempt_at = None;
                     let current_cfg = Settings::load(&state.config().system.data_dir).unwrap_or_else(|_| config.clone());
                     if !current_cfg.enabled {
-                        break;
+                        break StreamExit::DisabledOrSwitched;
                     }
                     match flush_events_if_any(&state, &current_cfg, &mut tracker).await {
                         Ok(sent) => {
@@ -1556,19 +1574,19 @@ pub async fn run(state: AppState) {
                             }),
                         )
                         .await;
-                        break;
+                        break StreamExit::DisabledOrSwitched;
                     }
                     // Reload preferences without dropping SSE stream.
                 }
                 changed = ui_rx.changed() => {
                     if changed.is_err() {
-                        break;
+                        break StreamExit::DisabledOrSwitched;
                     }
                     tokio::time::sleep(UI_COALESCE_WINDOW).await;
                     let _ = ui_rx.borrow_and_update();
                     let current_cfg = Settings::load(&state.config().system.data_dir).unwrap_or_else(|_| config.clone());
                     if !current_cfg.enabled {
-                        break;
+                        break StreamExit::DisabledOrSwitched;
                     }
                     notify_retry.reset_for_fresh_trigger();
                     match flush_events_if_any(&state, &current_cfg, &mut tracker).await {
@@ -1606,10 +1624,10 @@ pub async fn run(state: AppState) {
                         Ok(Ok(Some(bytes))) => {
                             if line_buf.len() + bytes.len() > MAX_SSE_LINE_BYTES {
                                 tracing::warn!("Mobile relay SSE buffer exceeded limit; reconnecting");
-                                break;
+                                break StreamExit::UnexpectedDisconnect;
                             }
                             line_buf.extend_from_slice(&bytes);
-                            let mut reconnect = false;
+                            let mut frame_exit: Option<StreamExit> = None;
                             while let Some(pos) = line_buf.iter().position(|&b| b == b'\n') {
                                 let raw_line: Vec<u8> = line_buf.drain(..=pos).collect();
                                 let line = String::from_utf8_lossy(&raw_line)
@@ -1621,7 +1639,7 @@ pub async fn run(state: AppState) {
                                             match ev {
                                                 RtdbSseEvent::KeepAlive => {}
                                                 RtdbSseEvent::AuthRevoked | RtdbSseEvent::Cancel => {
-                                                    reconnect = true;
+                                                    frame_exit = Some(StreamExit::UnexpectedDisconnect);
                                                 }
                                                 RtdbSseEvent::Requests(commands) => {
                                                     active_session_until = Some(Instant::now() + ACTIVE_SESSION_WINDOW);
@@ -1630,7 +1648,7 @@ pub async fn run(state: AppState) {
                                                     if !current_cfg.enabled
                                                         || current_cfg.instance_id.as_deref() != Some(instance_id.as_str())
                                                     {
-                                                        reconnect = true;
+                                                        frame_exit = Some(StreamExit::DisabledOrSwitched);
                                                         break;
                                                     }
                                                     for cmd in commands {
@@ -1652,7 +1670,7 @@ pub async fn run(state: AppState) {
                                         current_event.clear();
                                         current_data.clear();
                                     }
-                                    if reconnect {
+                                    if frame_exit.is_some() {
                                         break;
                                     }
                                 } else if let Some(rest) = line.strip_prefix("event:") {
@@ -1664,18 +1682,39 @@ pub async fn run(state: AppState) {
                                     current_data.push_str(rest.trim_start());
                                 }
                             }
-                            if reconnect {
-                                break;
+                            if let Some(exit) = frame_exit {
+                                break exit;
                             }
                         }
                         Ok(Ok(None)) => {
-                            // Stream closed cleanly by server; reconnect.
-                            break;
+                            // Stream closed by server; back off before reconnecting.
+                            break StreamExit::UnexpectedDisconnect;
                         }
                         Ok(Err(_)) | Err(_) => {
-                            // Network error or keep-alive timeout; reconnect.
-                            break;
+                            // Network error or keep-alive timeout; back off before reconnecting.
+                            break StreamExit::UnexpectedDisconnect;
                         }
+                    }
+                }
+            }
+        };
+
+        match stream_exit {
+            StreamExit::PlannedRefresh | StreamExit::DisabledOrSwitched => {
+                backoff = RTDB_RECONNECT_BASE;
+            }
+            StreamExit::UnexpectedDisconnect => {
+                let (delay, next_backoff) = next_reconnect_backoff(backoff, connected_at.elapsed());
+                {
+                    let mut status = state.mobile_status.write().unwrap();
+                    status.connected = false;
+                }
+                tokio::select! {
+                    _ = tokio::time::sleep(delay) => {
+                        backoff = next_backoff;
+                    }
+                    _ = state.mobile_wakeup.notified() => {
+                        backoff = RTDB_RECONNECT_BASE;
                     }
                 }
             }
@@ -4716,5 +4755,25 @@ mod tests {
         let search_tasks = searched["tasks"].as_array().unwrap();
         assert_eq!(search_tasks.len(), 1);
         assert_eq!(search_tasks[0]["id"], older.id);
+    }
+
+    #[test]
+    fn reconnect_backoff_escalates_on_short_streams_and_resets_after_healthy_uptime() {
+        let mut backoff = RTDB_RECONNECT_BASE;
+        let (delay1, next1) = next_reconnect_backoff(backoff, Duration::from_millis(50));
+        assert_eq!(delay1, RTDB_RECONNECT_BASE);
+        assert_eq!(next1, RTDB_RECONNECT_BASE * 2);
+        backoff = next1;
+
+        let (delay2, next2) = next_reconnect_backoff(backoff, Duration::from_secs(2));
+        assert_eq!(delay2, RTDB_RECONNECT_BASE * 2);
+        assert_eq!(next2, RTDB_RECONNECT_BASE * 4);
+        backoff = next2;
+
+        // After staying healthy for >= RTDB_HEALTHY_STREAM_THRESHOLD, delay resets to base.
+        let (delay_healthy, next_healthy) =
+            next_reconnect_backoff(backoff, RTDB_HEALTHY_STREAM_THRESHOLD);
+        assert_eq!(delay_healthy, RTDB_RECONNECT_BASE);
+        assert_eq!(next_healthy, RTDB_RECONNECT_BASE * 2);
     }
 }
