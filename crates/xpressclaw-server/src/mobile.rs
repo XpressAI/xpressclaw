@@ -624,6 +624,32 @@ struct SyncStage {
     emitted_event_ids: Vec<String>,
     fulfilled_task_fetches: Vec<String>,
     fulfilled_conv_fetches: Vec<String>,
+    has_more_messages: bool,
+}
+
+/// Select a bounded batch of messages.
+///
+/// Initial preview syncs (`incremental == false`) keep the newest `cap` entries
+/// so mobile opens on recent context. Incremental syncs (`incremental == true`)
+/// drain from the oldest unsynced entry in ascending order so advancing the
+/// watermark never skips messages when a burst exceeds `cap` or the global sync
+/// budget. Returns `(selected, has_more)`.
+fn select_message_batch<T: Clone>(
+    messages: Vec<T>,
+    cap: usize,
+    incremental: bool,
+) -> (Vec<T>, bool) {
+    if cap == 0 {
+        return (Vec::new(), incremental && !messages.is_empty());
+    }
+    if messages.len() <= cap {
+        return (messages, false);
+    }
+    if incremental {
+        (messages[..cap].to_vec(), true)
+    } else {
+        (messages[messages.len() - cap..].to_vec(), false)
+    }
 }
 
 /// Long-running background synchronization and command dispatch loop.
@@ -732,7 +758,7 @@ async fn sync_once(
         tracker.pending_conv_message_fetches.remove(&conv_id);
     }
 
-    let mut resync_now = false;
+    let mut resync_now = stage.has_more_messages;
     let delivery_started = Instant::now();
     for command in response.pending_commands {
         if delivery_started.elapsed() > Duration::from_secs(25) {
@@ -852,18 +878,14 @@ fn build_sync_stage(
     let mut events_json = Vec::new();
     let mut emitted_event_ids = Vec::new();
     let mut total_messages_budget = MAX_TOTAL_MESSAGES_PER_SYNC;
+    let mut has_more_messages = false;
 
     // Fulfill any explicit fetch_task_messages commands first.
     for (task_id, after_id) in &tracker.pending_task_message_fetches {
         if let Ok(messages) = task_conv.get_messages_after(task_id, *after_id) {
-            let slice: Vec<_> = messages
-                .into_iter()
-                .rev()
-                .take(MAX_FETCH_MESSAGES)
-                .collect::<Vec<_>>()
-                .into_iter()
-                .rev()
-                .collect();
+            let (slice, more) =
+                select_message_batch(messages, MAX_FETCH_MESSAGES, after_id.is_some());
+            has_more_messages |= more;
             if let Some(last) = slice.last() {
                 next_task_msg_ids.insert(task_id.clone(), last.id);
             }
@@ -919,31 +941,31 @@ fn build_sync_stage(
         }));
 
         // Incremental task messages sync (skip if already explicitly fetched above).
-        if !task_messages_map.contains_key(&task.id) && total_messages_budget > 0 {
+        if !task_messages_map.contains_key(&task.id) {
             let last_synced = tracker.task_last_synced_msg_id.get(&task.id).copied();
             if last_synced.is_some() || idx < MAX_INITIAL_MESSAGE_OWNERS {
                 if let Ok(messages) = task_conv.get_messages_after(&task.id, last_synced) {
                     if !messages.is_empty() {
-                        let cap = if last_synced.is_some() {
+                        let incremental = last_synced.is_some();
+                        let cap = if incremental {
                             MAX_INCREMENTAL_MESSAGES_PER_OWNER
                         } else {
                             MAX_INITIAL_MESSAGES_PER_OWNER
                         }
                         .min(total_messages_budget);
-                        let selected: Vec<_> = if messages.len() > cap {
-                            messages[messages.len() - cap..].to_vec()
-                        } else {
-                            messages
-                        };
-                        if let Some(last) = selected.last() {
-                            next_task_msg_ids.insert(task.id.clone(), last.id);
+                        let (selected, more) = select_message_batch(messages, cap, incremental);
+                        has_more_messages |= more;
+                        if !selected.is_empty() {
+                            if let Some(last) = selected.last() {
+                                next_task_msg_ids.insert(task.id.clone(), last.id);
+                            }
+                            total_messages_budget =
+                                total_messages_budget.saturating_sub(selected.len());
+                            task_messages_map.insert(
+                                task.id.clone(),
+                                Value::Array(selected.iter().map(encode_task_message).collect()),
+                            );
                         }
-                        total_messages_budget =
-                            total_messages_budget.saturating_sub(selected.len());
-                        task_messages_map.insert(
-                            task.id.clone(),
-                            Value::Array(selected.iter().map(encode_task_message).collect()),
-                        );
                     }
                 }
             }
@@ -1003,11 +1025,9 @@ fn build_sync_stage(
             None => conv_mgr.get_messages(conv_id, MAX_FETCH_MESSAGES as i64, None),
         };
         if let Ok(messages) = fetched {
-            let slice: Vec<_> = if messages.len() > MAX_FETCH_MESSAGES {
-                messages[messages.len() - MAX_FETCH_MESSAGES..].to_vec()
-            } else {
-                messages
-            };
+            let (slice, more) =
+                select_message_batch(messages, MAX_FETCH_MESSAGES, after_id.is_some());
+            has_more_messages |= more;
             if let Some(last) = slice.last() {
                 next_conv_msg_ids.insert(conv_id.clone(), last.id);
             }
@@ -1049,6 +1069,7 @@ fn build_sync_stage(
         // Track assistant message notifications and incremental sync
         let last_synced = tracker.conv_last_synced_msg_id.get(&conv.id).copied();
         let prev_assistant = tracker.conv_last_assistant_msg_id.get(&conv.id).copied();
+        let incremental = last_synced.is_some();
 
         let new_messages = if let Some(pivot) = last_synced {
             conv_mgr
@@ -1062,12 +1083,25 @@ fn build_sync_stage(
             Vec::new()
         };
 
-        if let Some(latest_assistant) = new_messages.iter().rev().find(|m| m.sender_type != "user")
-        {
+        let selected = if !conv_messages_map.contains_key(&conv.id) && !new_messages.is_empty() {
+            let cap = if incremental {
+                MAX_INCREMENTAL_MESSAGES_PER_OWNER
+            } else {
+                MAX_INITIAL_MESSAGES_PER_OWNER
+            }
+            .min(total_messages_budget);
+            let (batch, more) = select_message_batch(new_messages, cap, incremental);
+            has_more_messages |= more;
+            batch
+        } else {
+            new_messages
+        };
+
+        if let Some(latest_assistant) = selected.iter().rev().find(|m| m.sender_type != "user") {
             next_conv_assistant_ids.insert(conv.id.clone(), latest_assistant.id);
             if tracker.initialized && config.notifications.conversation_reply {
                 let threshold = prev_assistant.unwrap_or(0);
-                for msg in new_messages
+                for msg in selected
                     .iter()
                     .filter(|m| m.sender_type != "user" && m.id > threshold)
                 {
@@ -1102,21 +1136,7 @@ fn build_sync_stage(
             next_conv_assistant_ids.insert(conv.id.clone(), prev);
         }
 
-        if !conv_messages_map.contains_key(&conv.id)
-            && !new_messages.is_empty()
-            && total_messages_budget > 0
-        {
-            let cap = if last_synced.is_some() {
-                MAX_INCREMENTAL_MESSAGES_PER_OWNER
-            } else {
-                MAX_INITIAL_MESSAGES_PER_OWNER
-            }
-            .min(total_messages_budget);
-            let selected: Vec<_> = if new_messages.len() > cap {
-                new_messages[new_messages.len() - cap..].to_vec()
-            } else {
-                new_messages
-            };
+        if !conv_messages_map.contains_key(&conv.id) && !selected.is_empty() {
             if let Some(last) = selected.last() {
                 next_conv_msg_ids.insert(conv.id.clone(), last.id);
             }
@@ -1237,6 +1257,7 @@ fn build_sync_stage(
         emitted_event_ids,
         fulfilled_task_fetches,
         fulfilled_conv_fetches,
+        has_more_messages,
     })
 }
 
@@ -1771,26 +1792,74 @@ async fn cmd_task_status(state: &AppState, payload: &Value) -> Result<Value, Str
             .cancel_task_attempts(task_id, "Work cancelled from mobile")
             .map_err(|e| e.to_string())?
         {
-            let _ = WorkflowEngine::new(state.db.clone()).on_task_completed(
+            if let Err(error) = WorkflowEngine::new(state.db.clone()).on_task_completed(
                 task_id,
                 "cancelled",
                 "Work cancelled from mobile",
-            );
+            ) {
+                tracing::warn!(
+                    task_id = task_id,
+                    error = %error,
+                    "failed to release workflows attached to mobile-cancelled task"
+                );
+            }
             state.elicitations.cancel_task(task_id);
+
+            let mut sessions_to_stop = std::collections::BTreeMap::<String, bool>::new();
             for attempt in &cancelled {
                 state.elicitations.cancel_attempt(&attempt.id);
-            }
-            let _ = state.db.with_conn(|conn| {
-                for queue_id in cancelled.iter().filter_map(|attempt| attempt.queue_id) {
-                    conn.execute(
-                        "UPDATE task_queue SET status = 'failed', completed_at = CURRENT_TIMESTAMP,
-                            harness_response = 'cancelled from mobile'
-                         WHERE id = ?1 AND status = 'running'",
-                        [queue_id],
-                    )?;
+                if let Err(error) = state.interrupt_attempt(&attempt.id).await {
+                    tracing::warn!(
+                        task_id = task_id,
+                        attempt_id = %attempt.id,
+                        error = %error,
+                        "failed to interrupt active ACP attempt during mobile task cancellation"
+                    );
                 }
-                Ok::<_, xpressclaw_core::error::Error>(())
-            });
+                sessions_to_stop
+                    .entry(attempt.session_id.clone())
+                    .and_modify(|has_container| {
+                        *has_container |= attempt.container_id.is_some();
+                    })
+                    .or_insert(attempt.container_id.is_some());
+            }
+
+            // Stop affected container-backed sessions before releasing running
+            // queue leases (matching routes/tasks.rs cancellation cleanup).
+            let docker = state.docker().await;
+            let mut stopped_sessions = std::collections::BTreeSet::new();
+            for (session_id, has_container) in sessions_to_stop {
+                let stopped = if !has_container {
+                    true
+                } else if let Some(docker) = docker.as_ref() {
+                    docker.stop_preserving(&session_id).await.is_ok()
+                } else {
+                    false
+                };
+                if stopped {
+                    stopped_sessions.insert(session_id);
+                }
+            }
+            for attempt in &cancelled {
+                if stopped_sessions.contains(&attempt.session_id) {
+                    let _ = sessions.clear_container(&attempt.id);
+                }
+            }
+
+            state
+                .db
+                .with_conn(|conn| {
+                    for queue_id in cancelled.iter().filter_map(|attempt| attempt.queue_id) {
+                        conn.execute(
+                            "UPDATE task_queue SET status = 'failed', completed_at = CURRENT_TIMESTAMP,
+                                harness_response = 'cancelled from mobile'
+                             WHERE id = ?1 AND status = 'running'",
+                            [queue_id],
+                        )?;
+                    }
+                    Ok::<_, xpressclaw_core::error::Error>(())
+                })
+                .map_err(|e| e.to_string())?;
         }
     } else {
         let task = board
@@ -3323,5 +3392,35 @@ flows:
         assert_eq!(after_disc["enabled"], false);
 
         server_task.abort();
+    }
+
+    #[test]
+    fn incremental_message_batch_drains_oldest_first_without_skipping() {
+        let items: Vec<i64> = (1..=60).collect();
+
+        // Initial preview keeps newest `cap` entries.
+        let (initial, has_more_initial) = select_message_batch(items.clone(), 20, false);
+        assert_eq!(initial, (41..=60).collect::<Vec<_>>());
+        assert!(!has_more_initial);
+
+        // Incremental drain walks oldest-first and sets `has_more` until empty.
+        let mut cursor = 0_i64;
+        let mut drained = Vec::new();
+        loop {
+            let unsynced: Vec<i64> = items.iter().copied().filter(|&id| id > cursor).collect();
+            let (batch, has_more) = select_message_batch(unsynced, 25, true);
+            assert!(!batch.is_empty());
+            cursor = *batch.last().unwrap();
+            drained.extend(batch);
+            if !has_more {
+                break;
+            }
+        }
+        assert_eq!(drained, items);
+
+        // Zero budget leaves watermark untouched and signals more pending.
+        let (empty, has_more_zero) = select_message_batch(items, 0, true);
+        assert!(empty.is_empty());
+        assert!(has_more_zero);
     }
 }

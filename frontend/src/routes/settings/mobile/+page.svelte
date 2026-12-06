@@ -88,26 +88,34 @@
 		workflow_finished: true
 	});
 	let busy = $state(false);
+	let prefsDirty = $state(false);
 	let error = $state('');
 	let notice = $state('');
 	let confirmDisconnect = $state(false);
 	let stopped = false;
+	let loadGeneration = 0;
 
-	function applyConfig(value: MobileSettings) {
+	function applyConfig(value: MobileSettings, options?: { preservePrefs?: boolean }) {
 		config = value;
-		if (value.base_url) baseUrl = value.base_url;
-		if (value.name) name = value.name;
-		if (value.notifications) prefs = { ...value.notifications };
+		if (!options?.preservePrefs) {
+			if (value.base_url) baseUrl = value.base_url;
+			if (value.name) name = value.name;
+			if (value.notifications && !prefsDirty) {
+				prefs = { ...value.notifications };
+			}
+		}
 	}
 
-	async function load() {
+	async function load(options?: { background?: boolean }) {
+		const generation = options?.background ? loadGeneration : ++loadGeneration;
 		const value = await request<MobileSettings>(endpoint);
-		if (stopped) return;
-		applyConfig(value);
+		if (stopped || generation !== loadGeneration) return;
+		applyConfig(value, { preservePrefs: options?.background || prefsDirty });
 	}
 
 	async function action(work: () => Promise<void>) {
 		if (busy) return;
+		loadGeneration += 1;
 		busy = true;
 		error = '';
 		notice = '';
@@ -151,6 +159,7 @@
 				method: 'PUT',
 				body: JSON.stringify(prefs)
 			});
+			prefsDirty = false;
 			applyConfig(updated);
 			notice = 'Notification preferences saved.';
 		});
@@ -161,6 +170,7 @@
 			const result = await request<{ remote_revoked: boolean }>(endpoint, {
 				method: 'DELETE'
 			});
+			prefsDirty = false;
 			await load();
 			confirmDisconnect = false;
 			notice = result.remote_revoked
@@ -181,7 +191,7 @@
 		});
 		const timer = setInterval(() => {
 			if (!busy && !stopped && config?.paired) {
-				void load().catch(() => {});
+				void load({ background: true }).catch(() => {});
 			}
 		}, 10_000);
 		return () => {
@@ -375,6 +385,7 @@
 						<input
 							type="checkbox"
 							bind:checked={prefs[item.key]}
+							onchange={() => (prefsDirty = true)}
 							disabled={busy}
 							class="mt-1 h-4 w-4 rounded border-input"
 						/>
