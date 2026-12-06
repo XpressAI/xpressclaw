@@ -6545,6 +6545,7 @@ test('automation and settings pages show context-specific sidebar lists', async 
 		'P Profile',
 		'S Speech',
 		'X Xpress AI Connect',
+		'Mo Mobile App',
 		'↕ Project sync',
 		'C Local collaboration',
 		'N Proxy',
@@ -6567,7 +6568,7 @@ test('automation and settings pages show context-specific sidebar lists', async 
 	await page.locator('aside:visible').getByRole('button', { name: 'Close', exact: true }).click();
 	await page.locator('nav a[href="/settings"]:visible').click();
 	await page.getByRole('button', { name: 'Open agent switcher' }).click();
-	await expect(page.locator('aside:visible [data-sidebar-mode="settings"] [data-sidebar-setting]')).toHaveCount(8);
+	await expect(page.locator('aside:visible [data-sidebar-mode="settings"] [data-sidebar-setting]')).toHaveCount(9);
 	await expect(page.getByRole('navigation', { name: 'Settings sections' })).toHaveCount(0);
 	expect(await page.evaluate(() => document.documentElement.scrollWidth <= document.documentElement.clientWidth)).toBe(true);
 });
