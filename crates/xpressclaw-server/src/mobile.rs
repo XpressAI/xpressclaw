@@ -2345,6 +2345,38 @@ fn open_workspace_dir(root: &FsPath) -> Result<Dir, String> {
         .map_err(|error| format!("workspace is unavailable: {error}"))
 }
 
+fn open_regular_file_nonblocking(
+    workspace: &Dir,
+    relative: &FsPath,
+) -> std::io::Result<cap_std::fs::File> {
+    let mut options = cap_std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use cap_std::fs::OpenOptionsExt;
+        #[cfg(target_os = "linux")]
+        const O_NONBLOCK: i32 = 0o4000;
+        #[cfg(any(
+            target_os = "macos",
+            target_os = "freebsd",
+            target_os = "openbsd",
+            target_os = "netbsd",
+            target_os = "dragonfly"
+        ))]
+        const O_NONBLOCK: i32 = 0x0004;
+        #[cfg(any(
+            target_os = "linux",
+            target_os = "macos",
+            target_os = "freebsd",
+            target_os = "openbsd",
+            target_os = "netbsd",
+            target_os = "dragonfly"
+        ))]
+        options.custom_flags(O_NONBLOCK);
+    }
+    workspace.open_with(relative, &options)
+}
+
 fn read_workspace_file_safe(
     root: &FsPath,
     relative: &FsPath,
@@ -2360,8 +2392,10 @@ fn read_workspace_file_safe(
     if symlink_meta.file_type().is_symlink() {
         return Err("symlinks cannot be read through the mobile relay".to_string());
     }
-    let mut file = workspace
-        .open(relative)
+    if !symlink_meta.file_type().is_file() {
+        return Err("path is not a regular file".to_string());
+    }
+    let mut file = open_regular_file_nonblocking(&workspace, relative)
         .map_err(|error| format!("failed to open file: {error}"))?;
     let metadata = file
         .metadata()
@@ -4099,5 +4133,21 @@ flows:
                 .any(|f| f["path"].as_str().unwrap_or("").contains("sibling-secret")),
             "workspace diff file list leaked sibling file: {files:?}"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn non_regular_fifo_is_rejected_without_blocking() {
+        let dir = tempfile::tempdir().unwrap();
+        let fifo_path = dir.path().join("blocked.fifo");
+        let status = std::process::Command::new("mkfifo")
+            .arg(&fifo_path)
+            .status()
+            .unwrap();
+        assert!(status.success(), "mkfifo failed");
+
+        let err = read_workspace_file_safe(dir.path(), FsPath::new("blocked.fifo"), 1024)
+            .expect_err("FIFO must be rejected without blocking");
+        assert!(err.contains("regular file"), "unexpected error: {err}");
     }
 }
