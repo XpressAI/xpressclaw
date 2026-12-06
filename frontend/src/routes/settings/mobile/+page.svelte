@@ -311,12 +311,12 @@
 							? 'bg-emerald-500'
 							: 'bg-amber-500'}"
 					></span>
-					{config.connected ? 'Connected' : 'Syncing…'}
+					{config.connected ? 'Connected' : 'Connecting…'}
 				</span>
 			</div>
 
 			<div class="text-xs text-muted-foreground space-y-1">
-				<p>Last sync: {formatSyncTime(config.last_sync_at)}</p>
+				<p>Last activity: {formatSyncTime(config.last_sync_at)}</p>
 				{#if config.last_error}
 					<p class="text-destructive">Last error: {config.last_error}</p>
 				{/if}

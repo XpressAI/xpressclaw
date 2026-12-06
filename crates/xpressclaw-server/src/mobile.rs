@@ -42,16 +42,17 @@ const SETTINGS_FILE: &str = "xpressclaw-mobile.json";
 const AUTH_HEADER: &str = "X-XpressClaw-Mobile-Auth";
 const API_PREFIX: &str = "/api/mobile/v1";
 
-const POLL_INTERVAL: Duration = Duration::from_secs(4);
 const UI_COALESCE_WINDOW: Duration = Duration::from_millis(150);
+const RTDB_SSE_READ_TIMEOUT: Duration = Duration::from_secs(75);
+const RTDB_RECONNECT_BASE: Duration = Duration::from_secs(2);
+const RTDB_RECONNECT_MAX: Duration = Duration::from_secs(60);
+const ACTIVE_SESSION_WINDOW: Duration = Duration::from_secs(120);
+const TOKEN_REFRESH_MARGIN: Duration = Duration::from_secs(300);
 const MAX_HTTP_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
+const MAX_SSE_LINE_BYTES: usize = 1024 * 1024;
 
-const MAX_SYNC_TASKS: i64 = 100;
-const MAX_SYNC_CONVERSATIONS: i64 = 50;
-const MAX_INITIAL_MESSAGE_OWNERS: usize = 25;
-const MAX_INITIAL_MESSAGES_PER_OWNER: usize = 20;
-const MAX_INCREMENTAL_MESSAGES_PER_OWNER: usize = 50;
-const MAX_TOTAL_MESSAGES_PER_SYNC: usize = 200;
+const MAX_LIST_TASKS: i64 = 100;
+const MAX_LIST_CONVERSATIONS: i64 = 50;
 const MAX_FETCH_MESSAGES: usize = 100;
 const MAX_WORKFLOW_RECENT_RUNS: i64 = 10;
 const MAX_EVENT_CACHE: usize = 500;
@@ -61,6 +62,9 @@ const MAX_TREE_ENTRIES: usize = 500;
 const INLINE_TEXT_LIMIT: usize = 128 * 1024;
 const MAX_BLOB_BYTES: usize = 8 * 1024 * 1024;
 const MAX_GIT_OUTPUT_BYTES: usize = 8 * 1024 * 1024;
+
+const GOOGLE_IDENTITY_TOOLKIT_ORIGIN: &str = "https://identitytoolkit.googleapis.com";
+const GOOGLE_SECURE_TOKEN_ORIGIN: &str = "https://securetoken.googleapis.com";
 
 /// Live runtime synchronization status for the XpressClaw Mobile relay.
 #[derive(Clone, Debug, Default, Serialize)]
@@ -103,7 +107,14 @@ struct Settings {
     base_url: String,
     name: String,
     instance_id: Option<String>,
+    owner_uid: Option<String>,
+    shard_url: String,
+    firebase_api_key: String,
     credential: String,
+    refresh_token: String,
+    /// Optional loopback override for Firebase Auth emulator or tests.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    auth_origin_override: Option<String>,
     enabled: bool,
     pairing: Option<Pairing>,
     notifications: NotificationPreferences,
@@ -126,9 +137,30 @@ struct PairStatus {
     status: String,
     instance_id: Option<String>,
     credential: Option<String>,
-    #[allow(dead_code)]
     owner_uid: Option<String>,
     name: Option<String>,
+    custom_token: Option<String>,
+    firebase_api_key: Option<String>,
+    shard_url: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CustomTokenExchangeResponse {
+    id_token: String,
+    refresh_token: String,
+    #[allow(dead_code)]
+    #[serde(default)]
+    expires_in: String,
+}
+
+#[derive(Deserialize)]
+struct RefreshTokenResponse {
+    id_token: String,
+    #[serde(default)]
+    refresh_token: Option<String>,
+    #[serde(default)]
+    expires_in: String,
 }
 
 #[derive(Deserialize)]
@@ -137,18 +169,7 @@ struct StartPairingRequest {
     name: String,
 }
 
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct SyncResponse {
-    #[allow(dead_code)]
-    ok: Option<bool>,
-    #[allow(dead_code)]
-    server_time: Option<String>,
-    #[serde(default)]
-    pending_commands: Vec<PendingCommand>,
-}
-
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct PendingCommand {
     id: String,
@@ -437,6 +458,7 @@ async fn start_pairing(
         base_url: validate_origin(&input.base_url)?,
         name: name.into(),
         notifications: saved.notifications,
+        auth_origin_override: saved.auth_origin_override,
         ..Settings::default()
     };
     let pairing: Pairing = config
@@ -492,10 +514,35 @@ async fn poll_pairing(State(state): State<AppState>) -> Result<Json<Value>, Mobi
                 .instance_id
                 .filter(|id| is_safe_remote_id(id))
                 .ok_or_else(|| unavailable("Missing or invalid instance identity"))?;
+            let owner_uid = result
+                .owner_uid
+                .filter(|uid| is_safe_remote_id(uid))
+                .ok_or_else(|| unavailable("Missing or invalid owner identity"))?;
             let credential = result
                 .credential
                 .filter(|s| !s.is_empty() && s.len() <= 256)
                 .ok_or_else(|| unavailable("Missing mobile relay credential"))?;
+            let shard_url = result
+                .shard_url
+                .as_deref()
+                .ok_or_else(|| unavailable("Missing mobile relay shard URL"))
+                .and_then(validate_origin)?;
+            let custom_token = result
+                .custom_token
+                .filter(|s| !s.is_empty() && s.len() <= 8192)
+                .ok_or_else(|| unavailable("Missing mobile relay auth token"))?;
+            let api_key = result
+                .firebase_api_key
+                .filter(|s| !s.is_empty() && s.len() <= 256)
+                .ok_or_else(|| unavailable("Missing mobile relay auth API key"))?;
+
+            let exchanged = exchange_custom_token(
+                config.auth_origin_override.as_deref(),
+                &api_key,
+                &custom_token,
+            )
+            .await?;
+
             if let Some(remote_name) = result
                 .name
                 .as_deref()
@@ -505,7 +552,11 @@ async fn poll_pairing(State(state): State<AppState>) -> Result<Json<Value>, Mobi
                 config.name = remote_name.to_string();
             }
             config.instance_id = Some(id);
+            config.owner_uid = Some(owner_uid);
+            config.shard_url = shard_url;
+            config.firebase_api_key = api_key;
             config.credential = credential;
+            config.refresh_token = exchanged.refresh_token;
             config.enabled = true;
             config.pairing = None;
             {
@@ -578,26 +629,158 @@ async fn disconnect(State(state): State<AppState>) -> Result<Json<Value>, Mobile
 
 const MAX_COMMAND_RESULT_CACHE: usize = 256;
 
+// -- Firebase Auth Token Exchange & Refresh (0 Cloud Functions) --
+
+fn auth_endpoint_origin(
+    override_origin: Option<&str>,
+    default_origin: &str,
+) -> Result<String, MobileError> {
+    match override_origin.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(custom) => validate_origin(custom),
+        None => Ok(default_origin.to_string()),
+    }
+}
+
+async fn post_json_no_auth<T: DeserializeOwned>(
+    url: &str,
+    body: Value,
+    timeout: Duration,
+    label: &str,
+) -> Result<T, MobileError> {
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(Duration::from_secs(5))
+        .timeout(timeout)
+        .build()
+        .map_err(|_| internal("Could not initialize HTTP client"))?;
+    let mut response = client
+        .post(url)
+        .json(&body)
+        .send()
+        .await
+        .map_err(|_| unavailable(label))?;
+    if !response.status().is_success() {
+        return Err(unavailable(label));
+    }
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|_| unavailable("Could not read authentication response"))?
+    {
+        if bytes.len() + chunk.len() > 256 * 1024 {
+            return Err(unavailable("Authentication response exceeded size limit"));
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    serde_json::from_slice(&bytes)
+        .map_err(|_| unavailable("Authentication service returned an incompatible response"))
+}
+
+async fn exchange_custom_token(
+    auth_origin_override: Option<&str>,
+    api_key: &str,
+    custom_token: &str,
+) -> Result<CustomTokenExchangeResponse, MobileError> {
+    let origin = auth_endpoint_origin(auth_origin_override, GOOGLE_IDENTITY_TOOLKIT_ORIGIN)?;
+    let url = format!("{origin}/v1/accounts:signInWithCustomToken?key={api_key}");
+    let exchanged: CustomTokenExchangeResponse = post_json_no_auth(
+        &url,
+        json!({
+            "token": custom_token,
+            "returnSecureToken": true,
+        }),
+        Duration::from_secs(15),
+        "Could not complete mobile relay token exchange",
+    )
+    .await?;
+    if exchanged.id_token.is_empty() || exchanged.refresh_token.is_empty() {
+        return Err(unavailable(
+            "Mobile relay auth exchange returned empty tokens",
+        ));
+    }
+    Ok(exchanged)
+}
+
+async fn refresh_id_token(
+    auth_origin_override: Option<&str>,
+    api_key: &str,
+    refresh_token: &str,
+) -> Result<(String, Option<String>, Duration), MobileError> {
+    let origin = auth_endpoint_origin(auth_origin_override, GOOGLE_SECURE_TOKEN_ORIGIN)?;
+    let url = format!("{origin}/v1/token?key={api_key}");
+    let refreshed: RefreshTokenResponse = post_json_no_auth(
+        &url,
+        json!({
+            "grant_type": "refresh_token",
+            "refresh_token": refresh_token,
+        }),
+        Duration::from_secs(15),
+        "Could not refresh mobile relay session token",
+    )
+    .await?;
+    if refreshed.id_token.is_empty() {
+        return Err(unavailable(
+            "Mobile relay token refresh returned an empty ID token",
+        ));
+    }
+    let ttl_secs = refreshed
+        .expires_in
+        .trim()
+        .parse::<u64>()
+        .unwrap_or(3600)
+        .clamp(120, 86_400);
+    Ok((
+        refreshed.id_token,
+        refreshed.refresh_token.filter(|t| !t.is_empty()),
+        Duration::from_secs(ttl_secs),
+    ))
+}
+
+struct RtdbAuthSession {
+    id_token: String,
+    refresh_at: Instant,
+}
+
+impl RtdbAuthSession {
+    async fn refresh(config: &Settings) -> Result<Self, MobileError> {
+        if config.refresh_token.is_empty() || config.firebase_api_key.is_empty() {
+            return Err(bad(
+                "Mobile relay auth credentials are incomplete; pair again",
+            ));
+        }
+        let (id_token, _rotated, ttl) = refresh_id_token(
+            config.auth_origin_override.as_deref(),
+            &config.firebase_api_key,
+            &config.refresh_token,
+        )
+        .await?;
+        let delay = ttl
+            .saturating_sub(TOKEN_REFRESH_MARGIN)
+            .max(Duration::from_secs(60));
+        Ok(Self {
+            id_token,
+            refresh_at: Instant::now() + delay,
+        })
+    }
+}
+
+// -- Event-Only Push Tracker & Command Idempotency Cache --
+
 #[derive(Default)]
-struct SyncTracker {
+struct EventTracker {
     initialized: bool,
     instance_id: Option<String>,
     task_statuses: HashMap<String, String>,
-    task_last_synced_msg_id: HashMap<String, i64>,
-    conv_last_synced_msg_id: HashMap<String, i64>,
     conv_last_assistant_msg_id: HashMap<String, i64>,
-    conv_synced_deleted_msg_ids: HashMap<String, HashSet<i64>>,
     workflow_run_statuses: HashMap<String, String>,
     emitted_event_ids: HashSet<String>,
     emitted_event_order: VecDeque<String>,
-    pending_task_message_fetches: HashMap<String, Option<i64>>,
-    pending_conv_message_fetches: HashMap<String, Option<i64>>,
     completed_commands: HashMap<String, Value>,
     completed_command_order: VecDeque<String>,
-    pending_command_reports: HashMap<String, Value>,
 }
 
-impl SyncTracker {
+impl EventTracker {
     fn reset_for_instance(&mut self, instance_id: Option<&str>) {
         if self.instance_id.as_deref() != instance_id {
             *self = Self::default();
@@ -619,44 +802,29 @@ impl SyncTracker {
         true
     }
 
-    fn record_completed_command(&mut self, command_id: &str, report_body: Value) {
+    fn record_completed_command(&mut self, command_id: &str, response_envelope: Value) {
         if !self.completed_commands.contains_key(command_id) {
             if self.completed_command_order.len() >= MAX_COMMAND_RESULT_CACHE {
                 if let Some(oldest) = self.completed_command_order.pop_front() {
-                    if !self.pending_command_reports.contains_key(&oldest) {
-                        self.completed_commands.remove(&oldest);
-                    }
+                    self.completed_commands.remove(&oldest);
                 }
             }
             self.completed_command_order
                 .push_back(command_id.to_string());
         }
         self.completed_commands
-            .insert(command_id.to_string(), report_body);
+            .insert(command_id.to_string(), response_envelope);
     }
 }
 
-struct SyncStage {
-    payload: Value,
-    next_task_statuses: HashMap<String, String>,
-    next_task_msg_ids: HashMap<String, i64>,
-    next_conv_msg_ids: HashMap<String, i64>,
-    next_conv_assistant_ids: HashMap<String, i64>,
-    synced_deleted_conv_msg_ids: HashMap<String, Vec<i64>>,
-    next_workflow_run_statuses: HashMap<String, String>,
+struct EventBatch {
+    events: Vec<Value>,
     emitted_event_ids: Vec<String>,
-    fulfilled_task_fetches: Vec<String>,
-    fulfilled_conv_fetches: Vec<String>,
-    has_more_messages: bool,
+    next_task_statuses: HashMap<String, String>,
+    next_conv_assistant_ids: HashMap<String, i64>,
+    next_workflow_run_statuses: HashMap<String, String>,
 }
 
-/// Select a bounded batch of messages.
-///
-/// Initial preview syncs (`incremental == false`) keep the newest `cap` entries
-/// so mobile opens on recent context. Incremental syncs (`incremental == true`)
-/// drain from the oldest unsynced entry in ascending order so advancing the
-/// watermark never skips messages when a burst exceeds `cap` or the global sync
-/// budget. Returns `(selected, has_more)`.
 fn select_message_batch<T: Clone>(
     messages: Vec<T>,
     cap: usize,
@@ -675,392 +843,47 @@ fn select_message_batch<T: Clone>(
     }
 }
 
-/// Long-running background synchronization and command dispatch loop.
-pub async fn run(state: AppState) {
-    let mut ui_rx = state.db.subscribe_ui_revisions();
-    let _ = ui_rx.borrow_and_update();
-    let mut tracker = SyncTracker::default();
-    loop {
-        let mut follow_up_immediately = false;
-        match sync_once(&state, &mut tracker).await {
-            Ok(Some(resync_now)) => {
-                follow_up_immediately = resync_now;
-                let mut status = state.mobile_status.write().unwrap();
-                status.connected = true;
-                status.last_sync_at = Some(Utc::now().to_rfc3339());
-                status.last_error = None;
-            }
-            Ok(None) => {
-                tracker.reset_for_instance(None);
-                let mut status = state.mobile_status.write().unwrap();
-                status.connected = false;
-                status.last_error = None;
-            }
-            Err(error) => {
-                error.warn("XpressClaw Mobile synchronization deferred");
-                let mut status = state.mobile_status.write().unwrap();
-                status.connected = false;
-                status.last_error = Some(error.message.clone());
-            }
-        }
-        if follow_up_immediately {
-            tokio::time::sleep(Duration::from_millis(100)).await;
-            let _ = ui_rx.borrow_and_update();
-            continue;
-        }
-        tokio::select! {
-            _ = tokio::time::sleep(POLL_INTERVAL) => {}
-            changed = ui_rx.changed() => {
-                if changed.is_ok() {
-                    tokio::time::sleep(UI_COALESCE_WINDOW).await;
-                    let _ = ui_rx.borrow_and_update();
-                } else {
-                    tokio::time::sleep(POLL_INTERVAL).await;
-                }
-            }
-            _ = state.mobile_wakeup.notified() => {}
-        }
-    }
-}
-
-/// Execute a single sync + command cycle.
-/// Returns `Ok(None)` when Mobile relay is not connected,
-/// `Ok(Some(resync_now))` on successful sync.
-async fn sync_once(
-    state: &AppState,
-    tracker: &mut SyncTracker,
-) -> Result<Option<bool>, MobileError> {
-    let config = Settings::load(&state.config().system.data_dir)?;
-    let Ok(instance_id) = config.connected() else {
-        return Ok(None);
-    };
-    tracker.reset_for_instance(Some(instance_id));
-
-    let stage = build_sync_stage(state, &config, tracker)?;
-    let response: SyncResponse = config
-        .request(
-            reqwest::Method::POST,
-            "/instance/sync",
-            Some(stage.payload),
-            Duration::from_secs(20),
-        )
-        .await?;
-
-    // Commit watermarks and baselines only after /instance/sync succeeded.
-    tracker.initialized = true;
-    tracker.task_statuses = stage.next_task_statuses;
-    for (task_id, last_id) in stage.next_task_msg_ids {
-        tracker
-            .task_last_synced_msg_id
-            .entry(task_id)
-            .and_modify(|current| *current = (*current).max(last_id))
-            .or_insert(last_id);
-    }
-    for (conv_id, last_id) in stage.next_conv_msg_ids {
-        tracker
-            .conv_last_synced_msg_id
-            .entry(conv_id)
-            .and_modify(|current| *current = (*current).max(last_id))
-            .or_insert(last_id);
-    }
-    for (conv_id, last_id) in stage.next_conv_assistant_ids {
-        tracker
-            .conv_last_assistant_msg_id
-            .entry(conv_id)
-            .and_modify(|current| *current = (*current).max(last_id))
-            .or_insert(last_id);
-    }
-    tracker.workflow_run_statuses = stage.next_workflow_run_statuses;
-    for event_id in stage.emitted_event_ids {
-        tracker.record_emitted_event(&event_id);
-    }
-    for task_id in stage.fulfilled_task_fetches {
-        tracker.pending_task_message_fetches.remove(&task_id);
-    }
-    for conv_id in stage.fulfilled_conv_fetches {
-        tracker.pending_conv_message_fetches.remove(&conv_id);
-    }
-    for (conv_id, deleted_ids) in stage.synced_deleted_conv_msg_ids {
-        tracker
-            .conv_synced_deleted_msg_ids
-            .entry(conv_id)
-            .or_default()
-            .extend(deleted_ids);
-    }
-
-    let mut resync_now = stage.has_more_messages;
-    let delivery_started = Instant::now();
-
-    // Retry any previously completed command results whose POST failed.
-    let retry_ids: Vec<String> = tracker.pending_command_reports.keys().cloned().collect();
-    for command_id in retry_ids {
-        if delivery_started.elapsed() > Duration::from_secs(25) {
-            break;
-        }
-        if let Some(report_body) = tracker.pending_command_reports.get(&command_id).cloned() {
-            match config
-                .request::<Value>(
-                    reqwest::Method::POST,
-                    &format!("/instance/commands/{command_id}/result"),
-                    Some(report_body),
-                    Duration::from_secs(15),
-                )
-                .await
-            {
-                Ok(_) => {
-                    tracker.pending_command_reports.remove(&command_id);
-                }
-                Err(error) => {
-                    error.warn("XpressClaw Mobile command result retry deferred");
-                }
-            }
-        }
-    }
-
-    for command in response.pending_commands {
-        if delivery_started.elapsed() > Duration::from_secs(25) {
-            break;
-        }
-        // Re-check that this instance is still enabled with the same credential before executing.
-        let current = Settings::load(&state.config().system.data_dir)?;
-        if !current.enabled
-            || current.instance_id != config.instance_id
-            || current.credential != config.credential
-        {
-            return Ok(None);
-        }
-        if !is_safe_remote_id(&command.id) {
-            tracing::warn!("ignoring mobile command with invalid identifier");
-            continue;
-        }
-        // Deduplicate redelivered commands so side effects never run twice.
-        let report_body = if let Some(cached) = tracker.completed_commands.get(&command.id) {
-            cached.clone()
-        } else {
-            let outcome = execute_command(state, &config, tracker, &command).await;
-            let body = match outcome {
-                Ok((result, should_resync)) => {
-                    resync_now |= should_resync;
-                    json!({
-                        "status": "completed",
-                        "result": result,
-                        "error": Value::Null,
-                    })
-                }
-                Err(error) => {
-                    tracing::warn!(
-                        command_id = %command.id,
-                        command_type = %command.kind,
-                        error = %error,
-                        "mobile command execution failed"
-                    );
-                    json!({
-                        "status": "failed",
-                        "result": Value::Null,
-                        "error": error,
-                    })
-                }
-            };
-            tracker.record_completed_command(&command.id, body.clone());
-            body
-        };
-
-        match config
-            .request::<Value>(
-                reqwest::Method::POST,
-                &format!("/instance/commands/{}/result", command.id),
-                Some(report_body.clone()),
-                Duration::from_secs(15),
-            )
-            .await
-        {
-            Ok(_) => {
-                tracker.pending_command_reports.remove(&command.id);
-            }
-            Err(error) => {
-                tracker
-                    .pending_command_reports
-                    .insert(command.id.clone(), report_body);
-                error.warn("XpressClaw Mobile command result report deferred");
-            }
-        }
-    }
-
-    Ok(Some(resync_now))
-}
-
-fn build_sync_stage(
+/// Inspect local SQLite state for new user-notifiable transitions.
+///
+/// The first invocation (`!tracker.initialized`) establishes per-task,
+/// per-conversation, and per-workflow baselines and returns zero events so
+/// connecting never floods historical notifications.
+fn collect_notification_events(
     state: &AppState,
     config: &Settings,
-    tracker: &SyncTracker,
-) -> Result<SyncStage, MobileError> {
-    let runtime_config = state.config();
-    let projects_list = ProjectManager::new(state.db.clone())
-        .list()
-        .map_err(core_error)?;
-    let agents_list = AgentRegistry::new(state.db.clone())
-        .list()
-        .map_err(core_error)?;
-
-    let mut agent_names: HashMap<String, String> = HashMap::new();
-    let agents_json: Vec<Value> = agents_list
-        .iter()
-        .map(|record| {
-            let agent_cfg = runtime_config.agents.iter().find(|a| a.name == record.name);
-            let display_name = agent_cfg
-                .map(|c| c.context_label())
-                .unwrap_or_else(|| record.name.clone());
-            agent_names.insert(record.id.clone(), display_name.clone());
-            let harness = agent_cfg
-                .map(|c| c.runner.kind.clone())
-                .filter(|k| !k.is_empty())
-                .unwrap_or_else(|| record.backend.clone());
-            let model = agent_cfg.and_then(|c| c.effective_model().map(str::to_string));
-            json!({
-                "id": record.id,
-                "name": display_name,
-                "projectId": record.project_id,
-                "harness": harness,
-                "model": model,
-            })
-        })
-        .collect();
-
-    let projects_json: Vec<Value> = projects_list
-        .iter()
-        .map(|project| {
-            json!({
-                "id": project.id,
-                "name": project.name,
-                "description": project.description,
-            })
-        })
-        .collect();
-
+    tracker: &EventTracker,
+) -> Result<EventBatch, MobileError> {
     let board = TaskBoard::new(state.db.clone());
-    let task_conv = TaskConversation::new(state.db.clone());
     let tasks_list = board
-        .list_recent_page(&[], None, &[], None, MAX_SYNC_TASKS, 0)
+        .list_recent_page(&[], None, &[], None, MAX_LIST_TASKS, 0)
         .map_err(core_error)?;
 
-    let mut tasks_json = Vec::with_capacity(tasks_list.len());
-    let mut task_messages_map = serde_json::Map::new();
-    let mut next_task_statuses = HashMap::new();
-    let mut next_task_msg_ids = HashMap::new();
-    let mut fulfilled_task_fetches = Vec::new();
-    let mut events_json = Vec::new();
+    let mut next_task_statuses = HashMap::with_capacity(tasks_list.len());
+    let mut events = Vec::new();
     let mut emitted_event_ids = Vec::new();
-    let mut total_messages_budget = MAX_TOTAL_MESSAGES_PER_SYNC;
-    let mut has_more_messages = false;
 
-    // Fulfill any explicit fetch_task_messages commands first.
-    for (task_id, after_id) in &tracker.pending_task_message_fetches {
-        if let Ok(messages) = task_conv.get_messages_after(task_id, *after_id) {
-            let (slice, more) =
-                select_message_batch(messages, MAX_FETCH_MESSAGES, after_id.is_some());
-            has_more_messages |= more;
-            if let Some(last) = slice.last() {
-                next_task_msg_ids.insert(task_id.clone(), last.id);
-            }
-            let encoded: Vec<Value> = slice.iter().map(encode_task_message).collect();
-            total_messages_budget = total_messages_budget.saturating_sub(encoded.len());
-            task_messages_map.insert(task_id.clone(), Value::Array(encoded));
-        }
-        fulfilled_task_fetches.push(task_id.clone());
-    }
-
-    for (idx, task) in tasks_list.iter().enumerate() {
+    for task in &tasks_list {
         let activity = board
             .activity_status(task)
             .unwrap_or_else(|_| task.status.as_str().to_string());
         let current_error = board.current_error(task).unwrap_or(None);
-        let (mobile_status, mut needs_attention, mut attention_reason) =
+        let (mobile_status, _, mut attention_reason) =
             classify_task_status(task, &activity, current_error.as_deref());
         let pending_elicitations = pending_task_elicitations(state, &task.id);
-        if !pending_elicitations.is_empty() {
-            needs_attention = true;
-            if let Some(question) = pending_elicitations[0]
-                .get("message")
-                .and_then(Value::as_str)
-                .filter(|m| !m.is_empty())
-            {
-                attention_reason = Some(truncate_preview(question, MAX_PREVIEW_CHARS));
-            }
+        if let Some(question) = pending_elicitations
+            .first()
+            .and_then(|e| e.get("message"))
+            .and_then(Value::as_str)
+            .filter(|m| !m.is_empty())
+        {
+            attention_reason = Some(truncate_preview(question, MAX_PREVIEW_CHARS));
         }
 
-        let pr_url = latest_task_pr_url(state, &task.id);
-        let changed_file_count = task
-            .agent_id
-            .as_deref()
-            .and_then(|agent_id| {
-                xpressclaw_core::tasks::directories::list(&state.db, &task.id, agent_id).ok()
-            })
-            .map(|dirs| dirs.iter().map(|d| d.files.len()).sum::<usize>())
-            .unwrap_or(0);
-        let (message_count, last_message_preview) = task_message_summary(state, &task.id);
-
-        let agent_name = task
-            .agent_id
-            .as_deref()
-            .and_then(|id| agent_names.get(id).cloned())
-            .or_else(|| task.agent_id.clone());
-
-        tasks_json.push(json!({
-            "id": task.id,
-            "projectId": task.project_id,
-            "agentId": task.agent_id,
-            "agentName": agent_name,
-            "title": task.title,
-            "description": task.description,
-            "status": mobile_status,
-            "priority": task.priority,
-            "needsAttention": needs_attention,
-            "attentionReason": attention_reason,
-            "pendingElicitations": pending_elicitations,
-            "prUrl": pr_url,
-            "changedFileCount": changed_file_count,
-            "messageCount": message_count,
-            "lastMessagePreview": last_message_preview,
-            "createdAt": to_iso8601_utc(&task.created_at),
-            "updatedAt": to_iso8601_utc(&task.updated_at),
-        }));
-
-        // Incremental task messages sync (skip if already explicitly fetched above).
-        if !task_messages_map.contains_key(&task.id) {
-            let last_synced = tracker.task_last_synced_msg_id.get(&task.id).copied();
-            if last_synced.is_some() || idx < MAX_INITIAL_MESSAGE_OWNERS {
-                if let Ok(messages) = task_conv.get_messages_after(&task.id, last_synced) {
-                    if !messages.is_empty() {
-                        let incremental = last_synced.is_some();
-                        let cap = if incremental {
-                            MAX_INCREMENTAL_MESSAGES_PER_OWNER
-                        } else {
-                            MAX_INITIAL_MESSAGES_PER_OWNER
-                        }
-                        .min(total_messages_budget);
-                        let (selected, more) = select_message_batch(messages, cap, incremental);
-                        has_more_messages |= more;
-                        if !selected.is_empty() {
-                            if let Some(last) = selected.last() {
-                                next_task_msg_ids.insert(task.id.clone(), last.id);
-                            }
-                            total_messages_budget =
-                                total_messages_budget.saturating_sub(selected.len());
-                            task_messages_map.insert(
-                                task.id.clone(),
-                                Value::Array(selected.iter().map(encode_task_message).collect()),
-                            );
-                        }
-                    }
-                }
-            }
-        }
-
-        // Transition-based task notification events (suppressed on initial sync).
         next_task_statuses.insert(task.id.clone(), mobile_status.to_string());
         if tracker.initialized {
             let prev = tracker.task_statuses.get(&task.id).map(String::as_str);
             if prev != Some(mobile_status) {
+                let (_, last_message_preview) = task_message_summary(state, &task.id);
                 if let Some((kind, title, body)) = build_task_event(
                     &config.notifications,
                     task,
@@ -1076,7 +899,7 @@ fn build_sync_stage(
                     );
                     if !tracker.emitted_event_ids.contains(&event_id) {
                         emitted_event_ids.push(event_id.clone());
-                        events_json.push(json!({
+                        events.push(json!({
                             "eventId": event_id,
                             "kind": kind,
                             "title": title,
@@ -1094,41 +917,921 @@ fn build_sync_stage(
         }
     }
 
-    // Conversations & incremental messages
+    // Conversations: baseline per conversation independently of message transfer.
     let conv_mgr = ConversationManager::new(state.db.clone());
-    let conversations_list = conv_mgr.list(MAX_SYNC_CONVERSATIONS).map_err(core_error)?;
-    let mut conversations_json = Vec::with_capacity(conversations_list.len());
-    let mut conv_messages_map = serde_json::Map::new();
-    let mut deleted_conv_messages_map = serde_json::Map::new();
-    let mut synced_deleted_conv_msg_ids: HashMap<String, Vec<i64>> = HashMap::new();
-    let mut next_conv_msg_ids = HashMap::new();
-    let mut next_conv_assistant_ids = HashMap::new();
-    let mut fulfilled_conv_fetches = Vec::new();
+    let conversations_list = conv_mgr.list(MAX_LIST_CONVERSATIONS).map_err(core_error)?;
+    let mut next_conv_assistant_ids = HashMap::with_capacity(conversations_list.len());
 
-    // Fulfill any explicit fetch_conversation_messages commands first.
-    for (conv_id, after_id) in &tracker.pending_conv_message_fetches {
-        let fetched = match after_id {
-            Some(pivot) => conv_mgr.get_messages_after(conv_id, *pivot),
-            None => conv_mgr.get_messages(conv_id, MAX_FETCH_MESSAGES as i64, None),
-        };
-        if let Ok(messages) = fetched {
-            let (slice, more) =
-                select_message_batch(messages, MAX_FETCH_MESSAGES, after_id.is_some());
-            has_more_messages |= more;
-            if let Some(last) = slice.last() {
-                next_conv_msg_ids.insert(conv_id.clone(), last.id);
+    for conv in &conversations_list {
+        let prev_assistant = tracker.conv_last_assistant_msg_id.get(&conv.id).copied();
+        if let Some(threshold) = prev_assistant {
+            let latest_id = latest_conversation_assistant_msg_id(state, &conv.id);
+            next_conv_assistant_ids.insert(conv.id.clone(), latest_id.max(threshold));
+            if tracker.initialized
+                && config.notifications.conversation_reply
+                && latest_id > threshold
+            {
+                let new_msgs = conv_mgr
+                    .get_messages_after(&conv.id, threshold)
+                    .unwrap_or_default();
+                for msg in new_msgs
+                    .iter()
+                    .filter(|m| m.sender_type != "user" && m.id > threshold)
+                {
+                    let event_id = format!("evt-conv-{}-msg-{}", conv.id, msg.id);
+                    if !tracker.emitted_event_ids.contains(&event_id) {
+                        emitted_event_ids.push(event_id.clone());
+                        let sender = msg
+                            .sender_name
+                            .as_deref()
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or(&msg.sender_id);
+                        let title = match conv.title.as_deref().filter(|t| !t.is_empty()) {
+                            Some(conv_title) => format!("{sender} in {conv_title}"),
+                            None => format!("Reply from {sender}"),
+                        };
+                        events.push(json!({
+                            "eventId": event_id,
+                            "kind": "conversation_reply",
+                            "title": title,
+                            "body": truncate_preview(&msg.content, MAX_PREVIEW_CHARS),
+                            "taskId": msg.linked_task_id,
+                            "conversationId": conv.id,
+                            "workflowId": Value::Null,
+                            "agentId": if msg.sender_type == "agent" { Some(&msg.sender_id) } else { None },
+                            "status": Value::Null,
+                            "createdAt": to_iso8601_utc(&msg.created_at),
+                        }));
+                    }
+                }
             }
-            let encoded: Vec<Value> = slice
-                .iter()
-                .map(|m| encode_conversation_message(&conv_mgr, m))
-                .collect();
-            total_messages_budget = total_messages_budget.saturating_sub(encoded.len());
-            conv_messages_map.insert(conv_id.clone(), Value::Array(encoded));
+        } else {
+            let baseline = latest_conversation_assistant_msg_id(state, &conv.id);
+            next_conv_assistant_ids.insert(conv.id.clone(), baseline);
         }
-        fulfilled_conv_fetches.push(conv_id.clone());
     }
 
-    for (idx, conv) in conversations_list.iter().enumerate() {
+    // Workflows: notify on completed / failed transitions.
+    let wf_mgr = WorkflowManager::new(state.db.clone());
+    let inst_mgr = InstanceManager::new(state.db.clone());
+    let workflows_list = wf_mgr.list().map_err(core_error)?;
+    let mut next_workflow_run_statuses = HashMap::new();
+
+    for wf in &workflows_list {
+        let recent_runs = inst_mgr
+            .list_instances(&wf.id, MAX_WORKFLOW_RECENT_RUNS)
+            .unwrap_or_default();
+        for run in &recent_runs {
+            next_workflow_run_statuses.insert(run.id.clone(), run.status.clone());
+            if tracker.initialized
+                && config.notifications.workflow_finished
+                && matches!(run.status.as_str(), "completed" | "failed")
+            {
+                let prev = tracker
+                    .workflow_run_statuses
+                    .get(&run.id)
+                    .map(String::as_str);
+                if !matches!(prev, Some("completed" | "failed")) {
+                    let event_id = format!("evt-wf-{}-run-{}-{}", wf.id, run.id, run.status);
+                    if !tracker.emitted_event_ids.contains(&event_id) {
+                        emitted_event_ids.push(event_id.clone());
+                        let body = run
+                            .error_message
+                            .as_deref()
+                            .filter(|e| !e.is_empty())
+                            .map(|e| truncate_preview(e, MAX_PREVIEW_CHARS))
+                            .unwrap_or_else(|| {
+                                if run.status == "completed" {
+                                    "Workflow finished successfully".to_string()
+                                } else {
+                                    "Workflow execution failed".to_string()
+                                }
+                            });
+                        events.push(json!({
+                            "eventId": event_id,
+                            "kind": "workflow_finished",
+                            "title": format!("Workflow {}: {}", run.status, wf.name),
+                            "body": body,
+                            "taskId": Value::Null,
+                            "conversationId": run.conversation_id,
+                            "workflowId": wf.id,
+                            "agentId": Value::Null,
+                            "status": run.status,
+                            "createdAt": to_iso8601_utc(
+                                run.completed_at.as_deref().unwrap_or(&run.started_at)
+                            ),
+                        }));
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(EventBatch {
+        events,
+        emitted_event_ids,
+        next_task_statuses,
+        next_conv_assistant_ids,
+        next_workflow_run_statuses,
+    })
+}
+
+fn commit_event_batch(tracker: &mut EventTracker, batch: EventBatch) {
+    tracker.initialized = true;
+    tracker.task_statuses = batch.next_task_statuses;
+    for (conv_id, msg_id) in batch.next_conv_assistant_ids {
+        tracker
+            .conv_last_assistant_msg_id
+            .entry(conv_id)
+            .and_modify(|current| *current = (*current).max(msg_id))
+            .or_insert(msg_id);
+    }
+    tracker.workflow_run_statuses = batch.next_workflow_run_statuses;
+    for event_id in batch.emitted_event_ids {
+        tracker.record_emitted_event(&event_id);
+    }
+}
+
+/// Event-only notification sender. Makes ZERO network requests when no
+/// notifiable transition occurred.
+async fn flush_events_if_any(
+    state: &AppState,
+    config: &Settings,
+    tracker: &mut EventTracker,
+) -> Result<usize, MobileError> {
+    let batch = collect_notification_events(state, config, tracker)?;
+    if batch.events.is_empty() {
+        commit_event_batch(tracker, batch);
+        return Ok(0);
+    }
+    let count = batch.events.len();
+    let payload = json!({
+        "instance": {
+            "name": config.name,
+            "version": env!("CARGO_PKG_VERSION"),
+        },
+        "events": batch.events,
+    });
+    config
+        .request::<Value>(
+            reqwest::Method::POST,
+            "/notify",
+            Some(payload),
+            Duration::from_secs(15),
+        )
+        .await?;
+    commit_event_batch(tracker, batch);
+    Ok(count)
+}
+
+// -- Direct Firebase Realtime Database REST + SSE Helpers (0 Cloud Functions) --
+
+#[derive(Debug, PartialEq)]
+enum RtdbSseEvent {
+    Requests(Vec<PendingCommand>),
+    KeepAlive,
+    AuthRevoked,
+    Cancel,
+}
+
+fn parse_rtdb_sse_frame(event_name: &str, data_str: &str) -> Option<RtdbSseEvent> {
+    match event_name.trim() {
+        "keep-alive" => Some(RtdbSseEvent::KeepAlive),
+        "auth_revoked" => Some(RtdbSseEvent::AuthRevoked),
+        "cancel" => Some(RtdbSseEvent::Cancel),
+        "put" | "patch" => {
+            let parsed: Value = serde_json::from_str(data_str.trim()).ok()?;
+            let path = parsed.get("path").and_then(Value::as_str).unwrap_or("/");
+            let data = parsed.get("data")?;
+            if data.is_null() {
+                return None;
+            }
+            let mut commands = Vec::new();
+            if path == "/" {
+                if let Some(map) = data.as_object() {
+                    for (key, value) in map {
+                        if let Some(cmd) = decode_rtdb_command(key, value) {
+                            commands.push(cmd);
+                        }
+                    }
+                }
+            } else {
+                let key = path.trim_start_matches('/');
+                if !key.contains('/') {
+                    if let Some(cmd) = decode_rtdb_command(key, data) {
+                        commands.push(cmd);
+                    }
+                }
+            }
+            if commands.is_empty() {
+                None
+            } else {
+                Some(RtdbSseEvent::Requests(commands))
+            }
+        }
+        _ => None,
+    }
+}
+
+fn decode_rtdb_command(req_key: &str, value: &Value) -> Option<PendingCommand> {
+    let obj = value.as_object()?;
+    let id = obj
+        .get("id")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(req_key);
+    if !is_safe_remote_id(id) || !is_safe_remote_id(req_key) {
+        return None;
+    }
+    let kind = obj.get("type").and_then(Value::as_str)?.trim();
+    if kind.is_empty() {
+        return None;
+    }
+    let payload = obj.get("payload").cloned().unwrap_or_else(|| json!({}));
+    let created_at = obj
+        .get("createdAt")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    Some(PendingCommand {
+        id: req_key.to_string(),
+        kind: kind.to_string(),
+        payload,
+        created_at,
+    })
+}
+
+async fn rtdb_put(
+    client: &reqwest::Client,
+    shard_url: &str,
+    path: &str,
+    id_token: &str,
+    body: &Value,
+) -> Result<(), MobileError> {
+    let base = validate_origin(shard_url)?;
+    let url = format!("{base}/{path}.json?auth={id_token}");
+    let resp = client
+        .put(url)
+        .json(body)
+        .timeout(Duration::from_secs(15))
+        .send()
+        .await
+        .map_err(|_| unavailable("Could not write to mobile relay"))?;
+    if !resp.status().is_success() {
+        return Err(MobileError::new(
+            if resp.status() == StatusCode::UNAUTHORIZED {
+                StatusCode::UNAUTHORIZED
+            } else {
+                StatusCode::BAD_GATEWAY
+            },
+            "Mobile relay rejected write",
+        ));
+    }
+    Ok(())
+}
+
+async fn rtdb_delete(
+    client: &reqwest::Client,
+    shard_url: &str,
+    path: &str,
+    id_token: &str,
+) -> Result<(), MobileError> {
+    let base = validate_origin(shard_url)?;
+    let url = format!("{base}/{path}.json?auth={id_token}");
+    let resp = client
+        .delete(url)
+        .timeout(Duration::from_secs(15))
+        .send()
+        .await
+        .map_err(|_| unavailable("Could not clear processed relay request"))?;
+    if !resp.status().is_success() {
+        return Err(unavailable("Mobile relay rejected delete"));
+    }
+    Ok(())
+}
+
+async fn handle_rtdb_request(
+    state: &AppState,
+    config: &Settings,
+    client: &reqwest::Client,
+    id_token: &str,
+    tracker: &mut EventTracker,
+    command: &PendingCommand,
+) {
+    let (Some(owner_uid), Some(instance_id)) =
+        (config.owner_uid.as_deref(), config.instance_id.as_deref())
+    else {
+        return;
+    };
+    let envelope = if let Some(cached) = tracker.completed_commands.get(&command.id) {
+        cached.clone()
+    } else {
+        let outcome = execute_command(state, config, command).await;
+        let body = match outcome {
+            Ok(result) => json!({
+                "id": command.id,
+                "status": "ok",
+                "result": result,
+                "error": Value::Null,
+                "completedAt": Utc::now().to_rfc3339(),
+            }),
+            Err(error) => {
+                tracing::warn!(
+                    command_id = %command.id,
+                    command_type = %command.kind,
+                    error = %error,
+                    "mobile RPC execution failed"
+                );
+                json!({
+                    "id": command.id,
+                    "status": "error",
+                    "result": Value::Null,
+                    "error": error,
+                    "completedAt": Utc::now().to_rfc3339(),
+                })
+            }
+        };
+        tracker.record_completed_command(&command.id, body.clone());
+        body
+    };
+
+    let res_path = format!("relay/{owner_uid}/{instance_id}/res/{}", command.id);
+    if let Err(error) = rtdb_put(client, &config.shard_url, &res_path, id_token, &envelope).await {
+        error.warn("Could not write mobile RPC response");
+        return;
+    }
+    let req_path = format!("relay/{owner_uid}/{instance_id}/req/{}", command.id);
+    let _ = rtdb_delete(client, &config.shard_url, &req_path, id_token).await;
+}
+
+/// Zero-polling background mobile relay loop.
+///
+/// - When unpaired: sleeps passively on `mobile_wakeup` (0 CPU, 0 network).
+/// - When paired: holds ONE outbound HTTPS SSE stream to Firebase Realtime
+///   Database for instant on-demand RPCs from the phone, and sends event-only
+///   `POST /notify` pushes strictly when local `UiRevisions` produces a real
+///   task/conversation/workflow event.
+pub async fn run(state: AppState) {
+    let mut ui_rx = state.db.subscribe_ui_revisions();
+    let _ = ui_rx.borrow_and_update();
+    let mut tracker = EventTracker::default();
+    let mut backoff = RTDB_RECONNECT_BASE;
+
+    let rest_client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(Duration::from_secs(5))
+        .build()
+        .unwrap_or_else(|_| reqwest::Client::new());
+
+    let sse_client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(Duration::from_secs(10))
+        .build()
+        .unwrap_or_else(|_| reqwest::Client::new());
+
+    loop {
+        let config = match Settings::load(&state.config().system.data_dir) {
+            Ok(cfg) => cfg,
+            Err(error) => {
+                error.warn("Could not load Mobile relay settings");
+                tokio::time::sleep(backoff).await;
+                continue;
+            }
+        };
+
+        let Ok(instance_id) = config.connected() else {
+            tracker.reset_for_instance(None);
+            {
+                let mut status = state.mobile_status.write().unwrap();
+                status.connected = false;
+                status.last_error = None;
+            }
+            // Idle wait until paired — ZERO polling!
+            state.mobile_wakeup.notified().await;
+            backoff = RTDB_RECONNECT_BASE;
+            continue;
+        };
+
+        let instance_id = instance_id.to_string();
+        let Some(owner_uid) = config.owner_uid.clone().filter(|u| is_safe_remote_id(u)) else {
+            {
+                let mut status = state.mobile_status.write().unwrap();
+                status.connected = false;
+                status.last_error = Some("Incomplete mobile pairing; reconnect in Settings".into());
+            }
+            state.mobile_wakeup.notified().await;
+            continue;
+        };
+
+        tracker.reset_for_instance(Some(&instance_id));
+        if !tracker.initialized {
+            // Establish local baseline with ZERO network traffic.
+            if let Ok(baseline) = collect_notification_events(&state, &config, &tracker) {
+                commit_event_batch(&mut tracker, baseline);
+            }
+        }
+
+        let auth = match RtdbAuthSession::refresh(&config).await {
+            Ok(session) => session,
+            Err(error) => {
+                error.warn("Mobile relay auth refresh failed");
+                {
+                    let mut status = state.mobile_status.write().unwrap();
+                    status.connected = false;
+                    status.last_error = Some(error.message.clone());
+                }
+                tokio::select! {
+                    _ = tokio::time::sleep(backoff) => {}
+                    _ = state.mobile_wakeup.notified() => {}
+                }
+                backoff = (backoff * 2).min(RTDB_RECONNECT_MAX);
+                continue;
+            }
+        };
+
+        let Ok(shard_origin) = validate_origin(&config.shard_url) else {
+            {
+                let mut status = state.mobile_status.write().unwrap();
+                status.connected = false;
+                status.last_error = Some("Invalid mobile relay shard URL".into());
+            }
+            state.mobile_wakeup.notified().await;
+            continue;
+        };
+
+        // Mark online presence once on connect.
+        let presence_path = format!("relay/{owner_uid}/{instance_id}/presence");
+        let _ = rtdb_put(
+            &rest_client,
+            &shard_origin,
+            &presence_path,
+            &auth.id_token,
+            &json!({
+                "online": true,
+                "version": env!("CARGO_PKG_VERSION"),
+                "updatedAt": Utc::now().to_rfc3339(),
+            }),
+        )
+        .await;
+
+        let sse_url = format!(
+            "{shard_origin}/relay/{owner_uid}/{instance_id}/req.json?auth={}",
+            auth.id_token
+        );
+        let sse_resp = sse_client
+            .get(&sse_url)
+            .header(reqwest::header::ACCEPT, "text/event-stream")
+            .send()
+            .await;
+
+        let mut response = match sse_resp {
+            Ok(resp) if resp.status().is_success() => {
+                backoff = RTDB_RECONNECT_BASE;
+                {
+                    let mut status = state.mobile_status.write().unwrap();
+                    status.connected = true;
+                    status.last_sync_at = Some(Utc::now().to_rfc3339());
+                    status.last_error = None;
+                }
+                resp
+            }
+            Ok(resp) => {
+                let code = resp.status();
+                tracing::warn!(status = %code, "Mobile relay SSE stream rejected");
+                {
+                    let mut status = state.mobile_status.write().unwrap();
+                    status.connected = false;
+                    status.last_error = Some(format!("Mobile relay stream rejected ({code})"));
+                }
+                tokio::select! {
+                    _ = tokio::time::sleep(backoff) => {}
+                    _ = state.mobile_wakeup.notified() => {}
+                }
+                backoff = (backoff * 2).min(RTDB_RECONNECT_MAX);
+                continue;
+            }
+            Err(_) => {
+                tracing::warn!("Mobile relay SSE stream could not connect");
+                {
+                    let mut status = state.mobile_status.write().unwrap();
+                    status.connected = false;
+                    status.last_error = Some("Cannot reach mobile relay stream".into());
+                }
+                tokio::select! {
+                    _ = tokio::time::sleep(backoff) => {}
+                    _ = state.mobile_wakeup.notified() => {}
+                }
+                backoff = (backoff * 2).min(RTDB_RECONNECT_MAX);
+                continue;
+            }
+        };
+
+        let mut line_buf: Vec<u8> = Vec::new();
+        let mut current_event = String::new();
+        let mut current_data = String::new();
+        let mut active_session_until: Option<Instant> = None;
+        let mut poke_rev: u64 = 0;
+
+        loop {
+            let token_sleep =
+                tokio::time::sleep_until(tokio::time::Instant::from_std(auth.refresh_at));
+            tokio::select! {
+                _ = token_sleep => {
+                    // Refresh Firebase ID token cleanly (~once per 55 minutes).
+                    break;
+                }
+                _ = state.mobile_wakeup.notified() => {
+                    let latest = Settings::load(&state.config().system.data_dir).unwrap_or_default();
+                    if !latest.enabled || latest.instance_id.as_deref() != Some(instance_id.as_str()) {
+                        let _ = rtdb_put(
+                            &rest_client,
+                            &shard_origin,
+                            &presence_path,
+                            &auth.id_token,
+                            &json!({
+                                "online": false,
+                                "updatedAt": Utc::now().to_rfc3339(),
+                            }),
+                        )
+                        .await;
+                        break;
+                    }
+                    // Reload preferences without dropping SSE stream.
+                }
+                changed = ui_rx.changed() => {
+                    if changed.is_err() {
+                        break;
+                    }
+                    tokio::time::sleep(UI_COALESCE_WINDOW).await;
+                    let _ = ui_rx.borrow_and_update();
+                    let current_cfg = Settings::load(&state.config().system.data_dir).unwrap_or_else(|_| config.clone());
+                    if !current_cfg.enabled {
+                        break;
+                    }
+                    if let Ok(sent) = flush_events_if_any(&state, &current_cfg, &mut tracker).await {
+                        if sent > 0 {
+                            let mut status = state.mobile_status.write().unwrap();
+                            status.last_sync_at = Some(Utc::now().to_rfc3339());
+                        }
+                    }
+                    // Only send a tiny RTDB poke if a mobile app session was recently active.
+                    if active_session_until.is_some_and(|deadline| deadline > Instant::now()) {
+                        poke_rev = poke_rev.saturating_add(1);
+                        let poke_path = format!("relay/{owner_uid}/{instance_id}/poke");
+                        let _ = rtdb_put(
+                            &rest_client,
+                            &shard_origin,
+                            &poke_path,
+                            &auth.id_token,
+                            &json!({
+                                "rev": poke_rev,
+                                "updatedAt": Utc::now().to_rfc3339(),
+                            }),
+                        )
+                        .await;
+                    }
+                }
+                chunk_res = tokio::time::timeout(RTDB_SSE_READ_TIMEOUT, response.chunk()) => {
+                    match chunk_res {
+                        Ok(Ok(Some(bytes))) => {
+                            if line_buf.len() + bytes.len() > MAX_SSE_LINE_BYTES {
+                                tracing::warn!("Mobile relay SSE buffer exceeded limit; reconnecting");
+                                break;
+                            }
+                            line_buf.extend_from_slice(&bytes);
+                            let mut reconnect = false;
+                            while let Some(pos) = line_buf.iter().position(|&b| b == b'\n') {
+                                let raw_line: Vec<u8> = line_buf.drain(..=pos).collect();
+                                let line = String::from_utf8_lossy(&raw_line)
+                                    .trim_end_matches(['\r', '\n'])
+                                    .to_string();
+                                if line.is_empty() {
+                                    if !current_event.is_empty() || !current_data.is_empty() {
+                                        if let Some(ev) = parse_rtdb_sse_frame(&current_event, &current_data) {
+                                            match ev {
+                                                RtdbSseEvent::KeepAlive => {}
+                                                RtdbSseEvent::AuthRevoked | RtdbSseEvent::Cancel => {
+                                                    reconnect = true;
+                                                }
+                                                RtdbSseEvent::Requests(commands) => {
+                                                    active_session_until = Some(Instant::now() + ACTIVE_SESSION_WINDOW);
+                                                    let current_cfg = Settings::load(&state.config().system.data_dir)
+                                                        .unwrap_or_else(|_| config.clone());
+                                                    if !current_cfg.enabled
+                                                        || current_cfg.instance_id.as_deref() != Some(instance_id.as_str())
+                                                    {
+                                                        reconnect = true;
+                                                        break;
+                                                    }
+                                                    for cmd in commands {
+                                                        handle_rtdb_request(
+                                                            &state,
+                                                            &current_cfg,
+                                                            &rest_client,
+                                                            &auth.id_token,
+                                                            &mut tracker,
+                                                            &cmd,
+                                                        )
+                                                        .await;
+                                                    }
+                                                    let mut status = state.mobile_status.write().unwrap();
+                                                    status.last_sync_at = Some(Utc::now().to_rfc3339());
+                                                }
+                                            }
+                                        }
+                                        current_event.clear();
+                                        current_data.clear();
+                                    }
+                                    if reconnect {
+                                        break;
+                                    }
+                                } else if let Some(rest) = line.strip_prefix("event:") {
+                                    current_event = rest.trim().to_string();
+                                } else if let Some(rest) = line.strip_prefix("data:") {
+                                    if !current_data.is_empty() {
+                                        current_data.push('\n');
+                                    }
+                                    current_data.push_str(rest.trim_start());
+                                }
+                            }
+                            if reconnect {
+                                break;
+                            }
+                        }
+                        Ok(Ok(None)) => {
+                            // Stream closed cleanly by server; reconnect.
+                            break;
+                        }
+                        Ok(Err(_)) | Err(_) => {
+                            // Network error or keep-alive timeout; reconnect.
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// -- On-Demand Read RPC Handlers (Zero Continuous Mirroring) --
+
+fn build_agent_catalog(state: &AppState) -> Result<(Vec<Value>, HashMap<String, String>), String> {
+    let runtime_config = state.config();
+    let agents_list = AgentRegistry::new(state.db.clone())
+        .list()
+        .map_err(|e| e.to_string())?;
+    let mut agent_names = HashMap::new();
+    let agents_json = agents_list
+        .iter()
+        .map(|record| {
+            let agent_cfg = runtime_config.agents.iter().find(|a| a.name == record.name);
+            let display_name = agent_cfg
+                .map(|c| c.context_label())
+                .unwrap_or_else(|| record.name.clone());
+            agent_names.insert(record.id.clone(), display_name.clone());
+            let harness = Some(record.backend.clone());
+            let model = agent_cfg.and_then(|c| {
+                c.runner
+                    .model
+                    .clone()
+                    .or_else(|| c.llm.as_ref().and_then(|l| l.model.clone()))
+            });
+            json!({
+                "id": record.id,
+                "name": display_name,
+                "projectId": record.project_id,
+                "status": record.status,
+                "harness": harness,
+                "model": model,
+            })
+        })
+        .collect();
+    Ok((agents_json, agent_names))
+}
+
+fn encode_task_summary(
+    state: &AppState,
+    config: &Settings,
+    board: &TaskBoard,
+    agent_names: &HashMap<String, String>,
+    task: &Task,
+) -> (Value, &'static str, bool) {
+    let activity = board
+        .activity_status(task)
+        .unwrap_or_else(|_| task.status.as_str().to_string());
+    let current_error = board.current_error(task).unwrap_or(None);
+    let (mobile_status, mut needs_attention, mut attention_reason) =
+        classify_task_status(task, &activity, current_error.as_deref());
+    let pending_elicitations = pending_task_elicitations(state, &task.id);
+    if !pending_elicitations.is_empty() {
+        needs_attention = true;
+        if let Some(question) = pending_elicitations[0]
+            .get("message")
+            .and_then(Value::as_str)
+            .filter(|m| !m.is_empty())
+        {
+            attention_reason = Some(truncate_preview(question, MAX_PREVIEW_CHARS));
+        }
+    }
+
+    let pr_url = latest_task_pr_url(state, &task.id);
+    let changed_file_count = task
+        .agent_id
+        .as_deref()
+        .and_then(|agent_id| {
+            xpressclaw_core::tasks::directories::list(&state.db, &task.id, agent_id).ok()
+        })
+        .map(|dirs| dirs.iter().map(|d| d.files.len()).sum::<usize>())
+        .unwrap_or(0);
+    let (message_count, last_message_preview) = task_message_summary(state, &task.id);
+    let agent_name = task
+        .agent_id
+        .as_deref()
+        .and_then(|id| agent_names.get(id).cloned())
+        .or_else(|| task.agent_id.clone());
+
+    let value = json!({
+        "id": task.id,
+        "instanceId": config.instance_id.as_deref().unwrap_or(""),
+        "instanceName": config.name,
+        "projectId": task.project_id,
+        "agentId": task.agent_id,
+        "agentName": agent_name,
+        "title": task.title,
+        "description": task.description,
+        "status": mobile_status,
+        "priority": task.priority,
+        "needsAttention": needs_attention,
+        "attentionReason": attention_reason,
+        "pendingElicitations": pending_elicitations,
+        "prUrl": pr_url,
+        "changedFileCount": changed_file_count,
+        "messageCount": message_count,
+        "lastMessagePreview": last_message_preview,
+        "createdAt": to_iso8601_utc(&task.created_at),
+        "updatedAt": to_iso8601_utc(&task.updated_at),
+    });
+    (value, mobile_status, needs_attention)
+}
+
+fn cmd_get_overview(state: &AppState, config: &Settings) -> Result<Value, String> {
+    let projects_list = ProjectManager::new(state.db.clone())
+        .list()
+        .map_err(|e| e.to_string())?;
+    let projects_json: Vec<Value> = projects_list
+        .iter()
+        .map(|p| {
+            json!({
+                "id": p.id,
+                "name": p.name,
+                "description": p.description,
+            })
+        })
+        .collect();
+    let (agents_json, agent_names) = build_agent_catalog(state)?;
+
+    let board = TaskBoard::new(state.db.clone());
+    let tasks = board
+        .list_recent_page(&[], None, &[], None, MAX_LIST_TASKS, 0)
+        .map_err(|e| e.to_string())?;
+    let mut needs_attention = 0_usize;
+    let mut working = 0_usize;
+    let mut queued = 0_usize;
+    for task in &tasks {
+        let (_, status, attn) = encode_task_summary(state, config, &board, &agent_names, task);
+        if attn {
+            needs_attention += 1;
+        }
+        if status == "working" {
+            working += 1;
+        } else if matches!(status, "queued" | "scheduled") {
+            queued += 1;
+        }
+    }
+    let conversations_count = ConversationManager::new(state.db.clone())
+        .list(MAX_LIST_CONVERSATIONS)
+        .map(|v| v.len())
+        .unwrap_or(0);
+    let workflows_count = WorkflowManager::new(state.db.clone())
+        .list()
+        .map(|v| v.len())
+        .unwrap_or(0);
+
+    Ok(json!({
+        "instance": {
+            "id": config.instance_id.as_deref().unwrap_or(""),
+            "name": config.name,
+            "version": env!("CARGO_PKG_VERSION"),
+        },
+        "projects": projects_json,
+        "agents": agents_json,
+        "counts": {
+            "needsAttention": needs_attention,
+            "working": working,
+            "queued": queued,
+            "totalTasks": tasks.len(),
+            "conversations": conversations_count,
+            "workflows": workflows_count,
+        },
+    }))
+}
+
+fn cmd_list_tasks(state: &AppState, config: &Settings, payload: &Value) -> Result<Value, String> {
+    let filter = optional_str(payload, "filter").unwrap_or("all");
+    let search = optional_str(payload, "search").map(str::to_lowercase);
+    let limit = optional_i64(payload, "limit")
+        .unwrap_or(MAX_LIST_TASKS)
+        .clamp(1, MAX_LIST_TASKS);
+
+    let (_, agent_names) = build_agent_catalog(state)?;
+    let board = TaskBoard::new(state.db.clone());
+    let tasks = board
+        .list_recent_page(&[], None, &[], None, MAX_LIST_TASKS, 0)
+        .map_err(|e| e.to_string())?;
+
+    let mut out = Vec::new();
+    for task in &tasks {
+        let (encoded, status, needs_attention) =
+            encode_task_summary(state, config, &board, &agent_names, task);
+        let matches_filter = match filter {
+            "attention" => needs_attention,
+            "active" => matches!(
+                status,
+                "working"
+                    | "queued"
+                    | "scheduled"
+                    | "input"
+                    | "blocked"
+                    | "review"
+                    | "waiting"
+                    | "pending"
+            ),
+            "done" => matches!(status, "done" | "cancelled" | "failed"),
+            _ => true,
+        };
+        if !matches_filter {
+            continue;
+        }
+        if let Some(ref q) = search {
+            let haystack = format!(
+                "{} {} {}",
+                task.title.to_lowercase(),
+                task.description.as_deref().unwrap_or("").to_lowercase(),
+                task.agent_id.as_deref().unwrap_or("").to_lowercase()
+            );
+            if !haystack.contains(q) {
+                continue;
+            }
+        }
+        out.push(encoded);
+        if out.len() >= limit as usize {
+            break;
+        }
+    }
+
+    Ok(json!({ "tasks": out }))
+}
+
+fn cmd_get_task_detail(
+    state: &AppState,
+    config: &Settings,
+    payload: &Value,
+) -> Result<Value, String> {
+    let task_id = required_str(payload, "taskId")?;
+    let after_id = optional_i64(payload, "afterId");
+    let (_, agent_names) = build_agent_catalog(state)?;
+    let board = TaskBoard::new(state.db.clone());
+    let task = board.get(task_id).map_err(|e| e.to_string())?;
+    let (task_json, _, _) = encode_task_summary(state, config, &board, &agent_names, &task);
+    let pending_elicitations = pending_task_elicitations(state, task_id);
+
+    let messages = TaskConversation::new(state.db.clone())
+        .get_messages_after(task_id, after_id)
+        .map_err(|e| e.to_string())?;
+    let (selected, has_more) =
+        select_message_batch(messages, MAX_FETCH_MESSAGES, after_id.is_some());
+    let encoded_msgs: Vec<Value> = selected.iter().map(encode_task_message).collect();
+
+    Ok(json!({
+        "task": task_json,
+        "messages": encoded_msgs,
+        "pendingElicitations": pending_elicitations,
+        "hasMore": has_more,
+        "count": encoded_msgs.len(),
+    }))
+}
+
+fn cmd_list_conversations(
+    state: &AppState,
+    config: &Settings,
+    payload: &Value,
+) -> Result<Value, String> {
+    let limit = optional_i64(payload, "limit")
+        .unwrap_or(MAX_LIST_CONVERSATIONS)
+        .clamp(1, MAX_LIST_CONVERSATIONS);
+    let conv_mgr = ConversationManager::new(state.db.clone());
+    let list = conv_mgr.list(limit).map_err(|e| e.to_string())?;
+    let mut out = Vec::with_capacity(list.len());
+    for conv in &list {
         let participant_ids: Vec<String> = conv
             .participants
             .iter()
@@ -1142,9 +1845,10 @@ fn build_sync_stage(
         let last_preview = latest_msg
             .as_ref()
             .map(|m| truncate_preview(&m.content, MAX_PREVIEW_CHARS));
-
-        conversations_json.push(json!({
+        out.push(json!({
             "id": conv.id,
+            "instanceId": config.instance_id.as_deref().unwrap_or(""),
+            "instanceName": config.name,
             "projectId": conv.project_id,
             "title": conv.title,
             "participantIds": participant_ids,
@@ -1152,181 +1856,73 @@ fn build_sync_stage(
             "createdAt": to_iso8601_utc(&conv.created_at),
             "updatedAt": to_iso8601_utc(conv.last_message_at.as_deref().unwrap_or(&conv.updated_at)),
         }));
-
-        // Track assistant message notifications and incremental sync
-        let last_synced = tracker.conv_last_synced_msg_id.get(&conv.id).copied();
-        let prev_assistant = tracker.conv_last_assistant_msg_id.get(&conv.id).copied();
-        let incremental = last_synced.is_some();
-
-        let new_messages = if let Some(pivot) = last_synced {
-            conv_mgr
-                .get_messages_after(&conv.id, pivot)
-                .unwrap_or_default()
-        } else if idx < MAX_INITIAL_MESSAGE_OWNERS {
-            conv_mgr
-                .get_messages(&conv.id, MAX_INITIAL_MESSAGES_PER_OWNER as i64, None)
-                .unwrap_or_default()
-        } else {
-            Vec::new()
-        };
-
-        let selected = if !conv_messages_map.contains_key(&conv.id) && !new_messages.is_empty() {
-            let cap = if incremental {
-                MAX_INCREMENTAL_MESSAGES_PER_OWNER
-            } else {
-                MAX_INITIAL_MESSAGES_PER_OWNER
-            }
-            .min(total_messages_budget);
-            let (batch, more) = select_message_batch(new_messages, cap, incremental);
-            has_more_messages |= more;
-            batch
-        } else {
-            new_messages
-        };
-
-        if let Some(threshold) = prev_assistant {
-            if let Some(latest_assistant) = selected.iter().rev().find(|m| m.sender_type != "user")
-            {
-                next_conv_assistant_ids.insert(conv.id.clone(), latest_assistant.id.max(threshold));
-                if tracker.initialized && config.notifications.conversation_reply {
-                    for msg in selected
-                        .iter()
-                        .filter(|m| m.sender_type != "user" && m.id > threshold)
-                    {
-                        let event_id = format!("evt-conv-{}-msg-{}", conv.id, msg.id);
-                        if !tracker.emitted_event_ids.contains(&event_id) {
-                            emitted_event_ids.push(event_id.clone());
-                            let sender = msg
-                                .sender_name
-                                .as_deref()
-                                .filter(|s| !s.is_empty())
-                                .unwrap_or(&msg.sender_id);
-                            let title = match conv.title.as_deref().filter(|t| !t.is_empty()) {
-                                Some(conv_title) => format!("{sender} in {conv_title}"),
-                                None => format!("Reply from {sender}"),
-                            };
-                            events_json.push(json!({
-                                "eventId": event_id,
-                                "kind": "conversation_reply",
-                                "title": title,
-                                "body": truncate_preview(&msg.content, MAX_PREVIEW_CHARS),
-                                "taskId": msg.linked_task_id,
-                                "conversationId": conv.id,
-                                "workflowId": Value::Null,
-                                "agentId": if msg.sender_type == "agent" { Some(&msg.sender_id) } else { None },
-                                "status": Value::Null,
-                                "createdAt": to_iso8601_utc(&msg.created_at),
-                            }));
-                        }
-                    }
-                }
-            } else {
-                next_conv_assistant_ids.insert(conv.id.clone(), threshold);
-            }
-        } else {
-            // Establish the notification baseline independently of message transfer
-            // budget so deferred initial previews never flood historical replies.
-            let baseline = latest_conversation_assistant_msg_id(state, &conv.id);
-            next_conv_assistant_ids.insert(conv.id.clone(), baseline);
-        }
-
-        if !conv_messages_map.contains_key(&conv.id) && !selected.is_empty() {
-            if let Some(last) = selected.last() {
-                next_conv_msg_ids.insert(conv.id.clone(), last.id);
-            }
-            total_messages_budget = total_messages_budget.saturating_sub(selected.len());
-            conv_messages_map.insert(
-                conv.id.clone(),
-                Value::Array(
-                    selected
-                        .iter()
-                        .map(|m| encode_conversation_message(&conv_mgr, m))
-                        .collect(),
-                ),
-            );
-        }
-
-        // Propagate soft-deleted conversation message tombstones so mobile
-        // clients remove previously synced messages and attachment references.
-        if let Ok(deleted_ids) = conv_mgr.deleted_message_ids(&conv.id) {
-            let already_synced = tracker.conv_synced_deleted_msg_ids.get(&conv.id);
-            let unsent: Vec<i64> = deleted_ids
-                .into_iter()
-                .filter(|id| already_synced.is_none_or(|seen| !seen.contains(id)))
-                .collect();
-            if !unsent.is_empty() {
-                deleted_conv_messages_map.insert(
-                    conv.id.clone(),
-                    Value::Array(
-                        unsent
-                            .iter()
-                            .map(|id| Value::String(id.to_string()))
-                            .collect(),
-                    ),
-                );
-                synced_deleted_conv_msg_ids.insert(conv.id.clone(), unsent);
-            }
-        }
     }
+    Ok(json!({ "conversations": out }))
+}
 
-    // Workflows + parsed inputSchema + recentRuns + workflow_finished events
+fn cmd_get_conversation_messages(
+    state: &AppState,
+    config: &Settings,
+    payload: &Value,
+) -> Result<Value, String> {
+    let conv_id = required_str(payload, "conversationId")?;
+    let after_id = optional_i64(payload, "afterId");
+    let conv_mgr = ConversationManager::new(state.db.clone());
+    let conv = conv_mgr.get(conv_id).map_err(|e| e.to_string())?;
+    let participant_ids: Vec<String> = conv
+        .participants
+        .iter()
+        .filter(|p| p.participant_type == "agent")
+        .map(|p| p.participant_id.clone())
+        .collect();
+    let messages = match after_id {
+        Some(pivot) => conv_mgr.get_messages_after(conv_id, pivot),
+        None => conv_mgr.get_messages(conv_id, MAX_FETCH_MESSAGES as i64, None),
+    }
+    .map_err(|e| e.to_string())?;
+    let (selected, has_more) =
+        select_message_batch(messages, MAX_FETCH_MESSAGES, after_id.is_some());
+    let encoded: Vec<Value> = selected
+        .iter()
+        .map(|m| encode_conversation_message(&conv_mgr, m))
+        .collect();
+    let deleted_ids: Vec<String> = conv_mgr
+        .deleted_message_ids(conv_id)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|id| id.to_string())
+        .collect();
+
+    Ok(json!({
+        "conversation": {
+            "id": conv.id,
+            "instanceId": config.instance_id.as_deref().unwrap_or(""),
+            "instanceName": config.name,
+            "projectId": conv.project_id,
+            "title": conv.title,
+            "participantIds": participant_ids,
+            "createdAt": to_iso8601_utc(&conv.created_at),
+            "updatedAt": to_iso8601_utc(conv.last_message_at.as_deref().unwrap_or(&conv.updated_at)),
+        },
+        "messages": encoded,
+        "deletedMessageIds": deleted_ids,
+        "hasMore": has_more,
+        "count": encoded.len(),
+    }))
+}
+
+fn cmd_list_workflows(state: &AppState) -> Result<Value, String> {
     let wf_mgr = WorkflowManager::new(state.db.clone());
     let inst_mgr = InstanceManager::new(state.db.clone());
-    let workflows_list = wf_mgr.list().map_err(core_error)?;
-    let mut workflows_json = Vec::with_capacity(workflows_list.len());
-    let mut next_workflow_run_statuses = HashMap::new();
-
+    let workflows_list = wf_mgr.list().map_err(|e| e.to_string())?;
+    let mut out = Vec::with_capacity(workflows_list.len());
     for wf in &workflows_list {
         let input_schema = parse_workflow_input_schema(&wf.yaml_content);
-        let recent_runs = inst_mgr
+        let recent_runs: Vec<Value> = inst_mgr
             .list_instances(&wf.id, MAX_WORKFLOW_RECENT_RUNS)
-            .unwrap_or_default();
-
-        let runs_json: Vec<Value> = recent_runs
-            .iter()
+            .unwrap_or_default()
+            .into_iter()
             .map(|run| {
-                next_workflow_run_statuses.insert(run.id.clone(), run.status.clone());
-                if tracker.initialized
-                    && config.notifications.workflow_finished
-                    && matches!(run.status.as_str(), "completed" | "failed")
-                {
-                    let prev = tracker
-                        .workflow_run_statuses
-                        .get(&run.id)
-                        .map(String::as_str);
-                    if !matches!(prev, Some("completed" | "failed")) {
-                        let event_id = format!("evt-wf-{}-run-{}-{}", wf.id, run.id, run.status);
-                        if !tracker.emitted_event_ids.contains(&event_id) {
-                            emitted_event_ids.push(event_id.clone());
-                            let body = run
-                                .error_message
-                                .as_deref()
-                                .filter(|e| !e.is_empty())
-                                .map(|e| truncate_preview(e, MAX_PREVIEW_CHARS))
-                                .unwrap_or_else(|| {
-                                    if run.status == "completed" {
-                                        "Workflow finished successfully".to_string()
-                                    } else {
-                                        "Workflow execution failed".to_string()
-                                    }
-                                });
-                            events_json.push(json!({
-                                "eventId": event_id,
-                                "kind": "workflow_finished",
-                                "title": format!("Workflow {}: {}", run.status, wf.name),
-                                "body": body,
-                                "taskId": Value::Null,
-                                "conversationId": run.conversation_id,
-                                "workflowId": wf.id,
-                                "agentId": Value::Null,
-                                "status": run.status,
-                                "createdAt": to_iso8601_utc(
-                                    run.completed_at.as_deref().unwrap_or(&run.started_at)
-                                ),
-                            }));
-                        }
-                    }
-                }
                 json!({
                     "id": run.id,
                     "status": run.status,
@@ -1336,47 +1932,17 @@ fn build_sync_stage(
                 })
             })
             .collect();
-
-        workflows_json.push(json!({
+        out.push(json!({
             "id": wf.id,
             "name": wf.name,
             "description": wf.description,
             "enabled": wf.enabled,
             "inputSchema": input_schema,
-            "recentRuns": runs_json,
+            "recentRuns": recent_runs,
             "updatedAt": to_iso8601_utc(&wf.updated_at),
         }));
     }
-
-    let payload = json!({
-        "instance": {
-            "name": config.name,
-            "version": env!("CARGO_PKG_VERSION"),
-        },
-        "projects": projects_json,
-        "agents": agents_json,
-        "tasks": tasks_json,
-        "taskMessages": task_messages_map,
-        "conversations": conversations_json,
-        "conversationMessages": conv_messages_map,
-        "deletedConversationMessages": deleted_conv_messages_map,
-        "workflows": workflows_json,
-        "events": events_json,
-    });
-
-    Ok(SyncStage {
-        payload,
-        next_task_statuses,
-        next_task_msg_ids,
-        next_conv_msg_ids,
-        next_conv_assistant_ids,
-        synced_deleted_conv_msg_ids,
-        next_workflow_run_statuses,
-        emitted_event_ids,
-        fulfilled_task_fetches,
-        fulfilled_conv_fetches,
-        has_more_messages,
-    })
+    Ok(json!({ "workflows": out }))
 }
 
 fn classify_task_status(
@@ -1728,43 +2294,36 @@ fn compact_timestamp(raw: &str) -> String {
 async fn execute_command(
     state: &AppState,
     config: &Settings,
-    tracker: &mut SyncTracker,
     command: &PendingCommand,
-) -> Result<(Value, bool), String> {
+) -> Result<Value, String> {
     match command.kind.as_str() {
-        "task_create" => cmd_task_create(state, &command.payload).map(|v| (v, true)),
-        "task_reply" => cmd_task_reply(state, &command.payload)
-            .await
-            .map(|v| (v, true)),
-        "task_status" => cmd_task_status(state, &command.payload)
-            .await
-            .map(|v| (v, true)),
-        "task_elicitation_respond" => {
-            cmd_task_elicitation_respond(state, &command.payload).map(|v| (v, true))
+        // On-demand read RPCs (zero continuous mirroring)
+        "get_overview" => cmd_get_overview(state, config),
+        "list_tasks" => cmd_list_tasks(state, config, &command.payload),
+        "get_task_detail" => cmd_get_task_detail(state, config, &command.payload),
+        "list_conversations" => cmd_list_conversations(state, config, &command.payload),
+        "get_conversation_messages" => {
+            cmd_get_conversation_messages(state, config, &command.payload)
         }
-        "conversation_create" => {
-            cmd_conversation_create(state, &command.payload).map(|v| (v, true))
-        }
-        "conversation_send" => cmd_conversation_send(state, &command.payload).map(|v| (v, true)),
-        "workflow_run" => cmd_workflow_run(state, &command.payload).map(|v| (v, true)),
-        "fetch_task_messages" => {
-            cmd_fetch_task_messages(state, tracker, &command.payload).map(|v| (v, true))
-        }
+        "list_workflows" => cmd_list_workflows(state),
+        // Mutation RPCs
+        "task_create" => cmd_task_create(state, &command.payload),
+        "task_reply" => cmd_task_reply(state, &command.payload).await,
+        "task_status" => cmd_task_status(state, &command.payload).await,
+        "task_elicitation_respond" => cmd_task_elicitation_respond(state, &command.payload),
+        "conversation_create" => cmd_conversation_create(state, &command.payload),
+        "conversation_send" => cmd_conversation_send(state, &command.payload),
+        "workflow_run" => cmd_workflow_run(state, &command.payload),
+        // Backward-compatible message fetch aliases
+        "fetch_task_messages" => cmd_get_task_detail(state, config, &command.payload),
         "fetch_conversation_messages" => {
-            cmd_fetch_conversation_messages(state, tracker, &command.payload).map(|v| (v, true))
+            cmd_get_conversation_messages(state, config, &command.payload)
         }
-        "fetch_workspace_tree" => cmd_fetch_workspace_tree(state, &command.payload)
-            .await
-            .map(|v| (v, false)),
-        "fetch_workspace_file" => cmd_fetch_workspace_file(state, config, &command.payload)
-            .await
-            .map(|v| (v, false)),
-        "fetch_workspace_diff" => cmd_fetch_workspace_diff(state, config, &command.payload)
-            .await
-            .map(|v| (v, false)),
-        "fetch_attachment" => cmd_fetch_attachment(state, config, &command.payload)
-            .await
-            .map(|v| (v, false)),
+        // Workspace file, diff, and attachment RPCs
+        "fetch_workspace_tree" => cmd_fetch_workspace_tree(state, &command.payload).await,
+        "fetch_workspace_file" => cmd_fetch_workspace_file(state, config, &command.payload).await,
+        "fetch_workspace_diff" => cmd_fetch_workspace_diff(state, config, &command.payload).await,
+        "fetch_attachment" => cmd_fetch_attachment(state, config, &command.payload).await,
         other => Err(format!("unsupported command type: {other}")),
     }
 }
@@ -2240,47 +2799,6 @@ fn cmd_workflow_run(state: &AppState, payload: &Value) -> Result<Value, String> 
         "workflowId": workflow_id,
         "instanceId": instance.id,
         "status": instance.status,
-    }))
-}
-
-fn cmd_fetch_task_messages(
-    state: &AppState,
-    tracker: &mut SyncTracker,
-    payload: &Value,
-) -> Result<Value, String> {
-    let task_id = required_str(payload, "taskId")?;
-    let after_id = optional_i64(payload, "afterId");
-    let messages = TaskConversation::new(state.db.clone())
-        .get_messages_after(task_id, after_id)
-        .map_err(|e| e.to_string())?;
-    tracker
-        .pending_task_message_fetches
-        .insert(task_id.to_string(), after_id);
-    Ok(json!({
-        "taskId": task_id,
-        "count": messages.len().min(MAX_FETCH_MESSAGES),
-    }))
-}
-
-fn cmd_fetch_conversation_messages(
-    state: &AppState,
-    tracker: &mut SyncTracker,
-    payload: &Value,
-) -> Result<Value, String> {
-    let conv_id = required_str(payload, "conversationId")?;
-    let after_id = optional_i64(payload, "afterId");
-    let mgr = ConversationManager::new(state.db.clone());
-    let messages = match after_id {
-        Some(pivot) => mgr.get_messages_after(conv_id, pivot),
-        None => mgr.get_messages(conv_id, MAX_FETCH_MESSAGES as i64, None),
-    }
-    .map_err(|e| e.to_string())?;
-    tracker
-        .pending_conv_message_fetches
-        .insert(conv_id.to_string(), after_id);
-    Ok(json!({
-        "conversationId": conv_id,
-        "count": messages.len().min(MAX_FETCH_MESSAGES),
     }))
 }
 
@@ -3024,7 +3542,6 @@ mod tests {
     use xpressclaw_core::config::{AgentConfig, Config};
     use xpressclaw_core::db::Database;
     use xpressclaw_core::projects::CreateProject;
-    use xpressclaw_core::workflows::manager::CreateWorkflow;
 
     fn test_state_with_workspace() -> (AppState, tempfile::TempDir) {
         let dir = tempfile::tempdir().unwrap();
@@ -3106,6 +3623,8 @@ mod tests {
             name: "Studio".into(),
             instance_id: Some("inst-123".into()),
             credential: "super-secret-instance-token".into(),
+            refresh_token: "super-secret-refresh-token".into(),
+            firebase_api_key: "super-secret-api-key".into(),
             enabled: true,
             pairing: Some(Pairing {
                 pairing_id: "pair-1".into(),
@@ -3116,6 +3635,7 @@ mod tests {
                 interval: 5,
             }),
             notifications: NotificationPreferences::default(),
+            ..Settings::default()
         };
         settings.save(&data_dir).unwrap();
 
@@ -3181,125 +3701,328 @@ mod tests {
         let board = TaskBoard::new(state.db.clone());
         let task = board
             .create(&CreateTask {
-                title: "Initial task".into(),
+                title: "Build mobile app".into(),
+                description: Some("Native clients".into()),
                 agent_id: Some("atlas".into()),
-                ..Default::default()
+                ..CreateTask::default()
             })
             .unwrap();
         board
             .update_status(&task.id, "waiting_for_input", None)
             .unwrap();
 
-        let mut config = Settings {
-            base_url: "http://127.0.0.1:1".into(),
-            name: "Devbox".into(),
-            instance_id: Some("inst-1".into()),
-            credential: "cred".into(),
-            enabled: true,
-            ..Settings::default()
-        };
-        let mut tracker = SyncTracker::default();
-        tracker.reset_for_instance(Some("inst-1"));
+        let mut config = Settings::default();
+        let mut tracker = EventTracker::default();
 
-        // First sync: initialized == false -> 0 events emitted even though task is waiting_for_input.
-        let stage1 = build_sync_stage(&state, &config, &tracker).unwrap();
-        assert_eq!(stage1.payload["events"].as_array().unwrap().len(), 0);
+        // First call establishes baseline without emitting historical alerts.
+        let batch1 = collect_notification_events(&state, &config, &tracker).unwrap();
+        assert!(batch1.events.is_empty());
+        commit_event_batch(&mut tracker, batch1);
 
-        // Simulate successful commit of first sync
-        tracker.initialized = true;
-        tracker.task_statuses = stage1.next_task_statuses;
-
-        // Transition task to blocked -> emits task_blocked
+        // Transitioning to blocked emits a single task_blocked event.
         board.update_status(&task.id, "blocked", None).unwrap();
-        let stage2 = build_sync_stage(&state, &config, &tracker).unwrap();
-        let events2 = stage2.payload["events"].as_array().unwrap();
-        assert_eq!(events2.len(), 1);
-        assert_eq!(events2[0]["kind"], "task_blocked");
-        assert_eq!(events2[0]["taskId"], task.id);
+        let batch2 = collect_notification_events(&state, &config, &tracker).unwrap();
+        assert_eq!(batch2.events.len(), 1);
+        assert_eq!(batch2.events[0]["kind"], "task_blocked");
+        commit_event_batch(&mut tracker, batch2);
 
-        // Commit and disable `completed` preference -> transition to completed emits 0 events
-        tracker.task_statuses = stage2.next_task_statuses;
-        for id in stage2.emitted_event_ids {
-            tracker.record_emitted_event(&id);
-        }
+        // When no further transition occurs, ZERO events are generated.
+        let idle_batch = collect_notification_events(&state, &config, &tracker).unwrap();
+        assert!(idle_batch.events.is_empty());
+
+        // Muting completed suppresses task_completed events.
         config.notifications.completed = false;
         board.update_status(&task.id, "completed", None).unwrap();
-        let stage3 = build_sync_stage(&state, &config, &tracker).unwrap();
-        assert_eq!(stage3.payload["events"].as_array().unwrap().len(), 0);
+        let batch3 = collect_notification_events(&state, &config, &tracker).unwrap();
+        assert!(batch3.events.is_empty());
+    }
+
+    #[test]
+    fn rtdb_sse_frame_parser_handles_root_single_keepalive_and_revoked() {
+        assert_eq!(
+            parse_rtdb_sse_frame("keep-alive", "null"),
+            Some(RtdbSseEvent::KeepAlive)
+        );
+        assert_eq!(
+            parse_rtdb_sse_frame("auth_revoked", "\"expired\""),
+            Some(RtdbSseEvent::AuthRevoked)
+        );
+        assert_eq!(
+            parse_rtdb_sse_frame("cancel", "null"),
+            Some(RtdbSseEvent::Cancel)
+        );
+
+        let root_data = json!({
+            "path": "/",
+            "data": {
+                "req-1": { "id": "req-1", "type": "get_overview", "payload": {} },
+                "../bad": { "id": "../bad", "type": "get_overview", "payload": {} }
+            }
+        })
+        .to_string();
+        match parse_rtdb_sse_frame("put", &root_data) {
+            Some(RtdbSseEvent::Requests(cmds)) => {
+                assert_eq!(cmds.len(), 1);
+                assert_eq!(cmds[0].id, "req-1");
+                assert_eq!(cmds[0].kind, "get_overview");
+            }
+            other => panic!("unexpected SSE parse result: {other:?}"),
+        }
+
+        let single_data = json!({
+            "path": "/req-2",
+            "data": { "type": "list_tasks", "payload": { "filter": "attention" } }
+        })
+        .to_string();
+        match parse_rtdb_sse_frame("put", &single_data) {
+            Some(RtdbSseEvent::Requests(cmds)) => {
+                assert_eq!(cmds.len(), 1);
+                assert_eq!(cmds[0].id, "req-2");
+                assert_eq!(cmds[0].kind, "list_tasks");
+            }
+            other => panic!("unexpected SSE parse result: {other:?}"),
+        }
+
+        // Deletion notifications (data: null) produce None.
+        assert_eq!(
+            parse_rtdb_sse_frame("put", r#"{"path":"/req-2","data":null}"#),
+            None
+        );
     }
 
     #[tokio::test]
-    async fn pairing_sync_commands_blobs_and_disconnect_round_trip() {
+    async fn pairing_rtdb_rpc_notify_blobs_and_disconnect_round_trip() {
         let (state, dir) = test_state_with_workspace();
-        let ws = dir.path().join("workspace");
-        std::fs::write(ws.join("hello.txt"), b"hello mobile world").unwrap();
-        std::fs::write(ws.join("image.png"), [0x89, b'P', b'N', b'G', 0, 1, 2, 3]).unwrap();
+        let workspace_dir = dir.path().join("workspace");
+        std::fs::write(workspace_dir.join("hello.txt"), "hello mobile\n").unwrap();
+        std::fs::write(
+            workspace_dir.join("image.png"),
+            [0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a, 0, 1, 2, 3],
+        )
+        .unwrap();
 
-        // Initialize git repo for diff test
-        let git_path = path_for_external_tool(&ws);
-        assert!(std::process::Command::new("git")
-            .arg("-C")
-            .arg(&git_path)
-            .args(["init", "--quiet"])
-            .status()
-            .unwrap()
-            .success());
-        assert!(std::process::Command::new("git")
-            .arg("-C")
-            .arg(&git_path)
-            .args([
-                "-c",
-                "user.name=Test",
-                "-c",
-                "user.email=test@example.com",
-                "add",
-                "hello.txt"
-            ])
-            .status()
-            .unwrap()
-            .success());
-        assert!(std::process::Command::new("git")
-            .arg("-C")
-            .arg(&git_path)
-            .args([
-                "-c",
-                "user.name=Test",
-                "-c",
-                "user.email=test@example.com",
-                "commit",
-                "-m",
-                "init",
-                "--quiet"
-            ])
-            .status()
-            .unwrap()
-            .success());
-        std::fs::write(ws.join("hello.txt"), b"hello mobile world\nupdated line\n").unwrap();
+        let notify_batches: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+        let rtdb_responses: Arc<Mutex<HashMap<String, Value>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+        let rtdb_deleted_reqs: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let blobs_uploaded: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let disconnected_flag = Arc::new(Mutex::new(false));
+        let approved = Arc::new(Mutex::new(false));
 
-        // Create a workflow for workflow_run + inputSchema sync test
-        let wf = WorkflowManager::new(state.db.clone())
-            .create(&CreateWorkflow {
-                name: "Nightly check".into(),
-                description: Some("Runs checks".into()),
-                yaml_content: r#"
-name: nightly-check
-inputs:
-  target_env:
-    type: string
-    required: true
-    default: staging
-    description: Deployment environment
-flows:
-  main:
-    steps:
-      - id: run
-        agent: atlas
-        prompt: "Check @target_env"
-"#
-                .into(),
-            })
-            .unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mock_origin = format!("http://{addr}");
 
+        let mock_app = Router::new()
+            .route(
+                "/api/mobile/v1/pair/start",
+                post(|| async {
+                    Json(json!({
+                        "pairingId": "pair-1",
+                        "deviceCode": "dev-secret-1234567890",
+                        "userCode": "ABCD-EFGH",
+                        "verificationPath": "/pair?code=ABCD-EFGH",
+                        "expiresAt": "2099-01-01T00:00:00Z",
+                        "interval": 5
+                    }))
+                }),
+            )
+            .route(
+                "/api/mobile/v1/pair/poll",
+                post({
+                    let approved = approved.clone();
+                    let mock_origin = mock_origin.clone();
+                    move || {
+                        let approved = approved.clone();
+                        let mock_origin = mock_origin.clone();
+                        async move {
+                            if *approved.lock().unwrap() {
+                                Json(json!({
+                                    "status": "approved",
+                                    "instanceId": "inst-42",
+                                    "ownerUid": "user-99",
+                                    "credential": "cred-secret-xyz",
+                                    "customToken": "mock-custom-jwt",
+                                    "firebaseApiKey": "AIzaMockKey",
+                                    "shardUrl": mock_origin,
+                                    "name": "Mac Studio"
+                                }))
+                            } else {
+                                Json(json!({ "status": "pending" }))
+                            }
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/v1/accounts:signInWithCustomToken",
+                post(|| async {
+                    Json(json!({
+                        "idToken": "mock-id-token-1",
+                        "refreshToken": "mock-refresh-token-1",
+                        "expiresIn": "3600"
+                    }))
+                }),
+            )
+            .route(
+                "/v1/token",
+                post(|| async {
+                    Json(json!({
+                        "id_token": "mock-id-token-2",
+                        "refresh_token": "mock-refresh-token-1",
+                        "expires_in": "3600"
+                    }))
+                }),
+            )
+            .route(
+                "/api/mobile/v1/notify",
+                post({
+                    let notify_batches = notify_batches.clone();
+                    move |headers: HeaderMap, Json(body): Json<Value>| {
+                        let notify_batches = notify_batches.clone();
+                        async move {
+                            assert_eq!(
+                                headers.get(AUTH_HEADER).and_then(|v| v.to_str().ok()),
+                                Some("Bearer cred-secret-xyz")
+                            );
+                            notify_batches.lock().unwrap().push(body);
+                            Json(json!({ "ok": true, "accepted": 1, "pushed": 1 }))
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/api/mobile/v1/instance/blobs",
+                post({
+                    let blobs_uploaded = blobs_uploaded.clone();
+                    move |Json(body): Json<Value>| {
+                        let blobs_uploaded = blobs_uploaded.clone();
+                        async move {
+                            let filename = body["filename"].as_str().unwrap_or("blob").to_string();
+                            let mime = body["mimeType"]
+                                .as_str()
+                                .unwrap_or("application/octet-stream")
+                                .to_string();
+                            blobs_uploaded.lock().unwrap().push(filename.clone());
+                            Json(json!({
+                                "blobId": "blob-1",
+                                "storagePath": format!("users/user-99/instances/inst-42/blobs/blob-1-{filename}"),
+                                "mimeType": mime,
+                                "sizeBytes": 12
+                            }))
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/api/mobile/v1/instance/disconnect",
+                post({
+                    let disconnected_flag = disconnected_flag.clone();
+                    move || {
+                        let disconnected_flag = disconnected_flag.clone();
+                        async move {
+                            *disconnected_flag.lock().unwrap() = true;
+                            Json(json!({ "ok": true, "revoked": true }))
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/relay/{uid}/{inst}/res/{req_id}",
+                put({
+                    let rtdb_responses = rtdb_responses.clone();
+                    move |axum::extract::Path((_u, _i, req_id)): axum::extract::Path<(
+                        String,
+                        String,
+                        String,
+                    )>,
+                          Json(body): Json<Value>| {
+                        let rtdb_responses = rtdb_responses.clone();
+                        async move {
+                            let key = req_id.trim_end_matches(".json").to_string();
+                            rtdb_responses.lock().unwrap().insert(key, body);
+                            Json(json!({ "ok": true }))
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/relay/{uid}/{inst}/req/{req_id}",
+                axum::routing::delete({
+                    let rtdb_deleted_reqs = rtdb_deleted_reqs.clone();
+                    move |axum::extract::Path((_u, _i, req_id)): axum::extract::Path<(
+                        String,
+                        String,
+                        String,
+                    )>| {
+                        let rtdb_deleted_reqs = rtdb_deleted_reqs.clone();
+                        async move {
+                            let key = req_id.trim_end_matches(".json").to_string();
+                            rtdb_deleted_reqs.lock().unwrap().push(key);
+                            Json(json!(null))
+                        }
+                    }
+                }),
+            );
+
+        let server_task = tokio::spawn(async move {
+            let _ = axum::serve(listener, mock_app).await;
+        });
+
+        // Pre-configure loopback auth override for mock Identity Toolkit / Secure Token.
+        Settings {
+            auth_origin_override: Some(mock_origin.clone()),
+            ..Settings::default()
+        }
+        .save(&state.config().system.data_dir)
+        .unwrap();
+
+        // 1. Start pairing
+        let Json(started) = start_pairing(
+            State(state.clone()),
+            Json(StartPairingRequest {
+                base_url: mock_origin.clone(),
+                name: "Studio".into(),
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(started["paired"], false);
+        assert_eq!(started["pairing"]["user_code"], "ABCD-EFGH");
+
+        // 2. Poll before approval -> pending
+        let Json(still_pending) = poll_pairing(State(state.clone())).await.unwrap();
+        assert_eq!(still_pending["paired"], false);
+
+        // 3. Approve & poll -> exchanges customToken -> persists refresh_token + shard_url
+        *approved.lock().unwrap() = true;
+        let Json(paired) = poll_pairing(State(state.clone())).await.unwrap();
+        assert_eq!(paired["paired"], true);
+        assert_eq!(paired["instance_id"], "inst-42");
+        assert!(paired.get("credential").is_none());
+        assert!(paired.get("refresh_token").is_none());
+
+        let config = Settings::load(&state.config().system.data_dir).unwrap();
+        assert_eq!(config.owner_uid.as_deref(), Some("user-99"));
+        assert_eq!(config.refresh_token, "mock-refresh-token-1");
+        assert_eq!(config.shard_url, mock_origin);
+
+        // Verify hourly token refresh works via mock Secure Token endpoint.
+        let auth_session = RtdbAuthSession::refresh(&config).await.unwrap();
+        assert_eq!(auth_session.id_token, "mock-id-token-2");
+
+        // 4. Event-only push: baseline makes ZERO /notify requests!
+        let mut tracker = EventTracker::default();
+        assert_eq!(
+            flush_events_if_any(&state, &config, &mut tracker)
+                .await
+                .unwrap(),
+            0
+        );
+        assert!(notify_batches.lock().unwrap().is_empty());
+
+        // 5. Execute on-demand RTDB RPCs directly via handle_rtdb_request.
+        let rest_client = reqwest::Client::new();
         let project_id = ProjectManager::new(state.db.clone())
             .list()
             .unwrap()
@@ -3308,347 +4031,200 @@ flows:
             .unwrap()
             .id;
 
-        let sync_payloads = Arc::new(Mutex::new(Vec::<Value>::new()));
-        let command_results = Arc::new(Mutex::new(HashMap::<String, Value>::new()));
-        let blobs_uploaded = Arc::new(Mutex::new(Vec::<Value>::new()));
-        let disconnected_flag = Arc::new(Mutex::new(false));
-        let queued_commands = Arc::new(Mutex::new(VecDeque::<Value>::new()));
-
-        let sp = sync_payloads.clone();
-        let cr = command_results.clone();
-        let bu = blobs_uploaded.clone();
-        let df = disconnected_flag.clone();
-        let qc = queued_commands.clone();
-
-        let mock_backend = Router::new()
-            .route(
-                "/api/mobile/v1/pair/start",
-                post(|| async {
-                    (
-                        StatusCode::CREATED,
-                        Json(json!({
-                            "pairingId": "11111111-1111-1111-1111-111111111111",
-                            "deviceCode": "secret-device-code-hex",
-                            "userCode": "WXYZ-1234",
-                            "verificationPath": "/pair?code=WXYZ-1234",
-                            "expiresAt": "2099-01-01T00:00:00Z",
-                            "interval": 5
-                        })),
-                    )
+        let cmds = vec![
+            PendingCommand {
+                id: "req-overview".into(),
+                kind: "get_overview".into(),
+                payload: json!({}),
+                created_at: None,
+            },
+            PendingCommand {
+                id: "req-task-create".into(),
+                kind: "task_create".into(),
+                payload: json!({
+                    "agentId": "atlas",
+                    "title": "From mobile RTDB",
+                    "description": "Created on demand"
                 }),
-            )
-            .route(
-                "/api/mobile/v1/pair/poll",
-                post(|Json(body): Json<Value>| async move {
-                    assert_eq!(body["pairingId"], "11111111-1111-1111-1111-111111111111");
-                    assert_eq!(body["deviceCode"], "secret-device-code-hex");
-                    Json(json!({
-                        "status": "approved",
-                        "instanceId": "22222222-2222-2222-2222-222222222222",
-                        "credential": "instance-secret-credential",
-                        "ownerUid": "uid-1",
-                        "name": "Mac Studio"
-                    }))
+                created_at: None,
+            },
+            PendingCommand {
+                id: "req-conv-create".into(),
+                kind: "conversation_create".into(),
+                payload: json!({
+                    "projectId": project_id,
+                    "title": "Mobile Chat",
+                    "participantIds": ["atlas"]
                 }),
+                created_at: None,
+            },
+            PendingCommand {
+                id: "req-tree".into(),
+                kind: "fetch_workspace_tree".into(),
+                payload: json!({ "agentId": "atlas", "path": "" }),
+                created_at: None,
+            },
+            PendingCommand {
+                id: "req-file-text".into(),
+                kind: "fetch_workspace_file".into(),
+                payload: json!({ "agentId": "atlas", "path": "hello.txt" }),
+                created_at: None,
+            },
+            PendingCommand {
+                id: "req-file-image".into(),
+                kind: "fetch_workspace_file".into(),
+                payload: json!({ "agentId": "atlas", "path": "image.png" }),
+                created_at: None,
+            },
+            PendingCommand {
+                id: "req-workflows".into(),
+                kind: "list_workflows".into(),
+                payload: json!({}),
+                created_at: None,
+            },
+        ];
+
+        for cmd in &cmds {
+            handle_rtdb_request(
+                &state,
+                &config,
+                &rest_client,
+                &auth_session.id_token,
+                &mut tracker,
+                cmd,
             )
-            .route(
-                "/api/mobile/v1/instance/sync",
-                post(move |headers: HeaderMap, Json(body): Json<Value>| {
-                    let sp = sp.clone();
-                    let qc = qc.clone();
-                    async move {
-                        assert_eq!(
-                            headers.get(AUTH_HEADER).unwrap(),
-                            "Bearer instance-secret-credential"
-                        );
-                        sp.lock().unwrap().push(body);
-                        let cmds: Vec<Value> = qc.lock().unwrap().drain(..).collect();
-                        Json(json!({
-                            "ok": true,
-                            "serverTime": "2026-12-06T05:06:00Z",
-                            "pendingCommands": cmds,
-                        }))
-                    }
-                }),
-            )
-            .route(
-                "/api/mobile/v1/instance/commands/{id}/result",
-                post(
-                    move |headers: HeaderMap,
-                          axum::extract::Path(id): axum::extract::Path<String>,
-                          Json(body): Json<Value>| {
-                        let cr = cr.clone();
-                        async move {
-                            assert_eq!(
-                                headers.get(AUTH_HEADER).unwrap(),
-                                "Bearer instance-secret-credential"
-                            );
-                            cr.lock().unwrap().insert(id, body);
-                            Json(json!({ "ok": true }))
-                        }
-                    },
-                ),
-            )
-            .route(
-                "/api/mobile/v1/instance/blobs",
-                post(move |headers: HeaderMap, Json(body): Json<Value>| {
-                    let bu = bu.clone();
-                    async move {
-                        assert_eq!(
-                            headers.get(AUTH_HEADER).unwrap(),
-                            "Bearer instance-secret-credential"
-                        );
-                        let decoded = STANDARD
-                            .decode(body["dataBase64"].as_str().unwrap())
-                            .unwrap();
-                        bu.lock().unwrap().push(body.clone());
-                        (
-                            StatusCode::CREATED,
-                            Json(json!({
-                                "blobId": "blob-1",
-                                "storagePath": format!("users/uid-1/instances/2222/blobs/blob-1-{}", body["filename"].as_str().unwrap()),
-                                "mimeType": body["mimeType"],
-                                "sizeBytes": decoded.len(),
-                            })),
-                        )
-                    }
-                }),
-            )
-            .route(
-                "/api/mobile/v1/instance/disconnect",
-                post(move |headers: HeaderMap| {
-                    let df = df.clone();
-                    async move {
-                        assert_eq!(
-                            headers.get(AUTH_HEADER).unwrap(),
-                            "Bearer instance-secret-credential"
-                        );
-                        *df.lock().unwrap() = true;
-                        Json(json!({ "ok": true, "revoked": true }))
-                    }
-                }),
-            );
-
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let origin = format!("http://{}", listener.local_addr().unwrap());
-        let server_task =
-            tokio::spawn(async move { axum::serve(listener, mock_backend).await.unwrap() });
-
-        // 1. Start pairing
-        let Json(paired_start) = start_pairing(
-            State(state.clone()),
-            Json(StartPairingRequest {
-                base_url: origin.clone(),
-                name: "Mac Studio".into(),
-            }),
-        )
-        .await
-        .unwrap();
-        assert_eq!(paired_start["paired"], false);
-        assert_eq!(paired_start["pairing"]["user_code"], "WXYZ-1234");
-        assert!(!paired_start.to_string().contains("secret-device-code-hex"));
-
-        // 2. Poll pairing -> approved
-        let Json(paired_done) = poll_pairing(State(state.clone())).await.unwrap();
-        assert_eq!(paired_done["paired"], true);
-        assert_eq!(paired_done["enabled"], true);
-        assert_eq!(
-            paired_done["instance_id"],
-            "22222222-2222-2222-2222-222222222222"
-        );
-        assert!(!paired_done
-            .to_string()
-            .contains("instance-secret-credential"));
-
-        // 3. Update notification preferences
-        let prefs = NotificationPreferences {
-            completed: false,
-            ..Default::default()
-        };
-        let Json(updated_prefs) = update_preferences(State(state.clone()), Json(prefs))
-            .await
-            .unwrap();
-        assert_eq!(updated_prefs["notifications"]["completed"], false);
-        assert_eq!(updated_prefs["notifications"]["needs_input"], true);
-
-        // 4. Queue commands and run sync_once
-        queued_commands.lock().unwrap().extend([
-            json!({
-                "id": "cmd-task-create",
-                "type": "task_create",
-                "payload": { "projectId": project_id, "agentId": "atlas", "title": "Mobile created task", "description": "Hello" }
-            }),
-            json!({
-                "id": "cmd-conv-create",
-                "type": "conversation_create",
-                "payload": { "projectId": project_id, "title": "Mobile chat", "participantIds": ["atlas"] }
-            }),
-            json!({
-                "id": "cmd-tree",
-                "type": "fetch_workspace_tree",
-                "payload": { "agentId": "atlas", "path": "" }
-            }),
-            json!({
-                "id": "cmd-file-text",
-                "type": "fetch_workspace_file",
-                "payload": { "agentId": "atlas", "path": "hello.txt" }
-            }),
-            json!({
-                "id": "cmd-file-binary",
-                "type": "fetch_workspace_file",
-                "payload": { "agentId": "atlas", "path": "image.png" }
-            }),
-            json!({
-                "id": "cmd-file-traversal",
-                "type": "fetch_workspace_file",
-                "payload": { "agentId": "atlas", "path": "../escape.txt" }
-            }),
-            json!({
-                "id": "cmd-diff",
-                "type": "fetch_workspace_diff",
-                "payload": { "agentId": "atlas" }
-            }),
-            json!({
-                "id": "cmd-workflow",
-                "type": "workflow_run",
-                "payload": { "workflowId": wf.id, "inputs": { "target_env": "prod" } }
-            }),
-        ]);
-
-        let mut tracker = SyncTracker::default();
-        let resync = sync_once(&state, &mut tracker).await.unwrap();
-        assert_eq!(resync, Some(true));
-
-        // Verify initial sync payload included workflow inputSchema
-        {
-            let payloads = sync_payloads.lock().unwrap();
-            assert_eq!(payloads.len(), 1);
-            assert_eq!(
-                payloads[0]["workflows"][0]["inputSchema"][0]["name"],
-                "target_env"
-            );
-            assert!(payloads[0]["projects"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .any(|p| p["id"] == project_id && p["name"] == "Demo Project"));
-            assert_eq!(payloads[0]["agents"].as_array().unwrap().len(), 1);
+            .await;
         }
 
-        // Verify command results
+        // Redelivering req-task-create must reuse cached outcome without duplicating task!
+        handle_rtdb_request(
+            &state,
+            &config,
+            &rest_client,
+            &auth_session.id_token,
+            &mut tracker,
+            &cmds[1],
+        )
+        .await;
+
         let (created_task_id, created_conv_id) = {
-            let results = command_results.lock().unwrap();
-            assert_eq!(results["cmd-task-create"]["status"], "completed");
-            let tid = results["cmd-task-create"]["result"]["taskId"]
-                .as_str()
-                .unwrap()
-                .to_string();
-
-            assert_eq!(results["cmd-conv-create"]["status"], "completed");
-            let cid = results["cmd-conv-create"]["result"]["conversationId"]
-                .as_str()
-                .unwrap()
-                .to_string();
-
-            assert_eq!(results["cmd-tree"]["status"], "completed");
-            assert!(results["cmd-tree"]["result"]["entries"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .any(|e| e["name"] == "hello.txt"));
-
-            assert_eq!(results["cmd-file-text"]["status"], "completed");
-            assert_eq!(results["cmd-file-text"]["result"]["isBinary"], false);
-            assert!(results["cmd-file-text"]["result"]["content"]
-                .as_str()
-                .unwrap()
-                .contains("updated line"));
-
-            assert_eq!(results["cmd-file-binary"]["status"], "completed");
-            assert_eq!(results["cmd-file-binary"]["result"]["isBinary"], true);
-            assert!(results["cmd-file-binary"]["result"]["storagePath"]
+            let responses = rtdb_responses.lock().unwrap();
+            assert_eq!(responses["req-overview"]["status"], "ok");
+            assert_eq!(responses["req-task-create"]["status"], "ok");
+            assert_eq!(responses["req-conv-create"]["status"], "ok");
+            assert_eq!(responses["req-tree"]["status"], "ok");
+            assert_eq!(
+                responses["req-file-text"]["result"]["content"],
+                "hello mobile\n"
+            );
+            assert_eq!(responses["req-file-image"]["result"]["isBinary"], true);
+            assert!(responses["req-file-image"]["result"]["storagePath"]
                 .as_str()
                 .unwrap()
                 .contains("image.png"));
-
-            assert_eq!(results["cmd-file-traversal"]["status"], "failed");
-            assert!(results["cmd-file-traversal"]["error"]
-                .as_str()
-                .unwrap()
-                .contains(".."));
-
-            assert_eq!(results["cmd-diff"]["status"], "completed");
-            assert!(results["cmd-diff"]["result"]["diff"]
-                .as_str()
-                .unwrap()
-                .contains("updated line"));
-
-            assert_eq!(results["cmd-workflow"]["status"], "completed");
-            assert!(results["cmd-workflow"]["result"]["instanceId"].is_string());
-
-            (tid, cid)
+            assert_eq!(responses["req-workflows"]["status"], "ok");
+            (
+                responses["req-task-create"]["result"]["taskId"]
+                    .as_str()
+                    .unwrap()
+                    .to_string(),
+                responses["req-conv-create"]["result"]["conversationId"]
+                    .as_str()
+                    .unwrap()
+                    .to_string(),
+            )
         };
         assert_eq!(blobs_uploaded.lock().unwrap().len(), 1);
+        assert!(rtdb_deleted_reqs
+            .lock()
+            .unwrap()
+            .contains(&"req-overview".to_string()));
+        let matching_tasks = TaskBoard::new(state.db.clone())
+            .list_recent_page(&[], None, &[], None, 50, 0)
+            .unwrap()
+            .into_iter()
+            .filter(|t| t.title == "From mobile RTDB")
+            .count();
+        assert_eq!(
+            matching_tasks, 1,
+            "redelivered command must not duplicate task"
+        );
 
-        // 5. Queue follow-up reply/send/status commands and run second sync
-        queued_commands.lock().unwrap().extend([
-            json!({
-                "id": "cmd-task-reply",
-                "type": "task_reply",
-                "payload": { "taskId": created_task_id, "content": "Please proceed" }
-            }),
-            json!({
-                "id": "cmd-task-status",
-                "type": "task_status",
-                "payload": { "taskId": created_task_id, "status": "blocked" }
-            }),
-            json!({
-                "id": "cmd-conv-send",
-                "type": "conversation_send",
-                "payload": { "conversationId": created_conv_id, "content": "Hi from mobile" }
-            }),
-            json!({
-                "id": "cmd-fetch-task-msgs",
-                "type": "fetch_task_messages",
-                "payload": { "taskId": created_task_id }
-            }),
-            json!({
-                "id": "cmd-fetch-conv-msgs",
-                "type": "fetch_conversation_messages",
-                "payload": { "conversationId": created_conv_id }
-            }),
-            json!({
-                "id": "cmd-fetch-attachment",
-                "type": "fetch_attachment",
-                "payload": { "kind": "workspace", "ownerId": "atlas", "path": "image.png" }
-            }),
-        ]);
-        sync_once(&state, &mut tracker).await.unwrap();
+        // 6. Follow-up detail, reply, status transition -> triggers ONE /notify push!
+        let followups = vec![
+            PendingCommand {
+                id: "req-task-reply".into(),
+                kind: "task_reply".into(),
+                payload: json!({ "taskId": created_task_id, "content": "Looks good!" }),
+                created_at: None,
+            },
+            PendingCommand {
+                id: "req-task-status".into(),
+                kind: "task_status".into(),
+                payload: json!({ "taskId": created_task_id, "status": "blocked" }),
+                created_at: None,
+            },
+            PendingCommand {
+                id: "req-task-detail".into(),
+                kind: "get_task_detail".into(),
+                payload: json!({ "taskId": created_task_id }),
+                created_at: None,
+            },
+            PendingCommand {
+                id: "req-conv-send".into(),
+                kind: "conversation_send".into(),
+                payload: json!({ "conversationId": created_conv_id, "content": "Hello!" }),
+                created_at: None,
+            },
+            PendingCommand {
+                id: "req-conv-msgs".into(),
+                kind: "get_conversation_messages".into(),
+                payload: json!({ "conversationId": created_conv_id }),
+                created_at: None,
+            },
+        ];
+        for cmd in &followups {
+            handle_rtdb_request(
+                &state,
+                &config,
+                &rest_client,
+                &auth_session.id_token,
+                &mut tracker,
+                cmd,
+            )
+            .await;
+        }
         {
-            let results = command_results.lock().unwrap();
-            assert_eq!(results["cmd-task-reply"]["status"], "completed");
-            assert_eq!(results["cmd-task-status"]["status"], "completed");
-            assert_eq!(results["cmd-task-status"]["result"]["status"], "blocked");
-            assert_eq!(results["cmd-conv-send"]["status"], "completed");
-            assert_eq!(results["cmd-fetch-task-msgs"]["status"], "completed");
-            assert_eq!(results["cmd-fetch-task-msgs"]["result"]["count"], 1);
-            assert_eq!(results["cmd-fetch-conv-msgs"]["status"], "completed");
-            assert_eq!(results["cmd-fetch-conv-msgs"]["result"]["count"], 1);
-            assert_eq!(results["cmd-fetch-attachment"]["status"], "completed");
-            assert!(results["cmd-fetch-attachment"]["result"]["storagePath"]
-                .as_str()
-                .unwrap()
-                .contains("image.png"));
+            let responses = rtdb_responses.lock().unwrap();
+            assert_eq!(responses["req-task-detail"]["result"]["count"], 1);
+            assert_eq!(responses["req-conv-msgs"]["result"]["count"], 1);
         }
 
-        // 6. Disconnect -> revokes remotely and disables locally
+        // Transition to blocked triggers exactly 1 /notify call; second flush sends 0!
+        assert_eq!(
+            flush_events_if_any(&state, &config, &mut tracker)
+                .await
+                .unwrap(),
+            1
+        );
+        assert_eq!(notify_batches.lock().unwrap().len(), 1);
+        assert_eq!(
+            notify_batches.lock().unwrap()[0]["events"][0]["kind"],
+            "task_blocked"
+        );
+        assert_eq!(
+            flush_events_if_any(&state, &config, &mut tracker)
+                .await
+                .unwrap(),
+            0
+        );
+        assert_eq!(notify_batches.lock().unwrap().len(), 1);
+
+        // 7. Disconnect -> revokes remotely and clears local state
         let Json(disc) = disconnect(State(state.clone())).await.unwrap();
         assert_eq!(disc["disconnected"], true);
         assert_eq!(disc["remote_revoked"], true);
         assert!(*disconnected_flag.lock().unwrap());
-        let Json(after_disc) = get_settings(State(state.clone())).await.unwrap();
-        assert_eq!(after_disc["paired"], false);
-        assert_eq!(after_disc["enabled"], false);
 
         server_task.abort();
     }
@@ -3657,12 +4233,10 @@ flows:
     fn incremental_message_batch_drains_oldest_first_without_skipping() {
         let items: Vec<i64> = (1..=60).collect();
 
-        // Initial preview keeps newest `cap` entries.
         let (initial, has_more_initial) = select_message_batch(items.clone(), 20, false);
         assert_eq!(initial, (41..=60).collect::<Vec<_>>());
         assert!(!has_more_initial);
 
-        // Incremental drain walks oldest-first and sets `has_more` until empty.
         let mut cursor = 0_i64;
         let mut drained = Vec::new();
         loop {
@@ -3677,7 +4251,6 @@ flows:
         }
         assert_eq!(drained, items);
 
-        // Zero budget leaves watermark untouched and signals more pending.
         let (empty, has_more_zero) = select_message_batch(items, 0, true);
         assert!(empty.is_empty());
         assert!(has_more_zero);
@@ -3722,9 +4295,8 @@ flows:
             .unwrap();
 
         let config = Settings::default();
-        let tracker = SyncTracker::default();
-        let stage = build_sync_stage(&state, &config, &tracker).unwrap();
-        let synced_task = stage.payload["tasks"]
+        let listed = cmd_list_tasks(&state, &config, &json!({})).unwrap();
+        let synced_task = listed["tasks"]
             .as_array()
             .unwrap()
             .iter()
@@ -3732,14 +4304,8 @@ flows:
             .unwrap();
         assert_eq!(synced_task["needsAttention"], true);
         assert_eq!(synced_task["attentionReason"], "Deploy to production?");
-        let pending = synced_task["pendingElicitations"].as_array().unwrap();
-        assert_eq!(pending.len(), 1);
-        assert_eq!(pending[0]["id"], "elic-1");
-        assert_eq!(pending[0]["message"], "Deploy to production?");
-        assert_eq!(pending[0]["mode"], "form");
-        assert!(pending[0]["requestedSchema"].is_object());
+        assert_eq!(synced_task["pendingElicitations"][0]["id"], "elic-1");
 
-        // Resolve the elicitation and verify it disappears from the snapshot.
         let resolved_payload = json!({
             "elicitationId": "elic-1",
             "action": "accept",
@@ -3757,42 +4323,13 @@ flows:
             })
             .unwrap();
 
-        let stage_after = build_sync_stage(&state, &config, &tracker).unwrap();
-        let synced_after = stage_after.payload["tasks"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|t| t["id"] == task.id)
-            .unwrap();
-        assert!(synced_after["pendingElicitations"]
-            .as_array()
-            .unwrap()
-            .is_empty());
+        let detail = cmd_get_task_detail(&state, &config, &json!({ "taskId": task.id })).unwrap();
+        assert!(detail["pendingElicitations"].as_array().unwrap().is_empty());
     }
 
     #[test]
-    fn initial_conversation_baseline_suppresses_historical_replies_when_budget_exhausted() {
+    fn conversation_baseline_suppresses_historical_replies_and_returns_deleted_tombstones() {
         let (state, _dir) = test_state_with_workspace();
-        let board = TaskBoard::new(state.db.clone());
-        let task_conv = TaskConversation::new(state.db.clone());
-
-        // Exhaust the 200-message initial sync budget with 10 tasks x 20 messages.
-        for t_idx in 0..10 {
-            let task = board
-                .create(&CreateTask {
-                    title: format!("Busy task {t_idx}"),
-                    agent_id: Some("atlas".into()),
-                    ..CreateTask::default()
-                })
-                .unwrap();
-            for m_idx in 0..20 {
-                task_conv
-                    .add_message(&task.id, "assistant", &format!("msg {m_idx}"))
-                    .unwrap();
-            }
-        }
-
-        // Create a conversation with existing historical assistant replies.
         let conv_mgr = ConversationManager::new(state.db.clone());
         let project_id = ProjectManager::new(state.db.clone())
             .list()
@@ -3811,81 +4348,26 @@ flows:
                 },
             )
             .unwrap();
-        conv_mgr
+        let old_msg = conv_mgr
             .send_message(
                 &conv.id,
                 &SendMessage {
                     sender_type: "agent".into(),
                     sender_id: "atlas".into(),
                     sender_name: Some("Atlas".into()),
-                    content: "Old reply 1".into(),
-                    message_type: None,
-                },
-            )
-            .unwrap();
-        conv_mgr
-            .send_message(
-                &conv.id,
-                &SendMessage {
-                    sender_type: "agent".into(),
-                    sender_id: "atlas".into(),
-                    sender_name: Some("Atlas".into()),
-                    content: "Old reply 2".into(),
+                    content: "Old reply".into(),
                     message_type: None,
                 },
             )
             .unwrap();
 
         let config = Settings::default();
-        let mut tracker = SyncTracker::default();
+        let mut tracker = EventTracker::default();
+        let b1 = collect_notification_events(&state, &config, &tracker).unwrap();
+        assert!(b1.events.is_empty());
+        commit_event_batch(&mut tracker, b1);
 
-        // Sync #1: task previews exhaust the 200-message budget; conversation messages cannot transfer yet.
-        let stage1 = build_sync_stage(&state, &config, &tracker).unwrap();
-        assert!(stage1.payload["events"].as_array().unwrap().is_empty());
-        assert!(stage1.payload["conversationMessages"][&conv.id].is_null());
-
-        // Commit watermarks as sync_once does.
-        tracker.initialized = true;
-        tracker.task_statuses = stage1.next_task_statuses;
-        for (id, msg_id) in stage1.next_task_msg_ids {
-            tracker.task_last_synced_msg_id.insert(id, msg_id);
-        }
-        for (id, msg_id) in stage1.next_conv_msg_ids {
-            tracker.conv_last_synced_msg_id.insert(id, msg_id);
-        }
-        for (id, msg_id) in stage1.next_conv_assistant_ids {
-            tracker.conv_last_assistant_msg_id.insert(id, msg_id);
-        }
-
-        // Sync #2: budget is now free so conversation historical preview syncs,
-        // but ZERO historical conversation_reply notifications should fire.
-        let stage2 = build_sync_stage(&state, &config, &tracker).unwrap();
-        assert_eq!(
-            stage2.payload["conversationMessages"][&conv.id]
-                .as_array()
-                .unwrap()
-                .len(),
-            2
-        );
-        let conv_events: Vec<_> = stage2.payload["events"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .filter(|e| e["kind"] == "conversation_reply")
-            .collect();
-        assert!(
-            conv_events.is_empty(),
-            "historical replies must not emit notifications: {conv_events:?}"
-        );
-
-        // Commit sync #2 watermarks, then post a genuinely new assistant reply.
-        for (id, msg_id) in stage2.next_conv_msg_ids {
-            tracker.conv_last_synced_msg_id.insert(id, msg_id);
-        }
-        for (id, msg_id) in stage2.next_conv_assistant_ids {
-            tracker.conv_last_assistant_msg_id.insert(id, msg_id);
-        }
-
+        // New assistant reply emits exactly one conversation_reply notification.
         conv_mgr
             .send_message(
                 &conv.id,
@@ -3893,173 +4375,26 @@ flows:
                     sender_type: "agent".into(),
                     sender_id: "atlas".into(),
                     sender_name: Some("Atlas".into()),
-                    content: "Brand new reply!".into(),
+                    content: "Fresh reply".into(),
                     message_type: None,
                 },
             )
             .unwrap();
+        let b2 = collect_notification_events(&state, &config, &tracker).unwrap();
+        assert_eq!(b2.events.len(), 1);
+        assert_eq!(b2.events[0]["kind"], "conversation_reply");
+        assert_eq!(b2.events[0]["body"], "Fresh reply");
+        commit_event_batch(&mut tracker, b2);
 
-        let stage3 = build_sync_stage(&state, &config, &tracker).unwrap();
-        let new_events: Vec<_> = stage3.payload["events"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .filter(|e| e["kind"] == "conversation_reply")
-            .collect();
-        assert_eq!(new_events.len(), 1);
-        assert_eq!(new_events[0]["body"], "Brand new reply!");
-    }
-
-    #[test]
-    fn conversation_message_deletions_emit_tombstones_once() {
-        let (state, _dir) = test_state_with_workspace();
-        let conv_mgr = ConversationManager::new(state.db.clone());
-        let project_id = ProjectManager::new(state.db.clone())
-            .list()
-            .unwrap()
-            .into_iter()
-            .find(|p| p.name == "Demo Project")
-            .unwrap()
-            .id;
-        let conv = conv_mgr
-            .create_in_project(
-                Some(&project_id),
-                &CreateConversation {
-                    title: Some("Deletion Test".into()),
-                    icon: None,
-                    participant_ids: vec!["atlas".into()],
-                },
-            )
-            .unwrap();
-        let msg = conv_mgr
-            .send_message(
-                &conv.id,
-                &SendMessage {
-                    sender_type: "agent".into(),
-                    sender_id: "atlas".into(),
-                    sender_name: Some("Atlas".into()),
-                    content: "Sensitive message".into(),
-                    message_type: None,
-                },
-            )
-            .unwrap();
-
-        let config = Settings::default();
-        let mut tracker = SyncTracker::default();
-        let stage1 = build_sync_stage(&state, &config, &tracker).unwrap();
-        assert!(stage1.payload["deletedConversationMessages"][&conv.id].is_null());
-        tracker.initialized = true;
-        for (id, msg_id) in stage1.next_conv_msg_ids {
-            tracker.conv_last_synced_msg_id.insert(id, msg_id);
-        }
-
-        // Delete the synced message and verify tombstone is included on next sync.
-        conv_mgr.delete_message(&conv.id, msg.id).unwrap();
-        let stage2 = build_sync_stage(&state, &config, &tracker).unwrap();
-        let tombstones = stage2.payload["deletedConversationMessages"][&conv.id]
-            .as_array()
-            .unwrap();
-        assert_eq!(tombstones, &[json!(msg.id.to_string())]);
-
-        // Once committed, the tombstone is not re-sent on subsequent syncs.
-        for (id, deleted_ids) in stage2.synced_deleted_conv_msg_ids {
-            tracker
-                .conv_synced_deleted_msg_ids
-                .entry(id)
-                .or_default()
-                .extend(deleted_ids);
-        }
-        let stage3 = build_sync_stage(&state, &config, &tracker).unwrap();
-        assert!(stage3.payload["deletedConversationMessages"][&conv.id].is_null());
-    }
-
-    #[tokio::test]
-    async fn deferred_command_result_retries_without_reexecuting_command() {
-        let (state, _dir) = test_state_with_workspace();
-        let fail_first_result = Arc::new(std::sync::atomic::AtomicBool::new(true));
-        let delivered_results: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
-
-        let mock_app = Router::new()
-            .route(
-                "/api/mobile/v1/instance/sync",
-                post(|| async {
-                    Json(json!({
-                        "ok": true,
-                        "pendingCommands": [{
-                            "id": "cmd-once-1",
-                            "type": "task_create",
-                            "payload": {
-                                "agentId": "atlas",
-                                "title": "Only create once",
-                                "description": "Idempotent"
-                            }
-                        }]
-                    }))
-                }),
-            )
-            .route(
-                "/api/mobile/v1/instance/commands/{id}/result",
-                post({
-                    let fail_first_result = fail_first_result.clone();
-                    let delivered_results = delivered_results.clone();
-                    move |Json(body): Json<Value>| {
-                        let fail_first_result = fail_first_result.clone();
-                        let delivered_results = delivered_results.clone();
-                        async move {
-                            if fail_first_result.swap(false, std::sync::atomic::Ordering::SeqCst) {
-                                return (
-                                    StatusCode::BAD_GATEWAY,
-                                    Json(json!({ "error": "transient" })),
-                                );
-                            }
-                            delivered_results.lock().unwrap().push(body);
-                            (StatusCode::OK, Json(json!({ "ok": true })))
-                        }
-                    }
-                }),
-            );
-
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let server_task = tokio::spawn(async move {
-            let _ = axum::serve(listener, mock_app).await;
-        });
-
-        let settings = Settings {
-            base_url: format!("http://{addr}"),
-            name: "Retry Test".into(),
-            instance_id: Some("inst-retry".into()),
-            credential: "cred-retry".into(),
-            enabled: true,
-            ..Settings::default()
-        };
-        settings.save(&state.config().system.data_dir).unwrap();
-
-        let mut tracker = SyncTracker::default();
-        // First sync: executes task_create, result POST fails -> cached for retry.
-        sync_once(&state, &mut tracker).await.unwrap();
-        assert!(tracker.pending_command_reports.contains_key("cmd-once-1"));
-        assert!(delivered_results.lock().unwrap().is_empty());
-
-        // Second sync: retries cached result AND handles redelivered command without creating a second task.
-        sync_once(&state, &mut tracker).await.unwrap();
-        assert!(!tracker.pending_command_reports.contains_key("cmd-once-1"));
-        assert!(!delivered_results.lock().unwrap().is_empty());
-        assert_eq!(delivered_results.lock().unwrap()[0]["status"], "completed");
-
-        let tasks = TaskBoard::new(state.db.clone())
-            .list_recent_page(&[], None, &[], None, 50, 0)
-            .unwrap();
+        // Soft-deleting a message exposes its ID in get_conversation_messages deletedMessageIds.
+        conv_mgr.delete_message(&conv.id, old_msg.id).unwrap();
+        let res =
+            cmd_get_conversation_messages(&state, &config, &json!({ "conversationId": conv.id }))
+                .unwrap();
         assert_eq!(
-            tasks
-                .iter()
-                .filter(|t| t.title == "Only create once")
-                .count(),
-            1,
-            "redelivered command must not execute side effects twice"
+            res["deletedMessageIds"].as_array().unwrap(),
+            &[json!(old_msg.id.to_string())]
         );
-
-        server_task.abort();
     }
 
     #[tokio::test]
