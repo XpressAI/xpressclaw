@@ -576,6 +576,8 @@ async fn disconnect(State(state): State<AppState>) -> Result<Json<Value>, Mobile
     })))
 }
 
+const MAX_COMMAND_RESULT_CACHE: usize = 256;
+
 #[derive(Default)]
 struct SyncTracker {
     initialized: bool,
@@ -584,11 +586,15 @@ struct SyncTracker {
     task_last_synced_msg_id: HashMap<String, i64>,
     conv_last_synced_msg_id: HashMap<String, i64>,
     conv_last_assistant_msg_id: HashMap<String, i64>,
+    conv_synced_deleted_msg_ids: HashMap<String, HashSet<i64>>,
     workflow_run_statuses: HashMap<String, String>,
     emitted_event_ids: HashSet<String>,
     emitted_event_order: VecDeque<String>,
     pending_task_message_fetches: HashMap<String, Option<i64>>,
     pending_conv_message_fetches: HashMap<String, Option<i64>>,
+    completed_commands: HashMap<String, Value>,
+    completed_command_order: VecDeque<String>,
+    pending_command_reports: HashMap<String, Value>,
 }
 
 impl SyncTracker {
@@ -612,6 +618,22 @@ impl SyncTracker {
         self.emitted_event_order.push_back(event_id.to_string());
         true
     }
+
+    fn record_completed_command(&mut self, command_id: &str, report_body: Value) {
+        if !self.completed_commands.contains_key(command_id) {
+            if self.completed_command_order.len() >= MAX_COMMAND_RESULT_CACHE {
+                if let Some(oldest) = self.completed_command_order.pop_front() {
+                    if !self.pending_command_reports.contains_key(&oldest) {
+                        self.completed_commands.remove(&oldest);
+                    }
+                }
+            }
+            self.completed_command_order
+                .push_back(command_id.to_string());
+        }
+        self.completed_commands
+            .insert(command_id.to_string(), report_body);
+    }
 }
 
 struct SyncStage {
@@ -620,6 +642,7 @@ struct SyncStage {
     next_task_msg_ids: HashMap<String, i64>,
     next_conv_msg_ids: HashMap<String, i64>,
     next_conv_assistant_ids: HashMap<String, i64>,
+    synced_deleted_conv_msg_ids: HashMap<String, Vec<i64>>,
     next_workflow_run_statuses: HashMap<String, String>,
     emitted_event_ids: Vec<String>,
     fulfilled_task_fetches: Vec<String>,
@@ -757,9 +780,43 @@ async fn sync_once(
     for conv_id in stage.fulfilled_conv_fetches {
         tracker.pending_conv_message_fetches.remove(&conv_id);
     }
+    for (conv_id, deleted_ids) in stage.synced_deleted_conv_msg_ids {
+        tracker
+            .conv_synced_deleted_msg_ids
+            .entry(conv_id)
+            .or_default()
+            .extend(deleted_ids);
+    }
 
     let mut resync_now = stage.has_more_messages;
     let delivery_started = Instant::now();
+
+    // Retry any previously completed command results whose POST failed.
+    let retry_ids: Vec<String> = tracker.pending_command_reports.keys().cloned().collect();
+    for command_id in retry_ids {
+        if delivery_started.elapsed() > Duration::from_secs(25) {
+            break;
+        }
+        if let Some(report_body) = tracker.pending_command_reports.get(&command_id).cloned() {
+            match config
+                .request::<Value>(
+                    reqwest::Method::POST,
+                    &format!("/instance/commands/{command_id}/result"),
+                    Some(report_body),
+                    Duration::from_secs(15),
+                )
+                .await
+            {
+                Ok(_) => {
+                    tracker.pending_command_reports.remove(&command_id);
+                }
+                Err(error) => {
+                    error.warn("XpressClaw Mobile command result retry deferred");
+                }
+            }
+        }
+    }
+
     for command in response.pending_commands {
         if delivery_started.elapsed() > Duration::from_secs(25) {
             break;
@@ -776,40 +833,56 @@ async fn sync_once(
             tracing::warn!("ignoring mobile command with invalid identifier");
             continue;
         }
-        let outcome = execute_command(state, &config, tracker, &command).await;
-        let report_body = match outcome {
-            Ok((result, should_resync)) => {
-                resync_now |= should_resync;
-                json!({
-                    "status": "completed",
-                    "result": result,
-                    "error": Value::Null,
-                })
-            }
-            Err(error) => {
-                tracing::warn!(
-                    command_id = %command.id,
-                    command_type = %command.kind,
-                    error = %error,
-                    "mobile command execution failed"
-                );
-                json!({
-                    "status": "failed",
-                    "result": Value::Null,
-                    "error": error,
-                })
-            }
+        // Deduplicate redelivered commands so side effects never run twice.
+        let report_body = if let Some(cached) = tracker.completed_commands.get(&command.id) {
+            cached.clone()
+        } else {
+            let outcome = execute_command(state, &config, tracker, &command).await;
+            let body = match outcome {
+                Ok((result, should_resync)) => {
+                    resync_now |= should_resync;
+                    json!({
+                        "status": "completed",
+                        "result": result,
+                        "error": Value::Null,
+                    })
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        command_id = %command.id,
+                        command_type = %command.kind,
+                        error = %error,
+                        "mobile command execution failed"
+                    );
+                    json!({
+                        "status": "failed",
+                        "result": Value::Null,
+                        "error": error,
+                    })
+                }
+            };
+            tracker.record_completed_command(&command.id, body.clone());
+            body
         };
-        if let Err(error) = config
+
+        match config
             .request::<Value>(
                 reqwest::Method::POST,
                 &format!("/instance/commands/{}/result", command.id),
-                Some(report_body),
+                Some(report_body.clone()),
                 Duration::from_secs(15),
             )
             .await
         {
-            error.warn("XpressClaw Mobile command result report deferred");
+            Ok(_) => {
+                tracker.pending_command_reports.remove(&command.id);
+            }
+            Err(error) => {
+                tracker
+                    .pending_command_reports
+                    .insert(command.id.clone(), report_body);
+                error.warn("XpressClaw Mobile command result report deferred");
+            }
         }
     }
 
@@ -1026,6 +1099,8 @@ fn build_sync_stage(
     let conversations_list = conv_mgr.list(MAX_SYNC_CONVERSATIONS).map_err(core_error)?;
     let mut conversations_json = Vec::with_capacity(conversations_list.len());
     let mut conv_messages_map = serde_json::Map::new();
+    let mut deleted_conv_messages_map = serde_json::Map::new();
+    let mut synced_deleted_conv_msg_ids: HashMap<String, Vec<i64>> = HashMap::new();
     let mut next_conv_msg_ids = HashMap::new();
     let mut next_conv_assistant_ids = HashMap::new();
     let mut fulfilled_conv_fetches = Vec::new();
@@ -1170,6 +1245,28 @@ fn build_sync_stage(
                 ),
             );
         }
+
+        // Propagate soft-deleted conversation message tombstones so mobile
+        // clients remove previously synced messages and attachment references.
+        if let Ok(deleted_ids) = conv_mgr.deleted_message_ids(&conv.id) {
+            let already_synced = tracker.conv_synced_deleted_msg_ids.get(&conv.id);
+            let unsent: Vec<i64> = deleted_ids
+                .into_iter()
+                .filter(|id| already_synced.is_none_or(|seen| !seen.contains(id)))
+                .collect();
+            if !unsent.is_empty() {
+                deleted_conv_messages_map.insert(
+                    conv.id.clone(),
+                    Value::Array(
+                        unsent
+                            .iter()
+                            .map(|id| Value::String(id.to_string()))
+                            .collect(),
+                    ),
+                );
+                synced_deleted_conv_msg_ids.insert(conv.id.clone(), unsent);
+            }
+        }
     }
 
     // Workflows + parsed inputSchema + recentRuns + workflow_finished events
@@ -1262,6 +1359,7 @@ fn build_sync_stage(
         "taskMessages": task_messages_map,
         "conversations": conversations_json,
         "conversationMessages": conv_messages_map,
+        "deletedConversationMessages": deleted_conv_messages_map,
         "workflows": workflows_json,
         "events": events_json,
     });
@@ -1272,6 +1370,7 @@ fn build_sync_stage(
         next_task_msg_ids,
         next_conv_msg_ids,
         next_conv_assistant_ids,
+        synced_deleted_conv_msg_ids,
         next_workflow_run_statuses,
         emitted_event_ids,
         fulfilled_task_fetches,
@@ -3745,5 +3844,157 @@ flows:
             .collect();
         assert_eq!(new_events.len(), 1);
         assert_eq!(new_events[0]["body"], "Brand new reply!");
+    }
+
+    #[test]
+    fn conversation_message_deletions_emit_tombstones_once() {
+        let (state, _dir) = test_state_with_workspace();
+        let conv_mgr = ConversationManager::new(state.db.clone());
+        let project_id = ProjectManager::new(state.db.clone())
+            .list()
+            .unwrap()
+            .into_iter()
+            .find(|p| p.name == "Demo Project")
+            .unwrap()
+            .id;
+        let conv = conv_mgr
+            .create_in_project(
+                Some(&project_id),
+                &CreateConversation {
+                    title: Some("Deletion Test".into()),
+                    icon: None,
+                    participant_ids: vec!["atlas".into()],
+                },
+            )
+            .unwrap();
+        let msg = conv_mgr
+            .send_message(
+                &conv.id,
+                &SendMessage {
+                    sender_type: "agent".into(),
+                    sender_id: "atlas".into(),
+                    sender_name: Some("Atlas".into()),
+                    content: "Sensitive message".into(),
+                    message_type: None,
+                },
+            )
+            .unwrap();
+
+        let config = Settings::default();
+        let mut tracker = SyncTracker::default();
+        let stage1 = build_sync_stage(&state, &config, &tracker).unwrap();
+        assert!(stage1.payload["deletedConversationMessages"][&conv.id].is_null());
+        tracker.initialized = true;
+        for (id, msg_id) in stage1.next_conv_msg_ids {
+            tracker.conv_last_synced_msg_id.insert(id, msg_id);
+        }
+
+        // Delete the synced message and verify tombstone is included on next sync.
+        conv_mgr.delete_message(&conv.id, msg.id).unwrap();
+        let stage2 = build_sync_stage(&state, &config, &tracker).unwrap();
+        let tombstones = stage2.payload["deletedConversationMessages"][&conv.id]
+            .as_array()
+            .unwrap();
+        assert_eq!(tombstones, &[json!(msg.id.to_string())]);
+
+        // Once committed, the tombstone is not re-sent on subsequent syncs.
+        for (id, deleted_ids) in stage2.synced_deleted_conv_msg_ids {
+            tracker
+                .conv_synced_deleted_msg_ids
+                .entry(id)
+                .or_default()
+                .extend(deleted_ids);
+        }
+        let stage3 = build_sync_stage(&state, &config, &tracker).unwrap();
+        assert!(stage3.payload["deletedConversationMessages"][&conv.id].is_null());
+    }
+
+    #[tokio::test]
+    async fn deferred_command_result_retries_without_reexecuting_command() {
+        let (state, _dir) = test_state_with_workspace();
+        let fail_first_result = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let delivered_results: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+
+        let mock_app = Router::new()
+            .route(
+                "/api/mobile/v1/instance/sync",
+                post(|| async {
+                    Json(json!({
+                        "ok": true,
+                        "pendingCommands": [{
+                            "id": "cmd-once-1",
+                            "type": "task_create",
+                            "payload": {
+                                "agentId": "atlas",
+                                "title": "Only create once",
+                                "description": "Idempotent"
+                            }
+                        }]
+                    }))
+                }),
+            )
+            .route(
+                "/api/mobile/v1/instance/commands/{id}/result",
+                post({
+                    let fail_first_result = fail_first_result.clone();
+                    let delivered_results = delivered_results.clone();
+                    move |Json(body): Json<Value>| {
+                        let fail_first_result = fail_first_result.clone();
+                        let delivered_results = delivered_results.clone();
+                        async move {
+                            if fail_first_result.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                                return (
+                                    StatusCode::BAD_GATEWAY,
+                                    Json(json!({ "error": "transient" })),
+                                );
+                            }
+                            delivered_results.lock().unwrap().push(body);
+                            (StatusCode::OK, Json(json!({ "ok": true })))
+                        }
+                    }
+                }),
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_task = tokio::spawn(async move {
+            let _ = axum::serve(listener, mock_app).await;
+        });
+
+        let settings = Settings {
+            base_url: format!("http://{addr}"),
+            name: "Retry Test".into(),
+            instance_id: Some("inst-retry".into()),
+            credential: "cred-retry".into(),
+            enabled: true,
+            ..Settings::default()
+        };
+        settings.save(&state.config().system.data_dir).unwrap();
+
+        let mut tracker = SyncTracker::default();
+        // First sync: executes task_create, result POST fails -> cached for retry.
+        sync_once(&state, &mut tracker).await.unwrap();
+        assert!(tracker.pending_command_reports.contains_key("cmd-once-1"));
+        assert!(delivered_results.lock().unwrap().is_empty());
+
+        // Second sync: retries cached result AND handles redelivered command without creating a second task.
+        sync_once(&state, &mut tracker).await.unwrap();
+        assert!(!tracker.pending_command_reports.contains_key("cmd-once-1"));
+        assert!(!delivered_results.lock().unwrap().is_empty());
+        assert_eq!(delivered_results.lock().unwrap()[0]["status"], "completed");
+
+        let tasks = TaskBoard::new(state.db.clone())
+            .list_recent_page(&[], None, &[], None, 50, 0)
+            .unwrap();
+        assert_eq!(
+            tasks
+                .iter()
+                .filter(|t| t.title == "Only create once")
+                .count(),
+            1,
+            "redelivered command must not execute side effects twice"
+        );
+
+        server_task.abort();
     }
 }
