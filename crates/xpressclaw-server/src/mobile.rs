@@ -1270,6 +1270,7 @@ async fn handle_rtdb_request(
 const NOTIFY_RETRY_BASE: Duration = Duration::from_secs(5);
 const NOTIFY_RETRY_MAX: Duration = Duration::from_secs(120);
 const NOTIFY_RETRY_MAX_ATTEMPTS: u32 = 6;
+const RTDB_SSE_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(20);
 
 #[derive(Debug, Default)]
 struct NotifyRetryState {
@@ -1405,34 +1406,41 @@ pub async fn run(state: AppState) {
             continue;
         };
 
-        // Mark online presence once on connect.
         let presence_path = format!("relay/{owner_uid}/{instance_id}/presence");
-        let _ = rtdb_put(
-            &rest_client,
-            &shard_origin,
-            &presence_path,
-            &auth.id_token,
-            &json!({
-                "online": true,
-                "version": env!("CARGO_PKG_VERSION"),
-                "updatedAt": Utc::now().to_rfc3339(),
-            }),
-        )
-        .await;
-
         let sse_url = format!(
             "{shard_origin}/relay/{owner_uid}/{instance_id}/req.json?auth={}",
             auth.id_token
         );
-        let sse_resp = sse_client
-            .get(&sse_url)
-            .header(reqwest::header::ACCEPT, "text/event-stream")
-            .send()
-            .await;
-
-        let mut response = match sse_resp {
-            Ok(resp) if resp.status().is_success() => {
+        let sse_connect = tokio::select! {
+            res = tokio::time::timeout(
+                RTDB_SSE_HANDSHAKE_TIMEOUT,
+                sse_client
+                    .get(&sse_url)
+                    .header(reqwest::header::ACCEPT, "text/event-stream")
+                    .send(),
+            ) => res,
+            _ = state.mobile_wakeup.notified() => {
                 backoff = RTDB_RECONNECT_BASE;
+                continue;
+            }
+        };
+
+        let mut response = match sse_connect {
+            Ok(Ok(resp)) if resp.status().is_success() => {
+                backoff = RTDB_RECONNECT_BASE;
+                // Mark online presence once the SSE stream is established.
+                let _ = rtdb_put(
+                    &rest_client,
+                    &shard_origin,
+                    &presence_path,
+                    &auth.id_token,
+                    &json!({
+                        "online": true,
+                        "version": env!("CARGO_PKG_VERSION"),
+                        "updatedAt": Utc::now().to_rfc3339(),
+                    }),
+                )
+                .await;
                 {
                     let mut status = state.mobile_status.write().unwrap();
                     status.connected = true;
@@ -1441,7 +1449,7 @@ pub async fn run(state: AppState) {
                 }
                 resp
             }
-            Ok(resp) => {
+            Ok(Ok(resp)) => {
                 let code = resp.status();
                 tracing::warn!(status = %code, "Mobile relay SSE stream rejected");
                 {
@@ -1456,8 +1464,8 @@ pub async fn run(state: AppState) {
                 backoff = (backoff * 2).min(RTDB_RECONNECT_MAX);
                 continue;
             }
-            Err(_) => {
-                tracing::warn!("Mobile relay SSE stream could not connect");
+            Ok(Err(_)) | Err(_) => {
+                tracing::warn!("Mobile relay SSE stream could not connect before timeout");
                 {
                     let mut status = state.mobile_status.write().unwrap();
                     status.connected = false;
@@ -1840,55 +1848,76 @@ fn cmd_get_overview(state: &AppState, config: &Settings) -> Result<Value, String
 
 fn cmd_list_tasks(state: &AppState, config: &Settings, payload: &Value) -> Result<Value, String> {
     let filter = optional_str(payload, "filter").unwrap_or("all");
-    let search = optional_str(payload, "search").map(str::to_lowercase);
+    let search = optional_str(payload, "search")
+        .map(str::trim)
+        .filter(|q| !q.is_empty())
+        .map(str::to_lowercase);
     let limit = optional_i64(payload, "limit")
         .unwrap_or(MAX_LIST_TASKS)
         .clamp(1, MAX_LIST_TASKS);
 
     let (_, agent_names) = build_agent_catalog(state)?;
     let board = TaskBoard::new(state.db.clone());
-    let tasks = board
-        .list_recent_page(&[], None, &[], None, MAX_LIST_TASKS, 0)
-        .map_err(|e| e.to_string())?;
-
+    let page_size = MAX_LIST_TASKS;
+    let mut offset: i64 = 0;
     let mut out = Vec::new();
-    for task in &tasks {
-        let (encoded, status, needs_attention) =
-            encode_task_summary(state, config, &board, &agent_names, task);
-        let matches_filter = match filter {
-            "attention" => needs_attention,
-            "active" => matches!(
-                status,
-                "working"
-                    | "queued"
-                    | "scheduled"
-                    | "input"
-                    | "blocked"
-                    | "review"
-                    | "waiting"
-                    | "pending"
-            ),
-            "done" => matches!(status, "done" | "cancelled" | "failed"),
-            _ => true,
-        };
-        if !matches_filter {
-            continue;
-        }
-        if let Some(ref q) = search {
-            let haystack = format!(
-                "{} {} {}",
-                task.title.to_lowercase(),
-                task.description.as_deref().unwrap_or("").to_lowercase(),
-                task.agent_id.as_deref().unwrap_or("").to_lowercase()
-            );
-            if !haystack.contains(q) {
-                continue;
-            }
-        }
-        out.push(encoded);
-        if out.len() >= limit as usize {
+
+    loop {
+        let tasks = board
+            .list_recent_page(&[], None, &[], None, page_size, offset)
+            .map_err(|e| e.to_string())?;
+        let fetched_len = tasks.len();
+        if fetched_len == 0 {
             break;
         }
+        for task in &tasks {
+            if let Some(ref q) = search {
+                let agent_label = task
+                    .agent_id
+                    .as_deref()
+                    .and_then(|id| agent_names.get(id).map(String::as_str))
+                    .unwrap_or("");
+                let haystack = format!(
+                    "{} {} {} {}",
+                    task.title.to_lowercase(),
+                    task.description.as_deref().unwrap_or("").to_lowercase(),
+                    task.agent_id.as_deref().unwrap_or("").to_lowercase(),
+                    agent_label.to_lowercase(),
+                );
+                if !haystack.contains(q) {
+                    continue;
+                }
+            }
+            let (encoded, status, needs_attention) =
+                encode_task_summary(state, config, &board, &agent_names, task);
+            let matches_filter = match filter {
+                "attention" => needs_attention,
+                "active" => matches!(
+                    status,
+                    "working"
+                        | "queued"
+                        | "scheduled"
+                        | "input"
+                        | "blocked"
+                        | "review"
+                        | "waiting"
+                        | "pending"
+                ),
+                "done" => matches!(status, "done" | "cancelled" | "failed"),
+                _ => true,
+            };
+            if !matches_filter {
+                continue;
+            }
+            out.push(encoded);
+            if out.len() >= limit as usize {
+                break;
+            }
+        }
+        if out.len() >= limit as usize || (fetched_len as i64) < page_size {
+            break;
+        }
+        offset += fetched_len as i64;
     }
 
     Ok(json!({ "tasks": out }))
@@ -4623,5 +4652,69 @@ mod tests {
         assert!(!retry.pending);
         assert_eq!(retry.attempts, 0);
         assert!(retry.next_attempt_at.is_none());
+    }
+
+    #[test]
+    fn list_tasks_scans_past_first_page_for_filtered_and_searched_tasks() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Arc::new(Database::open(&dir.path().join("xpressclaw.db")).unwrap());
+        let mut config = xpressclaw_core::config::Config::default();
+        config.system.data_dir = dir.path().to_path_buf();
+        let state = AppState::new(
+            Arc::new(config),
+            db.clone(),
+            None,
+            dir.path().join("xpressclaw.yaml"),
+            true,
+        );
+        let board = TaskBoard::new(db.clone());
+        let older = board
+            .create(&CreateTask {
+                title: "Needle older waiting task".into(),
+                description: Some("Needs user decision".into()),
+                priority: Some(1),
+                ..CreateTask::default()
+            })
+            .unwrap();
+        board
+            .update_status(&older.id, "waiting_for_input", None)
+            .unwrap();
+        // Backdate older task so 105 newer completed tasks precede it in recent order.
+        state
+            .db
+            .with_conn(|conn| {
+                conn.execute(
+                    "UPDATE tasks SET updated_at = '2020-01-01 00:00:00' WHERE id = ?1",
+                    [&older.id],
+                )
+            })
+            .unwrap();
+        for idx in 0..105 {
+            let t = board
+                .create(&CreateTask {
+                    title: format!("Completed filler task {idx}"),
+                    ..CreateTask::default()
+                })
+                .unwrap();
+            board.update_status(&t.id, "completed", None).unwrap();
+        }
+
+        let settings = Settings::default();
+        let attn = cmd_list_tasks(&state, &settings, &json!({ "filter": "attention" })).unwrap();
+        let attn_tasks = attn["tasks"].as_array().unwrap();
+        assert!(
+            attn_tasks.iter().any(|t| t["id"] == older.id),
+            "older attention task should be found past first 100 rows: {attn_tasks:?}"
+        );
+
+        let searched = cmd_list_tasks(
+            &state,
+            &settings,
+            &json!({ "filter": "all", "search": "needle older" }),
+        )
+        .unwrap();
+        let search_tasks = searched["tasks"].as_array().unwrap();
+        assert_eq!(search_tasks.len(), 1);
+        assert_eq!(search_tasks[0]["id"], older.id);
     }
 }
