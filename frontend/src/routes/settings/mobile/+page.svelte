@@ -232,7 +232,7 @@
 				<input
 					bind:value={baseUrl}
 					type="url"
-					placeholder="https://your-project.web.app"
+					placeholder="https://mobile.example.com"
 					required
 					disabled={busy}
 					class="mt-1 w-full rounded border border-input bg-background p-2"

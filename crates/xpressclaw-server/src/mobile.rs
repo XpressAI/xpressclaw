@@ -901,8 +901,19 @@ fn build_sync_stage(
             .activity_status(task)
             .unwrap_or_else(|_| task.status.as_str().to_string());
         let current_error = board.current_error(task).unwrap_or(None);
-        let (mobile_status, needs_attention, attention_reason) =
+        let (mobile_status, mut needs_attention, mut attention_reason) =
             classify_task_status(task, &activity, current_error.as_deref());
+        let pending_elicitations = pending_task_elicitations(state, &task.id);
+        if !pending_elicitations.is_empty() {
+            needs_attention = true;
+            if let Some(question) = pending_elicitations[0]
+                .get("message")
+                .and_then(Value::as_str)
+                .filter(|m| !m.is_empty())
+            {
+                attention_reason = Some(truncate_preview(question, MAX_PREVIEW_CHARS));
+            }
+        }
 
         let pr_url = latest_task_pr_url(state, &task.id);
         let changed_file_count = task
@@ -932,6 +943,7 @@ fn build_sync_stage(
             "priority": task.priority,
             "needsAttention": needs_attention,
             "attentionReason": attention_reason,
+            "pendingElicitations": pending_elicitations,
             "prUrl": pr_url,
             "changedFileCount": changed_file_count,
             "messageCount": message_count,
@@ -1097,43 +1109,50 @@ fn build_sync_stage(
             new_messages
         };
 
-        if let Some(latest_assistant) = selected.iter().rev().find(|m| m.sender_type != "user") {
-            next_conv_assistant_ids.insert(conv.id.clone(), latest_assistant.id);
-            if tracker.initialized && config.notifications.conversation_reply {
-                let threshold = prev_assistant.unwrap_or(0);
-                for msg in selected
-                    .iter()
-                    .filter(|m| m.sender_type != "user" && m.id > threshold)
-                {
-                    let event_id = format!("evt-conv-{}-msg-{}", conv.id, msg.id);
-                    if !tracker.emitted_event_ids.contains(&event_id) {
-                        emitted_event_ids.push(event_id.clone());
-                        let sender = msg
-                            .sender_name
-                            .as_deref()
-                            .filter(|s| !s.is_empty())
-                            .unwrap_or(&msg.sender_id);
-                        let title = match conv.title.as_deref().filter(|t| !t.is_empty()) {
-                            Some(conv_title) => format!("{sender} in {conv_title}"),
-                            None => format!("Reply from {sender}"),
-                        };
-                        events_json.push(json!({
-                            "eventId": event_id,
-                            "kind": "conversation_reply",
-                            "title": title,
-                            "body": truncate_preview(&msg.content, MAX_PREVIEW_CHARS),
-                            "taskId": msg.linked_task_id,
-                            "conversationId": conv.id,
-                            "workflowId": Value::Null,
-                            "agentId": if msg.sender_type == "agent" { Some(&msg.sender_id) } else { None },
-                            "status": Value::Null,
-                            "createdAt": to_iso8601_utc(&msg.created_at),
-                        }));
+        if let Some(threshold) = prev_assistant {
+            if let Some(latest_assistant) = selected.iter().rev().find(|m| m.sender_type != "user")
+            {
+                next_conv_assistant_ids.insert(conv.id.clone(), latest_assistant.id.max(threshold));
+                if tracker.initialized && config.notifications.conversation_reply {
+                    for msg in selected
+                        .iter()
+                        .filter(|m| m.sender_type != "user" && m.id > threshold)
+                    {
+                        let event_id = format!("evt-conv-{}-msg-{}", conv.id, msg.id);
+                        if !tracker.emitted_event_ids.contains(&event_id) {
+                            emitted_event_ids.push(event_id.clone());
+                            let sender = msg
+                                .sender_name
+                                .as_deref()
+                                .filter(|s| !s.is_empty())
+                                .unwrap_or(&msg.sender_id);
+                            let title = match conv.title.as_deref().filter(|t| !t.is_empty()) {
+                                Some(conv_title) => format!("{sender} in {conv_title}"),
+                                None => format!("Reply from {sender}"),
+                            };
+                            events_json.push(json!({
+                                "eventId": event_id,
+                                "kind": "conversation_reply",
+                                "title": title,
+                                "body": truncate_preview(&msg.content, MAX_PREVIEW_CHARS),
+                                "taskId": msg.linked_task_id,
+                                "conversationId": conv.id,
+                                "workflowId": Value::Null,
+                                "agentId": if msg.sender_type == "agent" { Some(&msg.sender_id) } else { None },
+                                "status": Value::Null,
+                                "createdAt": to_iso8601_utc(&msg.created_at),
+                            }));
+                        }
                     }
                 }
+            } else {
+                next_conv_assistant_ids.insert(conv.id.clone(), threshold);
             }
-        } else if let Some(prev) = prev_assistant {
-            next_conv_assistant_ids.insert(conv.id.clone(), prev);
+        } else {
+            // Establish the notification baseline independently of message transfer
+            // budget so deferred initial previews never flood historical replies.
+            let baseline = latest_conversation_assistant_msg_id(state, &conv.id);
+            next_conv_assistant_ids.insert(conv.id.clone(), baseline);
         }
 
         if !conv_messages_map.contains_key(&conv.id) && !selected.is_empty() {
@@ -1469,6 +1488,83 @@ fn latest_task_pr_url(state: &AppState, task_id: &str) -> Option<String> {
             |row| row.get::<_, String>(0),
         )
         .ok()
+    })
+}
+
+fn pending_task_elicitations(state: &AppState, task_id: &str) -> Vec<Value> {
+    let rows: Vec<(String, Option<String>, String)> = state
+        .db
+        .with_conn(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT event_type, payload, created_at FROM session_events
+                 WHERE task_id = ?1 AND event_type IN ('elicitation_pending', 'elicitation_resolved')
+                 ORDER BY id ASC",
+            )?;
+            let mapped = stmt
+                .query_map([task_id], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, Option<String>>(1)?,
+                        row.get::<_, String>(2)?,
+                    ))
+                })?
+                .filter_map(Result::ok)
+                .collect::<Vec<_>>();
+            Ok::<_, xpressclaw_core::error::Error>(mapped)
+        })
+        .unwrap_or_default();
+
+    let mut order: Vec<String> = Vec::new();
+    let mut active: HashMap<String, Value> = HashMap::new();
+    for (event_type, payload_raw, created_at) in rows {
+        let Some(payload) = payload_raw
+            .as_deref()
+            .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+        else {
+            continue;
+        };
+        let Some(elicitation_id) = payload
+            .get("elicitationId")
+            .and_then(Value::as_str)
+            .filter(|id| !id.is_empty())
+        else {
+            continue;
+        };
+        if event_type == "elicitation_pending" {
+            if !active.contains_key(elicitation_id) {
+                order.push(elicitation_id.to_string());
+            }
+            active.insert(
+                elicitation_id.to_string(),
+                json!({
+                    "id": elicitation_id,
+                    "message": payload.get("message").and_then(Value::as_str).unwrap_or(""),
+                    "mode": payload.get("mode").and_then(Value::as_str).unwrap_or("form"),
+                    "url": payload.get("url").cloned().unwrap_or(Value::Null),
+                    "requestedSchema": payload.get("requestedSchema").cloned().unwrap_or(Value::Null),
+                    "createdAt": to_iso8601_utc(&created_at),
+                }),
+            );
+        } else if event_type == "elicitation_resolved" {
+            active.remove(elicitation_id);
+        }
+    }
+
+    order
+        .into_iter()
+        .filter_map(|id| active.remove(&id))
+        .collect()
+}
+
+fn latest_conversation_assistant_msg_id(state: &AppState, conv_id: &str) -> i64 {
+    state.db.with_conn(|conn| {
+        conn.query_row(
+            "SELECT COALESCE(MAX(id), 0) FROM conversation_messages
+             WHERE conversation_id = ?1 AND sender_type != 'user'",
+            [conv_id],
+            |row| row.get::<_, i64>(0),
+        )
+        .unwrap_or(0)
     })
 }
 
@@ -3422,5 +3518,232 @@ flows:
         let (empty, has_more_zero) = select_message_batch(items, 0, true);
         assert!(empty.is_empty());
         assert!(has_more_zero);
+    }
+
+    #[test]
+    fn pending_elicitations_are_included_until_resolved() {
+        let (state, _dir) = test_state_with_workspace();
+        SessionManager::new(state.db.clone())
+            .ensure("atlas", None)
+            .unwrap();
+        let board = TaskBoard::new(state.db.clone());
+        let task = board
+            .create(&CreateTask {
+                title: "Ask confirmation".into(),
+                description: Some("Needs approval".into()),
+                agent_id: Some("atlas".into()),
+                ..CreateTask::default()
+            })
+            .unwrap();
+
+        let pending_payload = json!({
+            "elicitationId": "elic-1",
+            "message": "Deploy to production?",
+            "mode": "form",
+            "requestedSchema": {
+                "type": "object",
+                "properties": { "confirm": { "type": "boolean" } }
+            },
+            "status": "pending"
+        })
+        .to_string();
+        state
+            .db
+            .with_conn(|conn| {
+                conn.execute(
+                    "INSERT INTO session_events (session_id, task_id, source_type, event_type, summary, payload)
+                     VALUES ('atlas', ?1, 'acp', 'elicitation_pending', 'The agent needs your input', ?2)",
+                    [&task.id, &pending_payload],
+                )
+            })
+            .unwrap();
+
+        let config = Settings::default();
+        let tracker = SyncTracker::default();
+        let stage = build_sync_stage(&state, &config, &tracker).unwrap();
+        let synced_task = stage.payload["tasks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["id"] == task.id)
+            .unwrap();
+        assert_eq!(synced_task["needsAttention"], true);
+        assert_eq!(synced_task["attentionReason"], "Deploy to production?");
+        let pending = synced_task["pendingElicitations"].as_array().unwrap();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0]["id"], "elic-1");
+        assert_eq!(pending[0]["message"], "Deploy to production?");
+        assert_eq!(pending[0]["mode"], "form");
+        assert!(pending[0]["requestedSchema"].is_object());
+
+        // Resolve the elicitation and verify it disappears from the snapshot.
+        let resolved_payload = json!({
+            "elicitationId": "elic-1",
+            "action": "accept",
+            "status": "resolved"
+        })
+        .to_string();
+        state
+            .db
+            .with_conn(|conn| {
+                conn.execute(
+                    "INSERT INTO session_events (session_id, task_id, source_type, event_type, summary, payload)
+                     VALUES ('atlas', ?1, 'acp', 'elicitation_resolved', 'You answered the agent', ?2)",
+                    [&task.id, &resolved_payload],
+                )
+            })
+            .unwrap();
+
+        let stage_after = build_sync_stage(&state, &config, &tracker).unwrap();
+        let synced_after = stage_after.payload["tasks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["id"] == task.id)
+            .unwrap();
+        assert!(synced_after["pendingElicitations"]
+            .as_array()
+            .unwrap()
+            .is_empty());
+    }
+
+    #[test]
+    fn initial_conversation_baseline_suppresses_historical_replies_when_budget_exhausted() {
+        let (state, _dir) = test_state_with_workspace();
+        let board = TaskBoard::new(state.db.clone());
+        let task_conv = TaskConversation::new(state.db.clone());
+
+        // Exhaust the 200-message initial sync budget with 10 tasks x 20 messages.
+        for t_idx in 0..10 {
+            let task = board
+                .create(&CreateTask {
+                    title: format!("Busy task {t_idx}"),
+                    agent_id: Some("atlas".into()),
+                    ..CreateTask::default()
+                })
+                .unwrap();
+            for m_idx in 0..20 {
+                task_conv
+                    .add_message(&task.id, "assistant", &format!("msg {m_idx}"))
+                    .unwrap();
+            }
+        }
+
+        // Create a conversation with existing historical assistant replies.
+        let conv_mgr = ConversationManager::new(state.db.clone());
+        let project_id = ProjectManager::new(state.db.clone())
+            .list()
+            .unwrap()
+            .into_iter()
+            .find(|p| p.name == "Demo Project")
+            .unwrap()
+            .id;
+        let conv = conv_mgr
+            .create_in_project(
+                Some(&project_id),
+                &CreateConversation {
+                    title: Some("Historical Chat".into()),
+                    icon: None,
+                    participant_ids: vec!["atlas".into()],
+                },
+            )
+            .unwrap();
+        conv_mgr
+            .send_message(
+                &conv.id,
+                &SendMessage {
+                    sender_type: "agent".into(),
+                    sender_id: "atlas".into(),
+                    sender_name: Some("Atlas".into()),
+                    content: "Old reply 1".into(),
+                    message_type: None,
+                },
+            )
+            .unwrap();
+        conv_mgr
+            .send_message(
+                &conv.id,
+                &SendMessage {
+                    sender_type: "agent".into(),
+                    sender_id: "atlas".into(),
+                    sender_name: Some("Atlas".into()),
+                    content: "Old reply 2".into(),
+                    message_type: None,
+                },
+            )
+            .unwrap();
+
+        let config = Settings::default();
+        let mut tracker = SyncTracker::default();
+
+        // Sync #1: task previews exhaust the 200-message budget; conversation messages cannot transfer yet.
+        let stage1 = build_sync_stage(&state, &config, &tracker).unwrap();
+        assert!(stage1.payload["events"].as_array().unwrap().is_empty());
+        assert!(stage1.payload["conversationMessages"][&conv.id].is_null());
+
+        // Commit watermarks as sync_once does.
+        tracker.initialized = true;
+        tracker.task_statuses = stage1.next_task_statuses;
+        for (id, msg_id) in stage1.next_task_msg_ids {
+            tracker.task_last_synced_msg_id.insert(id, msg_id);
+        }
+        for (id, msg_id) in stage1.next_conv_msg_ids {
+            tracker.conv_last_synced_msg_id.insert(id, msg_id);
+        }
+        for (id, msg_id) in stage1.next_conv_assistant_ids {
+            tracker.conv_last_assistant_msg_id.insert(id, msg_id);
+        }
+
+        // Sync #2: budget is now free so conversation historical preview syncs,
+        // but ZERO historical conversation_reply notifications should fire.
+        let stage2 = build_sync_stage(&state, &config, &tracker).unwrap();
+        assert_eq!(
+            stage2.payload["conversationMessages"][&conv.id]
+                .as_array()
+                .unwrap()
+                .len(),
+            2
+        );
+        let conv_events: Vec<_> = stage2.payload["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|e| e["kind"] == "conversation_reply")
+            .collect();
+        assert!(
+            conv_events.is_empty(),
+            "historical replies must not emit notifications: {conv_events:?}"
+        );
+
+        // Commit sync #2 watermarks, then post a genuinely new assistant reply.
+        for (id, msg_id) in stage2.next_conv_msg_ids {
+            tracker.conv_last_synced_msg_id.insert(id, msg_id);
+        }
+        for (id, msg_id) in stage2.next_conv_assistant_ids {
+            tracker.conv_last_assistant_msg_id.insert(id, msg_id);
+        }
+
+        conv_mgr
+            .send_message(
+                &conv.id,
+                &SendMessage {
+                    sender_type: "agent".into(),
+                    sender_id: "atlas".into(),
+                    sender_name: Some("Atlas".into()),
+                    content: "Brand new reply!".into(),
+                    message_type: None,
+                },
+            )
+            .unwrap();
+
+        let stage3 = build_sync_stage(&state, &config, &tracker).unwrap();
+        let new_events: Vec<_> = stage3.payload["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|e| e["kind"] == "conversation_reply")
+            .collect();
+        assert_eq!(new_events.len(), 1);
+        assert_eq!(new_events[0]["body"], "Brand new reply!");
     }
 }
