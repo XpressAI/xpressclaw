@@ -507,6 +507,7 @@ async fn poll_pairing(State(state): State<AppState>) -> Result<Json<Value>, Mobi
             Duration::from_secs(15),
         )
         .await?;
+    let mut should_wakeup = false;
     match result.status.as_str() {
         "pending" => {}
         "approved" => {
@@ -563,7 +564,7 @@ async fn poll_pairing(State(state): State<AppState>) -> Result<Json<Value>, Mobi
                 let mut status = state.mobile_status.write().unwrap();
                 status.last_error = None;
             }
-            state.mobile_wakeup.notify_one();
+            should_wakeup = true;
         }
         "expired" | "collected" => {
             config.pairing = None;
@@ -575,6 +576,9 @@ async fn poll_pairing(State(state): State<AppState>) -> Result<Json<Value>, Mobi
         _ => return Err(unavailable("Unsupported pairing status")),
     }
     config.save(&state.config().system.data_dir)?;
+    if should_wakeup {
+        state.mobile_wakeup.notify_one();
+    }
     Ok(Json(public_settings(&state, &config)))
 }
 
@@ -1263,17 +1267,56 @@ async fn handle_rtdb_request(
     let _ = rtdb_delete(client, &config.shard_url, &req_path, id_token).await;
 }
 
+const NOTIFY_RETRY_BASE: Duration = Duration::from_secs(5);
+const NOTIFY_RETRY_MAX: Duration = Duration::from_secs(120);
+const NOTIFY_RETRY_MAX_ATTEMPTS: u32 = 6;
+
+#[derive(Debug, Default)]
+struct NotifyRetryState {
+    pending: bool,
+    attempts: u32,
+    next_attempt_at: Option<Instant>,
+}
+
+impl NotifyRetryState {
+    fn clear(&mut self) {
+        self.pending = false;
+        self.attempts = 0;
+        self.next_attempt_at = None;
+    }
+
+    fn record_failure(&mut self, now: Instant) {
+        self.pending = true;
+        if self.attempts < NOTIFY_RETRY_MAX_ATTEMPTS {
+            let shift = self.attempts.min(5);
+            let delay = NOTIFY_RETRY_BASE
+                .saturating_mul(1u32 << shift)
+                .min(NOTIFY_RETRY_MAX);
+            self.attempts += 1;
+            self.next_attempt_at = Some(now + delay);
+        } else {
+            self.next_attempt_at = None;
+        }
+    }
+
+    fn reset_for_fresh_trigger(&mut self) {
+        self.attempts = 0;
+        self.next_attempt_at = None;
+    }
+}
+
 /// Zero-polling background mobile relay loop.
 ///
 /// - When unpaired: sleeps passively on `mobile_wakeup` (0 CPU, 0 network).
-/// - When paired: holds ONE outbound HTTPS SSE stream to Firebase Realtime
-///   Database for instant on-demand RPCs from the phone, and sends event-only
+/// - When paired: holds ONE outbound HTTPS SSE stream to the realtime relay
+///   for instant on-demand RPCs from the phone, and sends event-only
 ///   `POST /notify` pushes strictly when local `UiRevisions` produces a real
 ///   task/conversation/workflow event.
 pub async fn run(state: AppState) {
     let mut ui_rx = state.db.subscribe_ui_revisions();
     let _ = ui_rx.borrow_and_update();
     let mut tracker = EventTracker::default();
+    let mut notify_retry = NotifyRetryState::default();
     let mut backoff = RTDB_RECONNECT_BASE;
 
     let rest_client = reqwest::Client::builder()
@@ -1300,6 +1343,7 @@ pub async fn run(state: AppState) {
 
         let Ok(instance_id) = config.connected() else {
             tracker.reset_for_instance(None);
+            notify_retry.clear();
             {
                 let mut status = state.mobile_status.write().unwrap();
                 status.connected = false;
@@ -1322,6 +1366,9 @@ pub async fn run(state: AppState) {
             continue;
         };
 
+        if tracker.instance_id.as_deref() != Some(instance_id.as_str()) {
+            notify_retry.clear();
+        }
         tracker.reset_for_instance(Some(&instance_id));
         if !tracker.initialized {
             // Establish local baseline with ZERO network traffic.
@@ -1431,13 +1478,61 @@ pub async fn run(state: AppState) {
         let mut active_session_until: Option<Instant> = None;
         let mut poke_rev: u64 = 0;
 
+        // Flush any notifications that failed earlier or occurred while disconnected.
+        if notify_retry.pending || ui_rx.has_changed().unwrap_or(false) {
+            let _ = ui_rx.borrow_and_update();
+            notify_retry.reset_for_fresh_trigger();
+            match flush_events_if_any(&state, &config, &mut tracker).await {
+                Ok(sent) => {
+                    notify_retry.clear();
+                    if sent > 0 {
+                        let mut status = state.mobile_status.write().unwrap();
+                        status.last_sync_at = Some(Utc::now().to_rfc3339());
+                    }
+                }
+                Err(error) => {
+                    error
+                        .warn("Mobile notification delivery failed on reconnect; scheduling retry");
+                    notify_retry.record_failure(Instant::now());
+                }
+            }
+        }
+
         loop {
             let token_sleep =
                 tokio::time::sleep_until(tokio::time::Instant::from_std(auth.refresh_at));
+            let retry_sleep = async {
+                match notify_retry.next_attempt_at {
+                    Some(deadline) => {
+                        tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)).await;
+                    }
+                    None => std::future::pending::<()>().await,
+                }
+            };
             tokio::select! {
                 _ = token_sleep => {
                     // Refresh Firebase ID token cleanly (~once per 55 minutes).
                     break;
+                }
+                _ = retry_sleep => {
+                    notify_retry.next_attempt_at = None;
+                    let current_cfg = Settings::load(&state.config().system.data_dir).unwrap_or_else(|_| config.clone());
+                    if !current_cfg.enabled {
+                        break;
+                    }
+                    match flush_events_if_any(&state, &current_cfg, &mut tracker).await {
+                        Ok(sent) => {
+                            notify_retry.clear();
+                            if sent > 0 {
+                                let mut status = state.mobile_status.write().unwrap();
+                                status.last_sync_at = Some(Utc::now().to_rfc3339());
+                            }
+                        }
+                        Err(error) => {
+                            error.warn("Mobile notification retry failed");
+                            notify_retry.record_failure(Instant::now());
+                        }
+                    }
                 }
                 _ = state.mobile_wakeup.notified() => {
                     let latest = Settings::load(&state.config().system.data_dir).unwrap_or_default();
@@ -1467,10 +1562,18 @@ pub async fn run(state: AppState) {
                     if !current_cfg.enabled {
                         break;
                     }
-                    if let Ok(sent) = flush_events_if_any(&state, &current_cfg, &mut tracker).await {
-                        if sent > 0 {
-                            let mut status = state.mobile_status.write().unwrap();
-                            status.last_sync_at = Some(Utc::now().to_rfc3339());
+                    notify_retry.reset_for_fresh_trigger();
+                    match flush_events_if_any(&state, &current_cfg, &mut tracker).await {
+                        Ok(sent) => {
+                            notify_retry.clear();
+                            if sent > 0 {
+                                let mut status = state.mobile_status.write().unwrap();
+                                status.last_sync_at = Some(Utc::now().to_rfc3339());
+                            }
+                        }
+                        Err(error) => {
+                            error.warn("Mobile notification delivery failed; scheduling retry");
+                            notify_retry.record_failure(Instant::now());
                         }
                     }
                     // Only send a tiny RTDB poke if a mobile app session was recently active.
@@ -4484,5 +4587,41 @@ mod tests {
         let err = read_workspace_file_safe(dir.path(), FsPath::new("blocked.fifo"), 1024)
             .expect_err("FIFO must be rejected without blocking");
         assert!(err.contains("regular file"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn notify_retry_state_schedules_bounded_backoff_and_clears() {
+        let mut retry = NotifyRetryState::default();
+        assert!(!retry.pending);
+        assert!(retry.next_attempt_at.is_none());
+
+        let base = Instant::now();
+        let expected_delays = [5u64, 10, 20, 40, 80, 120];
+        for (idx, secs) in expected_delays.iter().enumerate() {
+            retry.record_failure(base);
+            assert!(retry.pending);
+            assert_eq!(retry.attempts as usize, idx + 1);
+            assert_eq!(
+                retry.next_attempt_at,
+                Some(base + Duration::from_secs(*secs))
+            );
+        }
+
+        // Once max attempts are reached, keep pending=true (for reconnect retry)
+        // but stop arming local timers.
+        retry.record_failure(base);
+        assert!(retry.pending);
+        assert_eq!(retry.attempts, NOTIFY_RETRY_MAX_ATTEMPTS);
+        assert!(retry.next_attempt_at.is_none());
+
+        // Fresh trigger (e.g. reconnect or new UI mutation) resets attempts while preserving pending until flushed.
+        retry.reset_for_fresh_trigger();
+        assert!(retry.pending);
+        assert_eq!(retry.attempts, 0);
+
+        retry.clear();
+        assert!(!retry.pending);
+        assert_eq!(retry.attempts, 0);
+        assert!(retry.next_attempt_at.is_none());
     }
 }
