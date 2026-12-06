@@ -17,6 +17,7 @@ pub fn routes() -> Router<AppState> {
         .nest("/instance", settings_instance::routes())
         .nest("/collaboration", settings_collaboration::routes())
         .nest("/connect", crate::connect::routes())
+        .nest("/mobile", crate::mobile::routes())
         .nest("/sync", settings_sync::routes())
         .nest("/proxy", settings_proxy::routes())
 }

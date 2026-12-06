@@ -74,6 +74,10 @@ pub struct AppState {
     pub effective_instance: Arc<InstanceConfig>,
     /// Process-local browser sessions and credential verifier/token.
     pub auth: Arc<InstanceAuth>,
+    /// Runtime synchronization status for the XpressClaw Mobile relay.
+    pub mobile_status: Arc<RwLock<crate::mobile::MobileSyncStatus>>,
+    /// Signal to wake the XpressClaw Mobile background sync loop immediately.
+    pub mobile_wakeup: Arc<tokio::sync::Notify>,
 }
 
 impl AppState {
@@ -165,6 +169,8 @@ impl AppState {
             collaboration_lifecycle_lock: Arc::new(tokio::sync::Mutex::new(())),
             effective_instance: Arc::new(effective_instance),
             auth,
+            mobile_status: Arc::new(RwLock::new(crate::mobile::MobileSyncStatus::default())),
+            mobile_wakeup: Arc::new(tokio::sync::Notify::new()),
         }
     }
 
