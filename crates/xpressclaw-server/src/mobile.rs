@@ -2580,10 +2580,29 @@ async fn cmd_fetch_workspace_diff(
         file_map.insert(path, (status, 0, 0));
     }
 
-    // Collect numstat for staged and unstaged changes
+    // Collect numstat for staged and unstaged changes scoped strictly to the resolved workspace
     for args in [
-        &["diff", "--cached", "--numstat", "--no-renames"][..],
-        &["diff", "--numstat", "--no-renames"][..],
+        &[
+            "-c",
+            "core.quotepath=false",
+            "diff",
+            "--cached",
+            "--numstat",
+            "--no-renames",
+            "--relative",
+            "--",
+            ".",
+        ][..],
+        &[
+            "-c",
+            "core.quotepath=false",
+            "diff",
+            "--numstat",
+            "--no-renames",
+            "--relative",
+            "--",
+            ".",
+        ][..],
     ] {
         if let Ok(out) = run_git(&git_cwd, args).await {
             if out.status.success() {
@@ -2628,12 +2647,23 @@ async fn cmd_fetch_workspace_diff(
             "--no-ext-diff",
             "--no-color",
             "--unified=3",
+            "--relative",
+            "--",
+            ".",
         ],
     )
     .await?;
     let working = run_git(
         &git_cwd,
-        &["diff", "--no-ext-diff", "--no-color", "--unified=3"],
+        &[
+            "diff",
+            "--no-ext-diff",
+            "--no-color",
+            "--unified=3",
+            "--relative",
+            "--",
+            ".",
+        ],
     )
     .await?;
 
@@ -3996,5 +4026,78 @@ flows:
         );
 
         server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn workspace_diff_is_scoped_to_resolved_workspace_subdirectory() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo_root = dir.path().join("enclosing-repo");
+        let sub_workspace = repo_root.join("pkg");
+        std::fs::create_dir_all(&sub_workspace).unwrap();
+
+        let git = |args: &[&str]| {
+            let status = std::process::Command::new("git")
+                .args(args)
+                .current_dir(&repo_root)
+                .env("GIT_AUTHOR_NAME", "Test")
+                .env("GIT_AUTHOR_EMAIL", "test@example.com")
+                .env("GIT_COMMITTER_NAME", "Test")
+                .env("GIT_COMMITTER_EMAIL", "test@example.com")
+                .status()
+                .unwrap();
+            assert!(status.success(), "git {args:?} failed");
+        };
+
+        git(&["init"]);
+        std::fs::write(repo_root.join("sibling-secret.txt"), "base-secret\n").unwrap();
+        std::fs::write(sub_workspace.join("inside.txt"), "base-inside\n").unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-m", "initial"]);
+
+        // Modify & stage a sibling file OUTSIDE the agent's workspace, plus an inside file.
+        std::fs::write(repo_root.join("sibling-secret.txt"), "LEAKED-SECRET\n").unwrap();
+        git(&["add", "sibling-secret.txt"]);
+        std::fs::write(sub_workspace.join("inside.txt"), "updated-inside\n").unwrap();
+
+        let db = Arc::new(Database::open_memory().unwrap());
+        AgentRegistry::new(db.clone())
+            .ensure("atlas", "codex")
+            .unwrap();
+        let mut config = Config::default();
+        config.system.data_dir = dir.path().join("data");
+        let mut agent = AgentConfig {
+            name: "atlas".into(),
+            backend: "codex".into(),
+            ..AgentConfig::default()
+        };
+        agent.runner.workspace = Some(sub_workspace.display().to_string());
+        config.agents = vec![agent];
+
+        let state = AppState::new(
+            Arc::new(config),
+            db,
+            None,
+            dir.path().join("xpressclaw.yaml"),
+            true,
+        );
+        let settings = Settings::default();
+        let result = cmd_fetch_workspace_diff(&state, &settings, &json!({ "agentId": "atlas" }))
+            .await
+            .unwrap();
+
+        let diff_text = result["diff"].as_str().unwrap();
+        assert!(diff_text.contains("updated-inside"));
+        assert!(
+            !diff_text.contains("LEAKED-SECRET") && !diff_text.contains("sibling-secret.txt"),
+            "workspace diff leaked sibling checkout file: {diff_text}"
+        );
+        let files = result["files"].as_array().unwrap();
+        assert!(files.iter().any(|f| f["path"] == "inside.txt"));
+        assert!(
+            !files
+                .iter()
+                .any(|f| f["path"].as_str().unwrap_or("").contains("sibling-secret")),
+            "workspace diff file list leaked sibling file: {files:?}"
+        );
     }
 }
