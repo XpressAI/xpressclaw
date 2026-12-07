@@ -1,6 +1,6 @@
 {
-  "version": "0.5.0",
-  "source_tag": "v0.4.58",
-  "source_sha": "be24f0ac41258bdae536c7a6c9049516ccfaa345",
-  "runner_tag": "be24f0ac41258bdae536c7a6c9049516ccfaa345"
+  "version": "0.6.0",
+  "source_tag": "v0.5.11",
+  "source_sha": "86d88ce65f0ce9cf59a3a1c9c61ab1fa302f942e",
+  "runner_tag": "ded397ed8a2aab2bcfe8f32a1612c8e1c3f2c8dc"
 }
