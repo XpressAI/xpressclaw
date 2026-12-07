@@ -1382,7 +1382,7 @@ async function handle(message) {
         tools: {},
         resources: { listChanged: true },
       },
-      serverInfo: { name: 'xpressclaw-control', version: '0.5.0' },
+      serverInfo: { name: 'xpressclaw-control', version: '0.6.0' },
       instructions: buildInstructions(memoryIndex),
     });
     return;
