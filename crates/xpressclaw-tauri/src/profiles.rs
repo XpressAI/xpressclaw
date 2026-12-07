@@ -2282,6 +2282,8 @@ mod tests {
     }
 
     fn read_http_request(stream: &mut std::net::TcpStream) -> String {
+        // Accepted sockets can inherit the listener's nonblocking mode on macOS and Windows.
+        stream.set_nonblocking(false).unwrap();
         stream
             .set_read_timeout(Some(Duration::from_millis(750)))
             .unwrap();
