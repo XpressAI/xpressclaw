@@ -1,6 +1,5 @@
 import type { ImageAttachmentUpload } from '$lib/api';
-import { isTauri } from '@tauri-apps/api/core';
-import { readImage } from '@tauri-apps/plugin-clipboard-manager';
+import { invoke, isTauri } from '@tauri-apps/api/core';
 
 export const MAX_IMAGE_ATTACHMENTS = 5;
 export const MAX_IMAGE_BYTES = 5 * 1024 * 1024;
@@ -71,18 +70,11 @@ export async function pastedImageFiles(event: ClipboardEvent): Promise<File[]> {
 	if (browserFiles.length > 0) return browserFiles;
 	if (!shouldHandleImagePaste(event)) return [];
 
-	let image;
 	try {
-		image = await readImage();
-	} catch {
-		throw new Error('Could not read an image from the system clipboard.');
-	}
-
-	try {
-		const [rgba, size] = await Promise.all([image.rgba(), image.size()]);
-		return [await rgbaImageFile(rgba, size.width, size.height)];
-	} finally {
-		await image.close().catch(() => undefined);
+		const bytes = new Uint8Array(await invoke<ArrayBuffer | number[]>('paste_clipboard_image'));
+		return bytes.byteLength ? [new File([bytes], 'pasted-image.png', { type: 'image/png' })] : [];
+	} catch (cause) {
+		throw new Error(typeof cause === 'string' ? cause : 'Could not read an image from the system clipboard.');
 	}
 }
 
@@ -115,26 +107,4 @@ function decodedSize(data: string): number {
 function extensionFor(mimeType: string): string {
 	if (mimeType === 'image/jpeg') return 'jpg';
 	return mimeType.slice('image/'.length) || 'png';
-}
-
-async function rgbaImageFile(rgba: Uint8Array, width: number, height: number): Promise<File> {
-	const expectedLength = width * height * 4;
-	if (!Number.isSafeInteger(expectedLength) || width <= 0 || height <= 0 || rgba.length !== expectedLength) {
-		throw new Error('The clipboard returned invalid image data.');
-	}
-
-	const canvas = document.createElement('canvas');
-	canvas.width = width;
-	canvas.height = height;
-	const context = canvas.getContext('2d');
-	if (!context) throw new Error('Could not prepare the clipboard image.');
-
-	context.putImageData(new ImageData(new Uint8ClampedArray(rgba), width, height), 0, 0);
-	const blob = await new Promise<Blob>((resolve, reject) => {
-		canvas.toBlob((result) => {
-			if (result) resolve(result);
-			else reject(new Error('Could not encode the clipboard image.'));
-		}, 'image/png');
-	});
-	return new File([blob], 'pasted-image.png', { type: 'image/png' });
 }

@@ -93,21 +93,24 @@ fn serve_bytes(path: &str, data: &[u8], etag: &str, if_none_match: Option<&str>)
     } else {
         "public, max-age=0, must-revalidate"
     };
+    let mut response = Response::builder()
+        .header(header::ETAG, etag)
+        .header(header::CACHE_CONTROL, cache_control);
+    if path.ends_with(".html") {
+        response = response.header(
+            "permissions-policy",
+            "microphone=(self), camera=(), display-capture=()",
+        );
+    }
     if if_none_match.is_some_and(|header_val| etag_matches(header_val, etag)) {
-        return Response::builder()
+        return response
             .status(StatusCode::NOT_MODIFIED)
-            .header(header::ETAG, etag)
-            .header(header::CACHE_CONTROL, cache_control)
             .body(Body::empty())
             .unwrap();
     }
-
-    let mime = mime_type(path);
-    Response::builder()
+    response
         .status(StatusCode::OK)
-        .header(header::CONTENT_TYPE, mime)
-        .header(header::ETAG, etag)
-        .header(header::CACHE_CONTROL, cache_control)
+        .header(header::CONTENT_TYPE, mime_type(path))
         .body(Body::from(data.to_vec()))
         .unwrap()
 }
@@ -160,6 +163,10 @@ mod tests {
         let etag = format_etag(&hash);
         let initial = serve_bytes("index.html", b"<!doctype html>", &etag, None);
         assert_eq!(initial.status(), StatusCode::OK);
+        assert_eq!(
+            initial.headers()["permissions-policy"],
+            "microphone=(self), camera=(), display-capture=()"
+        );
         assert_eq!(initial.headers()[header::ETAG], etag);
         assert_eq!(
             initial.headers()[header::CACHE_CONTROL],

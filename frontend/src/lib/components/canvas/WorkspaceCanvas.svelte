@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { confirmAction } from '$lib/userDialogs';
 	import { onDestroy, onMount, untrack } from 'svelte';
 	import {
 		Bot,
@@ -1031,11 +1032,11 @@
 		activeProjectFilter = projectId;
 	}
 
-	function closeNode(id: string) {
+	async function closeNode(id: string) {
 		if (dirtyEditorIds[id]) {
 			const target = nodeById.get(id);
 			const label = target?.filePath || target?.title || 'this editor';
-			if (!window.confirm(`Discard unsaved changes in ${label}?`)) return;
+			if (!(await confirmAction(`Discard unsaved changes in ${label}?`))) return;
 		}
 		setEditorDirty(id, false);
 		setNodeRetained(id, false);
@@ -1044,7 +1045,7 @@
 		persist();
 	}
 
-	function clearCanvas() {
+	async function clearCanvas() {
 		const targetNodes = activeProjectFilter === null ? nodes : visibleNodes;
 		if (targetNodes.length === 0) return;
 		const targetIds = new Set(targetNodes.map((node) => node.id));
@@ -1055,12 +1056,12 @@
 			const message = dirtyEditors.length === 1
 				? `Discard unsaved changes in ${dirtyEditors[0].filePath || dirtyEditors[0].title || '1 editor'} and clear ${scopeLabel}?`
 				: `Discard unsaved changes in ${dirtyEditors.length} editors and clear ${scopeLabel}?`;
-			if (!window.confirm(message)) return;
+			if (!(await confirmAction(message))) return;
 		} else if (unsavedOthers.length > 0) {
 			const message = unsavedOthers.length === 1
 				? `Discard unsaved form or attachment state in ${unsavedOthers[0].title} and clear ${scopeLabel}?`
 				: `Discard unsaved form or attachment state in ${unsavedOthers.length} windows and clear ${scopeLabel}?`;
-			if (!window.confirm(message)) return;
+			if (!(await confirmAction(message))) return;
 		}
 		const nextDirty = { ...dirtyEditorIds };
 		const nextRetained = { ...retainedNodeIds };

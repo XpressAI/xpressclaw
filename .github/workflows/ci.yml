@@ -21,8 +21,21 @@ jobs:
   lint:
     name: Lint
     runs-on: ubuntu-latest
+    outputs:
+      desktop_native: ${{ steps.desktop.outputs.changed }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+
+      - name: Detect desktop runtime changes
+        id: desktop
+        run: |
+          if git diff --quiet HEAD^ HEAD -- crates/xpressclaw-tauri Cargo.toml Cargo.lock .github/workflows/ci.yml; then
+            echo 'changed=false' >> "$GITHUB_OUTPUT"
+          else
+            echo 'changed=true' >> "$GITHUB_OUTPUT"
+          fi
 
       - name: Check macOS app icon assets
         run: python3 scripts/build-app-icon.py --check
@@ -52,6 +65,22 @@ jobs:
 
       - name: Verify adaptive icon catalog
         run: python3 scripts/verify-app-icon.py --catalog-only
+
+  macos-desktop:
+    name: macOS Desktop
+    needs: lint
+    if: needs.lint.outputs.desktop_native == 'true'
+    runs-on: macos-26
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: true
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: macos-desktop
+      - name: Test native Desktop commands
+        run: cargo test --locked -p xpressclaw-tauri
 
   # Frontend type checking (independent of Rust)
   frontend:
@@ -151,6 +180,18 @@ jobs:
       - name: Test managed Agent sign-in
         run: XPRESSCLAW_AUTH_TEST_ROOT="$PWD/target/auth-tests" XPRESSCLAW_ENVIRONMENT_TEST_IMAGE=xpressclaw-environment-test:local cargo test -p xpressclaw-core --lib workers::native::authentication::tests::managed_sign_in_reconnects_without_tasks_and_cleans_up_cancelled_terminals -- --ignored --exact --nocapture
 
+      - name: Test desktop permissions and dictation in WebKitGTK
+        run: |
+          sudo apt-get install -y xvfb xauth xdotool xclip xdg-utils openbox dbus-x11 python3-pyatspi at-spi2-core pulseaudio pulseaudio-utils gstreamer1.0-tools gstreamer1.0-plugins-good gstreamer1.0-plugins-bad
+          cargo test --locked -p xpressclaw-tauri
+          node --test scripts/tests/desktop-bridge.test.mjs
+          cargo build --locked -p xpressclaw-tauri
+          for profile in local remote; do
+            args=()
+            if [[ "$profile" == remote ]]; then args+=(--remote); fi
+            dbus-run-session -- xvfb-run -a -s "-screen 0 1440x1000x24" /usr/bin/python3 scripts/tests/desktop-permissions.py "${args[@]}" target/debug/xpressclaw-desktop target/release/xpressclaw
+          done
+
       - name: Clippy
         run: cargo clippy -p xpressclaw-core -p xpressclaw-server -p xpressclaw-cli -p xpressclaw-tauri --all-targets -- -D warnings
 
@@ -179,6 +220,10 @@ jobs:
 
       - name: Test Windows core and server behavior
         run: cargo test -p xpressclaw-core -p xpressclaw-server --lib
+
+      - name: Test Windows Desktop command handling
+        if: needs.lint.outputs.desktop_native == 'true'
+        run: cargo test --locked -p xpressclaw-tauri
 
   # Integration tests that require API keys
   integration:

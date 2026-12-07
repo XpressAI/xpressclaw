@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { confirmAction, showMessage } from '$lib/userDialogs';
 	import { onDestroy, onMount } from 'svelte';
 	import { goto } from '$app/navigation';
 	import { page } from '$app/stores';
@@ -259,15 +260,15 @@
 	async function triggerSchedule(schedule: Schedule) {
 		try {
 			const result = await schedules.trigger(schedule.id);
-			window.alert('message' in result ? 'Conversation wake-up sent.' : `Task created: ${result.title}`);
+			void showMessage('message' in result ? 'Conversation wake-up sent.' : `Task created: ${result.title}`);
 			await loadAutomations();
 		} catch (error) {
-			window.alert(String(error));
+			void showMessage(String(error));
 		}
 	}
 
 	async function deleteSchedule(schedule: Schedule) {
-		if (!window.confirm(`Delete “${schedule.name}”?`)) return;
+		if (!(await confirmAction(`Delete “${schedule.name}”?`))) return;
 		await schedules.delete(schedule.id);
 		await loadAutomations();
 	}

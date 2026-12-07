@@ -4,7 +4,7 @@
 	import { agents, conversations, projects, tasks, type Agent, type Conversation, type Project, type Task } from '$lib/api';
 	import { isTransientRefreshError, subscribeLiveUpdates, usePaneActive, useReportPaneRetainState } from '$lib/liveUpdates';
 	import { PROJECT_MUTATION_EVENT, publishProjectMutation, type ProjectMutation } from '$lib/projectEvents';
-	import { agentRuntimeSummary, harnessMark, timeAgo } from '$lib/utils';
+	import { copyText, agentRuntimeSummary, harnessMark, timeAgo } from '$lib/utils';
 	import AgentLoading from '$lib/components/AgentLoading.svelte';
 	import ProjectSettingsDialog from '$lib/components/ProjectSettingsDialog.svelte';
 	import ProjectStorageDialog from '$lib/components/ProjectStorageDialog.svelte';
@@ -109,7 +109,7 @@
 	async function copyProjectId() {
 		if (!project) return;
 		try {
-			await navigator.clipboard.writeText(project.id);
+			await copyText(project.id);
 			projectIdCopied = true;
 		} catch {
 			error = 'Could not copy the Project ID. It remains visible so you can select it.';

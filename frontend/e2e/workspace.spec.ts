@@ -198,10 +198,7 @@ async function installTauriClipboardImage(page: Page) {
 			invoke: async (command: string) => {
 				if (command === 'get_active_instance_profile') return { identity_status: 'matched', local: true };
 				(window as unknown as { __clipboardCommands: string[] }).__clipboardCommands.push(command);
-				if (command === 'plugin:clipboard-manager|read_image') return 42;
-				if (command === 'plugin:image|rgba') return [255, 0, 0, 255];
-				if (command === 'plugin:image|size') return { width: 1, height: 1 };
-				if (command === 'plugin:resources|close') return null;
+				if (command === 'paste_clipboard_image') return Uint8Array.from(atob('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8X1HwAFMgITNj/QsAAAAABJRU5ErkJggg=='), c => c.charCodeAt(0)).buffer;
 				throw new Error(`Unexpected Tauri command: ${command}`);
 			},
 		};
@@ -2419,6 +2416,45 @@ test('conversation failures, active responses, and messages all have clear actio
 	await expect(page.getByText('This message can be removed')).toHaveCount(0);
 });
 
+test('Desktop waits for confirmation before deleting a conversation message', async ({ page }) => {
+	const deleted: number[] = [];
+	let answer: ((value: boolean) => void) | undefined;
+	await page.exposeFunction('confirmDesktopMessage', () => new Promise<boolean>(resolve => { answer = resolve; }));
+	await page.addInitScript(() => {
+		const desktop = window as unknown as {
+			isTauri: boolean;
+			confirmDesktopMessage: () => Promise<boolean>;
+			__TAURI_INTERNALS__: { invoke: (command: string) => Promise<unknown> };
+		};
+		desktop.isTauri = true;
+		desktop.__TAURI_INTERNALS__ = { invoke: async command => {
+			if (command === 'get_active_instance_profile') return { identity_status: 'matched', local: true };
+			if (command === 'desktop_window_action') return true;
+			if (command === 'show_desktop_message') return desktop.confirmDesktopMessage();
+			throw new Error(command);
+		} };
+	});
+	await mockApi(page, {
+		conversations: [{ id: conversationId, project_id: projectId, title: 'Confirm deletion', participants: [], created_at: timestamp(1), updated_at: timestamp(2) }],
+		conversationMessages: [{ id: 42, conversation_id: conversationId, sender_type: 'user', sender_id: 'local',
+			content: 'Keep this message until confirmed', attachments: [], created_at: timestamp(2) }],
+		conversationMessageDeleteRequests: deleted,
+	});
+	await page.goto(`/conversations/${conversationId}`);
+	const remove = page.getByRole('button', { name: 'Delete message' });
+	await remove.click();
+	await expect.poll(() => !!answer).toBe(true);
+	expect(deleted).toEqual([]);
+	answer!(false);
+	answer = undefined;
+	await expect(page.getByText('Keep this message until confirmed')).toBeVisible();
+	await remove.click();
+	await expect.poll(() => !!answer).toBe(true);
+	expect(deleted).toEqual([]);
+	answer!(true);
+	await expect.poll(() => deleted).toEqual([42]);
+});
+
 test('conversation refresh removes a deleted message from older loaded history', async ({ page }) => {
 	const conversation = {
 		id: conversationId,
@@ -2565,7 +2601,7 @@ test('task messages accept selected files and pasted images', async ({ page }) =
 	expect(attachments.every((attachment) => attachment.data.length > 0)).toBe(true);
 	expect(await page.evaluate(() => (
 		window as unknown as { __clipboardCommands: string[] }
-	).__clipboardCommands)).toContain('plugin:resources|close');
+	).__clipboardCommands)).toContain('paste_clipboard_image');
 });
 
 test('inline and fenced code stay readable in user and agent chat bubbles in both themes', async ({ page }) => {
@@ -2742,7 +2778,7 @@ test('project conversations accept picker, browser, and native clipboard attachm
 		};
 		target.__TAURI_INTERNALS__.invoke = async (command: string) => {
 			target.__clipboardCommands.push(command);
-			if (command === 'plugin:clipboard-manager|read_image') throw new Error('Clipboard unavailable');
+			if (command === 'paste_clipboard_image') throw new Error('Clipboard unavailable');
 			throw new Error(`Unexpected Tauri command: ${command}`);
 		};
 	});
@@ -2775,7 +2811,7 @@ test('project conversations accept picker, browser, and native clipboard attachm
 	await expect.poll(() => sentNativeImage.evaluate((image: HTMLImageElement) => image.naturalWidth)).toBeGreaterThan(0);
 	expect(await page.evaluate(() => (
 		window as unknown as { __clipboardCommands: string[] }
-	).__clipboardCommands)).toContain('plugin:resources|close');
+	).__clipboardCommands)).toContain('paste_clipboard_image');
 });
 
 test('project conversations coordinate files and project-wide linked work', async ({ page }) => {
@@ -5523,12 +5559,11 @@ test('tab context menus create native webview windows in the desktop app', async
 		window as unknown as { __workspaceWindowCalls: unknown[] }
 	).__workspaceWindowCalls.length)).toBe(1);
 	const call = await page.evaluate(() => (
-		window as unknown as { __workspaceWindowCalls: { command: string; args: { options: { label: string; url: string } } }[] }
+		window as unknown as { __workspaceWindowCalls: { command: string; args: { url: string; title: string } }[] }
 	).__workspaceWindowCalls[0]);
-	expect(call.command).toBe('plugin:webview|create_webview_window');
-	expect(call.args.options.label).toMatch(/^workspace-/);
-	expect(new URL(call.args.options.url).pathname).toBe(`/tasks/${taskId}`);
-	expect(new URL(call.args.options.url).searchParams.get('_xpressclaw_window')).toBe(call.args.options.label);
+	expect(call.command).toBe('open_workspace_window');
+	expect(new URL(call.args.url).pathname).toBe(`/tasks/${taskId}`);
+	expect(call.args.title).toBeTruthy();
 });
 
 const TAB_NEW_WORK = { id: 'seed-tab-home', path: '/', kind: 'home', title: 'New work', resourceId: null, status: null, lastActiveAt: 1 };

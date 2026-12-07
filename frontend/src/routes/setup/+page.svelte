@@ -4,7 +4,7 @@
 	import { goto } from '$app/navigation';
 	import { page } from '$app/stores';
 	import { setup } from '$lib/api';
-	import { openExternal } from '$lib/utils';
+	import { copyText, openExternal } from '$lib/utils';
 	import DirectoryPicker from '$lib/components/DirectoryPicker.svelte';
 	import HostSshAccess from '$lib/components/HostSshAccess.svelte';
 	import type { AcpAgentCatalogEntry, DockerStatus, ProjectEnvironmentSuggestion } from '$lib/api';
@@ -127,7 +127,7 @@
 
 	async function copyLoginCommand(command: string) {
 		try {
-			await navigator.clipboard.writeText(command);
+			await copyText(command);
 		} catch {
 			// The command remains visible and selectable if clipboard
 			// permissions are unavailable.

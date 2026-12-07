@@ -26,6 +26,15 @@ export function formatCost(usd: number): string {
 	return `$${usd.toFixed(2)}`;
 }
 
+export async function copyText(text: string): Promise<void> {
+	try {
+		await navigator.clipboard.writeText(text);
+	} catch (error) {
+		if (!isTauri()) throw error;
+		await invoke('copy_text', { text });
+	}
+}
+
 /** Open a URL in the user's browser, never on the machine hosting the API. */
 export async function openExternal(url: string): Promise<void> {
 	const target = new URL(url);

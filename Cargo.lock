@@ -8270,6 +8270,7 @@ dependencies = [
  "libc",
  "open",
  "percent-encoding",
+ "png 0.17.16",
  "reqwest 0.12.28",
  "ring",
  "serde",
@@ -8286,6 +8287,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "uuid",
+ "webkit2gtk",
  "xpressclaw-core",
  "zeroize",
 ]

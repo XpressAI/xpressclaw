@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { confirmAction } from '$lib/userDialogs';
 	import { onMount, tick } from 'svelte';
 	import {
 		ApiError,
@@ -288,7 +289,7 @@
 
 	async function clearAttention(item: DashboardAttentionItem) {
 		if (clearingAttentionId !== null) return;
-		if (item.work_kind === 'task' && !window.confirm(`Cancel “${item.target_title}”?`)) return;
+		if (item.work_kind === 'task' && !(await confirmAction(`Cancel “${item.target_title}”?`))) return;
 		clearingAttentionId = item.id;
 		error = '';
 		try {

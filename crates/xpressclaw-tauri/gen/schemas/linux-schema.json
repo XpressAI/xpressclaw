@@ -1983,10 +1983,10 @@
           "markdownDescription": "Allows the bundled local XpressClaw frontend to use all Desktop commands."
         },
         {
-          "description": "Allows one explicitly selected remote XpressClaw origin to manage its instance profile, control its own window, open browser links, and save files from the selected instance.",
+          "description": "Allows the selected XpressClaw profile to authenticate, control workspace windows, open browser links, copy text, confirm clipboard image paste, and save instance files.",
           "type": "string",
           "const": "desktop-profile-commands",
-          "markdownDescription": "Allows one explicitly selected remote XpressClaw origin to manage its instance profile, control its own window, open browser links, and save files from the selected instance."
+          "markdownDescription": "Allows the selected XpressClaw profile to authenticate, control workspace windows, open browser links, copy text, confirm clipboard image paste, and save instance files."
         },
         {
           "description": "No features are enabled by default, as we believe\nthe clipboard can be inherently dangerous and it is \napplication specific if read and/or write access is needed.\n\nClipboard interaction needs to be explicitly enabled.\n",

@@ -1,4 +1,5 @@
 <script lang="ts">
+	import DictationError from '$lib/components/DictationError.svelte';
 	import DictationButton from '$lib/components/DictationButton.svelte';
 	import { onDestroy, onMount } from 'svelte';
 	import { goto } from '$app/navigation';
@@ -15,6 +16,7 @@
 
 	const messageDraftScope = 'new-work';
 	const reportPaneRetainState = useReportPaneRetainState();
+	let dictationError = $state('');
 	let status_text = $state('Connecting to server...');
 	let loading = $state(true);
 	let retries = 0;
@@ -620,11 +622,12 @@
 								></textarea>
 							{/if}
 
+							<DictationError bind:message={dictationError} />
 							<ImageAttachmentPreviews attachments={imagePreviews} onremove={(index) => (imageAttachments = imageAttachments.filter((_, itemIndex) => itemIndex !== index))} />
 
 							<div class="flex min-h-10 items-center gap-2 px-3 pb-2">
 								{#if composerMode === 'agent' || workflowGoalInput}
-									{#key composerMode + selectedWorkflow}<DictationButton disabled={sending} ontranscript={(text) => {
+									{#key composerMode + selectedWorkflow}<DictationButton bind:error={dictationError} disabled={sending} ontranscript={(text) => {
 										const draft = message.trimEnd() ? `${message.trimEnd()} ${text}` : text;
 										if (composerMode === 'workflow' && workflowGoalInput) setWorkflowInputValue('goal', workflowGoalInput, draft);
 										else message = draft;

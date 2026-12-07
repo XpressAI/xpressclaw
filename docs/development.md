@@ -150,6 +150,25 @@ Work timing is phase-specific. `response_queued_at` anchors queue wait and
 and `started_at` fields remain available for compatibility but must not be used
 as current-turn response-latency anchors when the explicit fields are present.
 
+## Desktop feature permissions
+
+The main window and secondary workspace windows use the selected instance origin. New workspace windows inherit the main window configuration, including HTML drag-and-drop. The frontend uses profile-scoped commands for operations on the Desktop machine.
+
+| Feature | Desktop implementation |
+| --- | --- |
+| Dictation | WebKitGTK handles audio-only requests with a native consent dialog. WKWebView uses the signed macOS app's audio-input entitlement and microphone usage description. WebView2 uses the Windows microphone permission flow. Capture requires a secure context. |
+| Read aloud | A user click starts Web Audio playback through the system output device. |
+| Clipboard | Copy and paste use the WebView’s clipboard gesture first. Desktop can write text or read a bounded PNG when the WebView cannot complete the operation. A remote profile also needs confirmation for either native fallback. |
+| Action confirmations and alerts | Destructive actions await the result of a window-parented Desktop dialog. Cancel, closing the dialog, or a rejected request cancels the action. |
+| File selection and drag-and-drop | File inputs use the WebView's file chooser. Workspace and board drag events use HTML drag-and-drop in both window types. |
+| Download and browser links | A profile-checked download streams to a file selected in a native Save dialog. HTTP(S) browser links go through the profile-checked system opener. |
+| Workspace and window controls | Desktop creates secondary windows only for workspace URLs on the verified instance. Titlebar actions target the calling window. |
+| Embedded content | Preview frames have sandbox and Permissions Policy attributes. The instance document permits its own microphone access and disables camera and display capture. |
+| Profile login and credentials | The native profile commands check the selected origin and instance identity. The local login flow installs a WebView session using OS credential storage. |
+| Live updates, terminal, and workspace persistence | SSE, WebSockets, and web storage use the instance origin. PWA service worker registration is browser-only. |
+
+After building the Desktop crate, run `node --test scripts/tests/desktop-bridge.test.mjs` with the frontend dependencies installed to check frontend IPC names against the registered handlers and generated profile ACLs. Linux CI runs `scripts/tests/desktop-permissions.py` with both local and remote profiles. It uses real WebKitGTK windows, X11 file and clipboard interactions, a virtual microphone and output device, and a loopback speech provider. The macOS release check inspects the bundled usage description and the signed executable's entitlement.
+
 ## Responsive workspace layout
 
 Workspace panes use the measured workspace width to decide how many panes fit.

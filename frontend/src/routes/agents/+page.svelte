@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { showMessage } from '$lib/userDialogs';
 	import { onMount, onDestroy } from 'svelte';
 	import { goto } from '$app/navigation';
 	import { agents } from '$lib/api';
@@ -60,7 +61,7 @@
 		if (action === 'open-new-window') {
 			void openWorkspaceWindow(projectPath(agent.id), agent.title || agent.name).catch((error) => {
 				console.error('failed to open agent window', error);
-				window.alert(error instanceof Error ? error.message : 'Could not open the window.');
+				void showMessage(error instanceof Error ? error.message : 'Could not open the window.');
 			});
 			return;
 		}

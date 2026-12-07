@@ -122,7 +122,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev \
-            librsvg2-dev patchelf cmake
+            librsvg2-dev patchelf cmake rpm
 
       # macOS: install certificate for signing
       - name: Install Apple certificate
@@ -170,7 +170,7 @@ jobs:
           APPLE_API_KEY: ${{ secrets.APPLE_API_KEY_ID }}
         run: bash build.sh --skip-test --skip-docker --skip-check --target=${{ matrix.target }}
 
-      - name: Verify macOS app icon bundle
+      - name: Verify macOS app resources and microphone entitlement
         if: runner.os == 'macOS'
         run: >-
           python3 scripts/verify-app-icon.py
@@ -187,6 +187,20 @@ jobs:
         env:
           TAURI_BUNDLES: "deb,rpm"
         run: bash build.sh --skip-test --skip-docker --skip-check --target=${{ matrix.target }}
+
+      - name: Verify Linux desktop runtime dependencies in the packages
+        if: runner.os == 'Linux'
+        shell: bash
+        working-directory: target/${{ matrix.target }}/release/bundle
+        run: |
+          deb_depends=$(dpkg-deb -f deb/*.deb Depends | tr ',' '\n' | sed 's/^ *//')
+          rpm_requires=$(rpm -qp --requires rpm/*.rpm)
+          for package in xdg-utils gstreamer1.0-plugins-base gstreamer1.0-plugins-good gstreamer1.0-plugins-bad; do
+            grep -Fx "$package" <<< "$deb_depends"
+          done
+          for package in xdg-utils gstreamer1-plugins-base gstreamer1-plugins-good gstreamer1-plugins-bad-free; do
+            grep -Fx "$package" <<< "$rpm_requires"
+          done
 
       - name: Sign standalone CLI
         if: runner.os == 'macOS'

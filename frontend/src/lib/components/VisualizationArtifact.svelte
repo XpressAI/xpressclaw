@@ -200,6 +200,7 @@
 					bind:this={frame}
 					src={blobUrl}
 					title={title}
+					allow="microphone 'none'; camera 'none'; display-capture 'none'"
 					sandbox="allow-scripts"
 					referrerpolicy="no-referrer"
 					class="min-h-0 w-full border-0 bg-transparent {expanded ? 'flex-1' : 'shrink-0'}"

@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { confirmAction } from '$lib/userDialogs';
 	import { onDestroy, onMount } from 'svelte';
 	import { goto } from '$app/navigation';
 	import { workspaces, environments } from '$lib/api';
@@ -110,11 +111,15 @@
 		showTree = requested.showTree;
 		if (requested.container || containerTarget) {
 			if (JSON.stringify(requested.container) === JSON.stringify(containerTarget)) return;
-			if ((dirty || containerDirty) && !window.confirm('Discard the unsaved changes in the current file?')) {
-				showTree = previousShowTree;
-				syncedRoute = previousRoute;
-				await goto(previousRoute, { replaceState: true, keepFocus: true, noScroll: true });
-				return;
+			if (dirty || containerDirty) {
+				const discard = await confirmAction('Discard the unsaved changes in the current file?');
+				if (route !== requestedRoute) return;
+				if (!discard) {
+					showTree = previousShowTree;
+					syncedRoute = previousRoute;
+					await goto(previousRoute, { replaceState: true, keepFocus: true, noScroll: true });
+					return;
+				}
 			}
 			fileOpenSequence += 1;
 			editorValue = selectedFile?.content ?? '';
@@ -148,7 +153,7 @@
 
 		const result = requested.path
 			? await openFile(requested.path, false, false)
-			: clearFileSelection();
+			: await clearFileSelection();
 		if (result === 'opened' || result === 'stale' || route !== requestedRoute) return;
 
 		showTree = previousShowTree;
@@ -157,10 +162,11 @@
 		await goto(restoredRoute, { replaceState: true, keepFocus: true, noScroll: true });
 	}
 
-	function clearFileSelection(): FileOpenResult {
-		fileOpenSequence += 1;
+	async function clearFileSelection(): Promise<FileOpenResult> {
+		const requestSequence = ++fileOpenSequence;
 		loadingFile = false;
-		if (dirty && !window.confirm('Discard the unsaved changes in the current file?')) return 'cancelled';
+		if (dirty && !(await confirmAction('Discard the unsaved changes in the current file?'))) return 'cancelled';
+		if (requestSequence !== fileOpenSequence) return 'stale';
 		selectedPath = '';
 		selectedFile = null;
 		editorValue = '';
@@ -223,9 +229,13 @@
 
 	async function openFile(path: string, force = false, navigate = true): Promise<FileOpenResult> {
 		const requestSequence = ++fileOpenSequence;
-		if (!force && dirty && !window.confirm('Discard the unsaved changes in the current file?')) {
-			loadingFile = false;
-			return 'cancelled';
+		if (!force && dirty) {
+			const discard = await confirmAction('Discard the unsaved changes in the current file?');
+			if (requestSequence !== fileOpenSequence) return 'stale';
+			if (!discard) {
+				loadingFile = false;
+				return 'cancelled';
+			}
 		}
 		loadingFile = true;
 		error = '';
@@ -337,7 +347,7 @@
 	function downloadUrl(path: string): string {
 		return environments.downloadUrl(agentId, `${status?.container_root ?? '/workspace'}/${path}`);
 	}
-	function changeSource(event: Event) {
+	async function changeSource(event: Event) {
 		const select = event.currentTarget as HTMLSelectElement;
 		if (select.value === source) return;
 		if (containerTarget && select.value === 'workspace') {
@@ -345,14 +355,18 @@
 			void goto(`/agents/${encodeURIComponent(agentId)}?tab=files`);
 			return;
 		}
-		if ((source === 'workspace' ? dirty : containerDirty)
-			&& !window.confirm('Discard the unsaved changes in the current file?')) {
-			select.value = source;
-			return;
+		const next = select.value as typeof source;
+		if (source === 'workspace' ? dirty : containerDirty) {
+			const previous = source;
+			const previousRoute = route;
+			select.value = previous;
+			if (!(await confirmAction('Discard the unsaved changes in the current file?'))
+				|| previous !== source || previousRoute !== route) return;
 		}
 		if (source === 'workspace') editorValue = selectedFile?.content ?? '';
 		containerDirty = false;
-		source = select.value as typeof source;
+		source = next;
+		select.value = next;
 	}
 </script>
 

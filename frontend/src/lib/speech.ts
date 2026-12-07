@@ -14,7 +14,7 @@ export function loadSpeechSettings(): Promise<void> {
 
 export async function transcribeAudio(audio: Blob, signal: AbortSignal): Promise<string> {
 	const file = new FormData();
-	const extension = audio.type.includes('mp4') ? 'mp4' : audio.type.includes('ogg') ? 'ogg' : 'webm';
+	const extension = audio.type === 'audio/wav' ? 'wav' : audio.type.includes('mp4') ? 'mp4' : audio.type.includes('ogg') ? 'ogg' : 'webm';
 	file.append('file', audio, `recording.${extension}`);
 	const result = await request<{ text: string }>('/api/speech/transcriptions', {
 		method: 'POST', body: file, signal
