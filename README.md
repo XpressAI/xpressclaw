@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="https://github.com/XpressAI/xpressclaw/blob/7a455d7bf77caf6dafdead4d37c79c7e3f6be809/docs/assets/xpressclaw-banner.jpeg" alt="xpressclaw" width="600">
+  <img src="docs/assets/xpressclaw-banner.jpeg" alt="xpressclaw" width="600">
 </p>
 
 <h3 align="center">Distributed, Multiplayer Control Plane for Native Agent Work</h3>
@@ -23,12 +23,25 @@ Run Codex, Claude Code, DeepSeek Harness, OpenCode, and other native harnesses a
 
 ---
 
-Download the macOS, Windows, or Linux Desktop installer from
-[Releases](https://github.com/XpressAI/xpressclaw/releases), launch it, and add
-the repository you want an Agent to work in. Desktop creates and starts your
-default local XpressClaw instance automatically—there is no `init` step.
+Install XpressClaw Desktop for macOS, Windows, or Linux, then open the app and
+choose the repository you want an Agent to work in. Desktop starts your local
+instance and pulls the matching runner image when needed.
 
-The matching runner image is pulled automatically.
+[Download the latest stable release](https://github.com/XpressAI/xpressclaw/releases/latest) ·
+[What’s new in 0.6.0](docs/releases/0.6.0.md)
+
+## Work in Canvas
+
+Choose **Canvas** in the sidebar to follow work across Agents. In this example,
+the lead Agent splits a request for offline sync into linked tasks for a mobile
+team. During review, opening `SyncWorker.kt` from a task’s changed files puts
+the retry code beside the Agent’s explanation.
+
+![Canvas shows an offline-sync task branching into delegated tasks, then opens SyncWorker.kt beside the retry task.](docs/assets/spatial-canvas.gif)
+
+Click a Project name at the top to focus on its windows. Use **Fit** to bring
+them into view, or drag a window by its title bar to arrange your workspace.
+[Canvas guide](docs/canvas-workspace.md)
 
 ## Why xpressclaw?
 
@@ -52,6 +65,14 @@ Conversation turns, items needing input, canonical tool calls, context usage,
 and attributed Git line changes across every Project. One durable live feed
 replays missed responses and status changes after reconnecting, with direct
 links back to the relevant work. See the [Control center guide](docs/control-center.md).
+
+### Task dependencies
+
+Open **Tasks → Graph** and click a task to trace its prerequisites and the work
+that depends on it. Amber arrows mark unfinished prerequisites, green arrows
+mark completed ones, and dashed violet arrows connect delegated subtasks.
+Choose **Isolate chain** to focus on the selected task and its dependencies.
+[Task planning guide](docs/task-planning.md#dependency-graph)
 
 ### Project Conversations
 
@@ -91,6 +112,10 @@ tool activity, and results. Schedule recurring work with cron expressions.
 Workflows coordinate different Agents—for example, one using Codex to
 implement and another using Claude to review in a loop—and can report every
 step back to the Conversation that started the run.
+
+The bottom status bar shows available harness quota. Scheduled tasks and
+workflows can wait for a quota reset when the remaining allowance falls below
+the minimum you set. [Quota-aware automations](docs/control-center.md#quota-aware-automations-quota_gate)
 
 ### Multiple ACP Harnesses
 
@@ -147,8 +172,8 @@ repository and are read by the selected harness.
 
 #### Desktop (recommended)
 
-The official [Releases](https://github.com/XpressAI/xpressclaw/releases) page
-publishes these Desktop installers:
+Choose the installer for your platform from the
+[latest stable release](https://github.com/XpressAI/xpressclaw/releases/latest).
 
 - macOS: signed and notarized `.dmg` files for Apple Silicon and Intel;
 - Windows: `.exe` and `.msi` installers for x64; and
@@ -161,8 +186,7 @@ The Desktop installer does not install a separate `xpressclaw` command on
 
 #### CLI/server (macOS and Linux)
 
-Beginning with the first stable `0.3.0` release, install the standalone
-CLI/server with:
+Run the installer in a terminal.
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/XpressAI/xpressclaw/main/install.sh | sh
