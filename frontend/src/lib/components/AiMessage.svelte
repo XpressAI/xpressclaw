@@ -59,6 +59,23 @@
 	let fromUser = $derived(role === 'user');
 	let isSystem = $derived(role === 'system');
 	let contentBlocks = $derived(splitMessageVisualizations(content, role, visualizations));
+	let renderedBlocks = $derived(contentBlocks.map((block) =>
+		block.kind === 'text'
+			? {
+				...block,
+				html: renderContent(block.content, {
+					openLinksInNewWindow,
+					renderStructuredAgentMarkup: role === 'assistant',
+					downloadAgentId: role === 'assistant' ? downloadAgentId : undefined,
+				}),
+			}
+			: block
+	));
+	let readAloudText = $derived(
+		role === 'assistant'
+			? contentBlocks.filter((block) => block.kind === 'text').map((block) => block.content).join('\n\n')
+			: ''
+	);
 	let hasWideVisualization = $derived(contentBlocks.some((block) => block.kind === 'visualization' && block.mode === 'wide'));
 
 	function watchSelection(node: HTMLElement) {
@@ -129,7 +146,7 @@
 			<span class="font-medium {isSystem ? 'text-muted-foreground' : 'text-foreground'}">{sender}</span>
 			{#if badge}<span class="ai-status-pill h-5 bg-accent px-1.5 text-[9px] font-semibold uppercase tracking-wide text-accent-foreground">{badge}</span>{/if}
 			<span>{timestampLabel}</span>
-			{#if role === 'assistant'}<ReadAloud content={contentBlocks.filter((block) => block.kind === 'text').map((block) => block.content).join('\n\n')} />{/if}
+			{#if role === 'assistant'}<ReadAloud content={readAloudText} />{/if}
 			{#if ondelete}
 				<button
 					type="button"
@@ -148,11 +165,10 @@
 				fromUser ? 'rounded-tr-[4px] bg-primary text-primary-foreground shadow-sm' :
 				'rounded-tl-[4px] bg-card pr-10 text-card-foreground shadow-[var(--shadow-card)]'}"
 		>
-			{#each contentBlocks as block, index (`${block.kind}:${index}`)}
+			{#each renderedBlocks as block, index (`${block.kind}:${index}`)}
 				{#if block.kind === 'text'}
-					{@const html = renderContent(block.content, { openLinksInNewWindow, renderStructuredAgentMarkup: role === 'assistant', downloadAgentId: role === 'assistant' ? downloadAgentId : undefined })}
-					<div use:mermaidDiagrams={html} class="prose-chat max-w-none break-words {fromUser ? 'prose-chat-user' : ''}">
-						{@html html}
+					<div use:mermaidDiagrams={block.html} class="prose-chat max-w-none break-words {fromUser ? 'prose-chat-user' : ''}">
+						{@html block.html}
 					</div>
 				{:else}
 					<VisualizationArtifact

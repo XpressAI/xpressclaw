@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use rusqlite::OptionalExtension;
@@ -12,8 +13,8 @@ use crate::projects::ensure_project_accepts_work;
 use crate::tasks::attachments::DecodedImageAttachment;
 use crate::tasks::queue::{QueueItem, TaskQueue};
 use crate::visualizations::{
-    store_task_message_visualizations, MessageVisualization, PreparedVisualization,
-    VisualizationManager,
+    list_for_task_messages, store_task_message_visualizations, MessageVisualization,
+    PreparedVisualization,
 };
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -37,6 +38,15 @@ pub struct TaskMessage {
     pub attachments: Vec<TaskMessageAttachment>,
     #[serde(default)]
     pub visualizations: Vec<MessageVisualization>,
+}
+
+/// Paginated slice of a task's durable chat messages in chronological (`id ASC`) order.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TaskMessagePage {
+    pub messages: Vec<TaskMessage>,
+    pub has_more_before: bool,
+    pub has_more_after: bool,
+    pub total: i64,
 }
 
 #[derive(Debug, Clone)]
@@ -465,49 +475,159 @@ impl TaskConversation {
         let pivot = after_id.unwrap_or(0);
         let conn = self.db.conn();
         let mut stmt = conn.prepare(
-            "SELECT * FROM task_messages WHERE task_id = ?1 AND id > ?2 ORDER BY id ASC",
+            "SELECT id, task_id, agent_id, role, content, timestamp
+             FROM task_messages WHERE task_id = ?1 AND id > ?2 ORDER BY id ASC",
         )?;
 
         let mut messages: Vec<TaskMessage> = stmt
-            .query_map(rusqlite::params![task_id, pivot], |row| {
-                Ok(TaskMessage {
-                    id: row.get("id")?,
-                    task_id: row.get("task_id")?,
-                    agent_id: row.get("agent_id")?,
-                    role: row.get("role")?,
-                    content: row.get("content")?,
-                    timestamp: row.get("timestamp")?,
-                    attachments: Vec::new(),
-                    visualizations: Vec::new(),
-                })
-            })?
+            .query_map(rusqlite::params![task_id, pivot], row_to_task_message)?
             .collect::<std::result::Result<_, _>>()?;
         drop(stmt);
 
-        let mut attachment_stmt = conn.prepare(
-            "SELECT id, name, mime_type, size
-             FROM task_message_attachments WHERE message_id = ?1 ORDER BY created_at, id",
-        )?;
-        for message in &mut messages {
-            message.attachments = attachment_stmt
-                .query_map([message.id], |row| {
-                    Ok(TaskMessageAttachment {
-                        id: row.get(0)?,
-                        name: row.get(1)?,
-                        mime_type: row.get(2)?,
-                        size: row.get::<_, i64>(3)? as usize,
-                    })
-                })?
-                .collect::<std::result::Result<_, _>>()?;
+        Self::hydrate_messages_in_conn(&conn, &mut messages)?;
+        Ok(messages)
+    }
+
+    /// Return one bounded page of task messages in chronological (`id ASC`) order.
+    ///
+    /// - Neither `after_id` nor `before_id`: newest `limit` messages (`has_more_before` when older exist).
+    /// - `before_id`: newest `limit` messages strictly older than `before_id`.
+    /// - `after_id`: oldest `limit` messages strictly newer than `after_id`.
+    pub fn get_messages_page(
+        &self,
+        task_id: &str,
+        after_id: Option<i64>,
+        before_id: Option<i64>,
+        limit: i64,
+    ) -> Result<TaskMessagePage> {
+        if after_id.is_some() && before_id.is_some() {
+            return Err(Error::Task(
+                "task messages accept either 'after_id' or 'before_id', not both".to_string(),
+            ));
         }
-        drop(attachment_stmt);
-        drop(conn);
-        let visualization_manager = VisualizationManager::new(self.db.clone());
-        for message in &mut messages {
-            message.visualizations = visualization_manager.list_for_task_message(message.id)?;
+        let limit = limit.max(1);
+        let fetch_limit = limit.saturating_add(1);
+        let conn = self.db.conn();
+        let total: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM task_messages WHERE task_id = ?1",
+            [task_id],
+            |row| row.get(0),
+        )?;
+
+        let (sql, pivot, descending) = if let Some(after) = after_id {
+            (
+                "SELECT id, task_id, agent_id, role, content, timestamp
+                 FROM task_messages WHERE task_id = ?1 AND id > ?2
+                 ORDER BY id ASC LIMIT ?3",
+                after,
+                false,
+            )
+        } else if let Some(before) = before_id {
+            (
+                "SELECT id, task_id, agent_id, role, content, timestamp
+                 FROM task_messages WHERE task_id = ?1 AND id < ?2
+                 ORDER BY id DESC LIMIT ?3",
+                before,
+                true,
+            )
+        } else {
+            (
+                "SELECT id, task_id, agent_id, role, content, timestamp
+                 FROM task_messages WHERE task_id = ?1 AND id > ?2
+                 ORDER BY id DESC LIMIT ?3",
+                -1,
+                true,
+            )
+        };
+
+        let mut stmt = conn.prepare(sql)?;
+        let mut messages: Vec<TaskMessage> = stmt
+            .query_map(
+                rusqlite::params![task_id, pivot, fetch_limit],
+                row_to_task_message,
+            )?
+            .collect::<std::result::Result<_, _>>()?;
+        drop(stmt);
+
+        let has_more = messages.len() > limit as usize;
+        if has_more {
+            messages.truncate(limit as usize);
+        }
+        if descending {
+            messages.reverse();
         }
 
-        Ok(messages)
+        Self::hydrate_messages_in_conn(&conn, &mut messages)?;
+
+        Ok(TaskMessagePage {
+            messages,
+            has_more_before: descending && has_more,
+            has_more_after: !descending && has_more,
+            total,
+        })
+    }
+
+    pub fn latest_assistant_content(&self, task_id: &str) -> Result<Option<String>> {
+        let conn = self.db.conn();
+        conn.query_row(
+            "SELECT content FROM task_messages
+             WHERE task_id = ?1 AND role = 'assistant'
+             ORDER BY id DESC LIMIT 1",
+            [task_id],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(Error::from)
+    }
+
+    fn hydrate_messages_in_conn(
+        conn: &rusqlite::Connection,
+        messages: &mut [TaskMessage],
+    ) -> Result<()> {
+        if messages.is_empty() {
+            return Ok(());
+        }
+        let message_ids: Vec<i64> = messages.iter().map(|message| message.id).collect();
+        let mut attachments_by_message: HashMap<i64, Vec<TaskMessageAttachment>> = HashMap::new();
+        for chunk in message_ids.chunks(500) {
+            let placeholders = std::iter::repeat_n("?", chunk.len())
+                .collect::<Vec<_>>()
+                .join(", ");
+            let sql = format!(
+                "SELECT message_id, id, name, mime_type, size
+                 FROM task_message_attachments
+                 WHERE message_id IN ({placeholders})
+                 ORDER BY message_id, created_at, id"
+            );
+            let mut stmt = conn.prepare(&sql)?;
+            let rows = stmt.query_map(rusqlite::params_from_iter(chunk.iter()), |row| {
+                let message_id: i64 = row.get(0)?;
+                let attachment = TaskMessageAttachment {
+                    id: row.get(1)?,
+                    name: row.get(2)?,
+                    mime_type: row.get(3)?,
+                    size: row.get::<_, i64>(4)? as usize,
+                };
+                Ok((message_id, attachment))
+            })?;
+            for row in rows {
+                let (message_id, attachment) = row?;
+                attachments_by_message
+                    .entry(message_id)
+                    .or_default()
+                    .push(attachment);
+            }
+        }
+        let mut visualizations_by_message = list_for_task_messages(conn, &message_ids)?;
+        for message in messages.iter_mut() {
+            if let Some(attachments) = attachments_by_message.remove(&message.id) {
+                message.attachments = attachments;
+            }
+            if let Some(visualizations) = visualizations_by_message.remove(&message.id) {
+                message.visualizations = visualizations;
+            }
+        }
+        Ok(())
     }
 
     /// Load user text and binary images that arrived after the previous turn began.
@@ -620,6 +740,19 @@ impl TaskConversation {
             data: row.get(2)?,
         }))
     }
+}
+
+fn row_to_task_message(row: &rusqlite::Row<'_>) -> rusqlite::Result<TaskMessage> {
+    Ok(TaskMessage {
+        id: row.get(0)?,
+        task_id: row.get(1)?,
+        agent_id: row.get(2)?,
+        role: row.get(3)?,
+        content: row.get(4)?,
+        timestamp: row.get(5)?,
+        attachments: Vec::new(),
+        visualizations: Vec::new(),
+    })
 }
 
 #[cfg(test)]
@@ -885,5 +1018,133 @@ mod tests {
             .get_messages(&task_id)
             .unwrap()
             .is_empty());
+    }
+
+    #[test]
+    fn paginates_messages_with_cursors_and_scoped_attachments_and_visualizations() {
+        let db = Arc::new(Database::open_memory().unwrap());
+        let task = TaskBoard::new(db.clone())
+            .create(&CreateTask {
+                title: "Long training run".to_string(),
+                ..Default::default()
+            })
+            .unwrap();
+        let conversation = TaskConversation::new(db.clone());
+        let mut created_ids = Vec::new();
+        for index in 0..7 {
+            let role = if index % 2 == 0 { "user" } else { "assistant" };
+            let attachments = if index == 1 || index == 5 {
+                vec![DecodedImageAttachment {
+                    name: format!("chart-{index}.png"),
+                    mime_type: "image/png".to_string(),
+                    data: format!("png-bytes-{index}").into_bytes(),
+                }]
+            } else {
+                Vec::new()
+            };
+            let msg = conversation
+                .add_message_with_attachments(
+                    &task.id,
+                    role,
+                    &format!("Message {index}"),
+                    &attachments,
+                )
+                .unwrap();
+            if index == 2 || index == 6 {
+                let html = format!("<div>viz-{index}</div>");
+                let digest = "0".repeat(64);
+                db.with_conn(|conn| {
+                    conn.execute(
+                        "INSERT INTO message_visualizations
+                         (id, task_message_id, reference_index, title, display_mode,
+                          status, content, content_sha256, size, retrieval_token)
+                         VALUES (?1, ?2, 0, ?3, 'normal', 'ready', ?4, ?5, ?6, ?7)",
+                        rusqlite::params![
+                            format!("viz-{index}"),
+                            msg.id,
+                            format!("Chart {index}"),
+                            html,
+                            digest,
+                            html.len() as i64,
+                            format!("token-{index}"),
+                        ],
+                    )
+                })
+                .unwrap();
+            }
+            created_ids.push(msg.id);
+        }
+
+        // Latest page (newest 3 messages in chronological ASC order).
+        let latest = conversation
+            .get_messages_page(&task.id, None, None, 3)
+            .unwrap();
+        assert_eq!(latest.total, 7);
+        assert!(latest.has_more_before);
+        assert!(!latest.has_more_after);
+        assert_eq!(
+            latest.messages.iter().map(|m| m.id).collect::<Vec<_>>(),
+            created_ids[4..7]
+        );
+        assert!(latest.messages[0].attachments.is_empty());
+        assert_eq!(latest.messages[1].attachments.len(), 1);
+        assert_eq!(latest.messages[1].attachments[0].name, "chart-5.png");
+        assert!(latest.messages[1].visualizations.is_empty());
+        assert_eq!(latest.messages[2].visualizations.len(), 1);
+        assert_eq!(latest.messages[2].visualizations[0].title, "Chart 6");
+
+        // Page backwards before the oldest item of the latest page.
+        let middle = conversation
+            .get_messages_page(&task.id, None, Some(latest.messages[0].id), 3)
+            .unwrap();
+        assert_eq!(middle.total, 7);
+        assert!(middle.has_more_before);
+        assert!(!middle.has_more_after);
+        assert_eq!(
+            middle.messages.iter().map(|m| m.id).collect::<Vec<_>>(),
+            created_ids[1..4]
+        );
+        assert_eq!(middle.messages[0].attachments.len(), 1);
+        assert_eq!(middle.messages[0].attachments[0].name, "chart-1.png");
+        assert_eq!(middle.messages[1].visualizations.len(), 1);
+        assert_eq!(middle.messages[1].visualizations[0].title, "Chart 2");
+
+        // Final oldest page.
+        let oldest = conversation
+            .get_messages_page(&task.id, None, Some(middle.messages[0].id), 3)
+            .unwrap();
+        assert_eq!(oldest.total, 7);
+        assert!(!oldest.has_more_before);
+        assert!(!oldest.has_more_after);
+        assert_eq!(
+            oldest.messages.iter().map(|m| m.id).collect::<Vec<_>>(),
+            created_ids[0..1]
+        );
+
+        // Forward pagination with after_id.
+        let forward = conversation
+            .get_messages_page(&task.id, Some(created_ids[2]), None, 2)
+            .unwrap();
+        assert_eq!(forward.total, 7);
+        assert!(!forward.has_more_before);
+        assert!(forward.has_more_after);
+        assert_eq!(
+            forward.messages.iter().map(|m| m.id).collect::<Vec<_>>(),
+            created_ids[3..5]
+        );
+
+        // Reject combining after_id and before_id.
+        assert!(conversation
+            .get_messages_page(&task.id, Some(created_ids[1]), Some(created_ids[5]), 3)
+            .is_err());
+
+        // Latest assistant content helper returns the newest assistant message only.
+        assert_eq!(
+            conversation
+                .latest_assistant_content(&task.id)
+                .unwrap()
+                .as_deref(),
+            Some("Message 5")
+        );
     }
 }

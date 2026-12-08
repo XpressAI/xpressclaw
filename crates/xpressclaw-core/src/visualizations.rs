@@ -586,6 +586,49 @@ fn row_to_message_visualization(row: &rusqlite::Row<'_>) -> rusqlite::Result<Mes
     })
 }
 
+pub(crate) fn list_for_task_messages(
+    connection: &rusqlite::Connection,
+    message_ids: &[i64],
+) -> Result<std::collections::HashMap<i64, Vec<MessageVisualization>>> {
+    let mut grouped: std::collections::HashMap<i64, Vec<MessageVisualization>> =
+        std::collections::HashMap::new();
+    if message_ids.is_empty() {
+        return Ok(grouped);
+    }
+    for chunk in message_ids.chunks(500) {
+        let placeholders = std::iter::repeat_n("?", chunk.len())
+            .collect::<Vec<_>>()
+            .join(", ");
+        let sql = format!(
+            "SELECT task_message_id, id, reference_index, title, display_mode, status,
+                    error_code, size, retrieval_token
+             FROM message_visualizations
+             WHERE task_message_id IS NOT NULL AND task_message_id IN ({placeholders})
+             ORDER BY task_message_id, reference_index"
+        );
+        let mut statement = connection.prepare(&sql)?;
+        let rows = statement.query_map(rusqlite::params_from_iter(chunk.iter()), |row| {
+            let message_id: i64 = row.get(0)?;
+            let visualization = MessageVisualization {
+                id: row.get(1)?,
+                reference_index: row.get(2)?,
+                title: row.get(3)?,
+                mode: row.get(4)?,
+                status: row.get(5)?,
+                error_code: row.get(6)?,
+                size: row.get::<_, Option<i64>>(7)?.map(|size| size as usize),
+                retrieval_token: row.get(8)?,
+            };
+            Ok((message_id, visualization))
+        })?;
+        for row in rows {
+            let (message_id, visualization) = row?;
+            grouped.entry(message_id).or_default().push(visualization);
+        }
+    }
+    Ok(grouped)
+}
+
 pub struct VisualizationManager {
     db: Arc<Database>,
 }

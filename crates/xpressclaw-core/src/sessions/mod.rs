@@ -623,57 +623,110 @@ impl SessionManager {
         event_limit: i64,
         attempt_limit: i64,
     ) -> Result<TaskActivity> {
+        self.task_activity_inner(task_id, after, before, event_limit, attempt_limit, false)
+    }
+
+    /// Slimmed task activity feed for the UI HTTP endpoint: avoids transferring
+    /// unused attempt prompts, non-latest attempt results, omitted catalog event
+    /// payloads, and multi-megabyte raw tool outputs while keeping transcript
+    /// rows, diffs, usage, and elicitations intact.
+    pub fn task_activity_feed(
+        &self,
+        task_id: &str,
+        after: Option<i64>,
+        before: Option<i64>,
+        event_limit: i64,
+        attempt_limit: i64,
+    ) -> Result<TaskActivity> {
+        self.task_activity_inner(task_id, after, before, event_limit, attempt_limit, true)
+    }
+
+    fn task_activity_inner(
+        &self,
+        task_id: &str,
+        after: Option<i64>,
+        before: Option<i64>,
+        event_limit: i64,
+        attempt_limit: i64,
+        slim_feed: bool,
+    ) -> Result<TaskActivity> {
         if after.is_some() && before.is_some() {
             return Err(Error::Task(
                 "task activity accepts either 'after' or 'before', not both".to_string(),
             ));
         }
         self.db.with_conn(|conn| {
-            let mut attempt_stmt = conn.prepare(
+            // Select matching rowids via the covering (task_id, created_at DESC)
+            // index first so SQLite never reads prompt/result overflow pages for
+            // older attempts outside the requested window.
+            let attempt_sql = if slim_feed {
+                "WITH recent_attempts AS (
+                     SELECT rowid, ROW_NUMBER() OVER (ORDER BY created_at DESC, rowid DESC) AS rn
+                     FROM work_attempts
+                     WHERE task_id = ?1
+                     ORDER BY created_at DESC, rowid DESC
+                     LIMIT ?2
+                 )
+                 SELECT a.id, a.session_id, a.task_id, a.queue_id, a.kind, a.runner, a.status,
+                        '' AS prompt, a.native_session_id, a.container_id,
+                        CASE WHEN r.rn = 1 AND a.status = 'completed' THEN a.result ELSE NULL END AS result,
+                        a.error_message, a.created_at, a.started_at, a.completed_at,
+                        a.context_used, a.context_size, a.trigger_message_id,
+                        a.response_queued_at, a.response_started_at, a.error_dismissed_at
+                 FROM recent_attempts r
+                 JOIN work_attempts a ON a.rowid = r.rowid
+                 ORDER BY r.rn ASC"
+            } else {
                 "SELECT id, session_id, task_id, queue_id, kind, runner, status, prompt,
                         native_session_id, container_id, result, error_message,
                         created_at, started_at, completed_at, context_used, context_size,
                         trigger_message_id, response_queued_at, response_started_at, error_dismissed_at
-                 FROM work_attempts WHERE task_id = ?1
-                 ORDER BY created_at DESC, rowid DESC LIMIT ?2",
-            )?;
+                 FROM work_attempts
+                 WHERE rowid IN (
+                     SELECT rowid FROM work_attempts
+                     WHERE task_id = ?1
+                     ORDER BY created_at DESC, rowid DESC
+                     LIMIT ?2
+                 )
+                 ORDER BY created_at DESC, rowid DESC"
+            };
+            let mut attempt_stmt = conn.prepare(attempt_sql)?;
             let attempts = attempt_stmt
                 .query_map(rusqlite::params![task_id, attempt_limit], row_to_attempt)?
                 .filter_map(|row| row.ok())
                 .collect();
 
-            let (event_sql, pivot, descending) = if let Some(after_id) = after {
-                (
-                    "SELECT id, session_id, attempt_id, task_id, source_type, source_id,
-                            event_type, summary, payload, created_at
-                     FROM session_events WHERE task_id = ?1 AND id > ?2
-                     ORDER BY id ASC LIMIT ?3",
-                    after_id,
-                    false,
-                )
-            } else if let Some(before_id) = before {
-                (
-                    "SELECT id, session_id, attempt_id, task_id, source_type, source_id,
-                            event_type, summary, payload, created_at
-                     FROM session_events WHERE task_id = ?1 AND id < ?2
-                     ORDER BY id DESC LIMIT ?3",
-                    before_id,
-                    true,
-                )
+            let payload_expr = if slim_feed {
+                "CASE WHEN event_type IN (
+                     'available_commands', 'session_config_options',
+                     'task_message_received', 'session_info'
+                 ) THEN '{}' ELSE payload END AS payload"
             } else {
-                (
-                    "SELECT id, session_id, attempt_id, task_id, source_type, source_id,
-                            event_type, summary, payload, created_at
-                    FROM session_events WHERE task_id = ?1 AND id > ?2
-                     ORDER BY id DESC LIMIT ?3",
-                    -1,
-                    true,
-                )
+                "payload"
             };
-            let mut event_stmt = conn.prepare(event_sql)?;
+            let (where_and_order, pivot, descending) = if let Some(after_id) = after {
+                ("WHERE task_id = ?1 AND id > ?2 ORDER BY id ASC LIMIT ?3", after_id, false)
+            } else if let Some(before_id) = before {
+                ("WHERE task_id = ?1 AND id < ?2 ORDER BY id DESC LIMIT ?3", before_id, true)
+            } else {
+                ("WHERE task_id = ?1 AND id > ?2 ORDER BY id DESC LIMIT ?3", -1, true)
+            };
+            let event_sql = format!(
+                "SELECT id, session_id, attempt_id, task_id, source_type, source_id,
+                        event_type, summary, {payload_expr}, created_at
+                 FROM session_events {where_and_order}"
+            );
+            let mut event_stmt = conn.prepare(&event_sql)?;
             let fetch_limit = event_limit.saturating_add(1);
             let mut events: Vec<_> = event_stmt
-                .query_map(rusqlite::params![task_id, pivot, fetch_limit], row_to_event)?
+                .query_map(
+                    rusqlite::params![task_id, pivot, fetch_limit],
+                    if slim_feed {
+                        row_to_feed_event
+                    } else {
+                        row_to_event
+                    },
+                )?
                 .filter_map(|row| row.ok())
                 .collect();
             let has_more = events.len() > event_limit as usize;
@@ -1403,6 +1456,107 @@ fn row_to_event(row: &rusqlite::Row<'_>) -> rusqlite::Result<SessionEvent> {
     })
 }
 
+const ACTIVITY_PAYLOAD_COMPACT_THRESHOLD: usize = 16 * 1024;
+const ACTIVITY_STRING_LIMIT_BYTES: usize = 16 * 1024;
+const ACTIVITY_DIFF_LIMIT_BYTES: usize = 64 * 1024;
+const ACTIVITY_META_DROP_BYTES: usize = 4 * 1024;
+
+fn row_to_feed_event(row: &rusqlite::Row<'_>) -> rusqlite::Result<SessionEvent> {
+    let event_type: String = row.get(6)?;
+    let raw_payload: String = row.get(8)?;
+    let payload = if raw_payload.len() > ACTIVITY_PAYLOAD_COMPACT_THRESHOLD
+        && !matches!(
+            event_type.as_str(),
+            "elicitation_pending" | "elicitation_resolved"
+        ) {
+        let mut parsed = parse_json(raw_payload);
+        compact_activity_payload(&event_type, &mut parsed);
+        parsed
+    } else {
+        parse_json(raw_payload)
+    };
+    Ok(SessionEvent {
+        id: row.get(0)?,
+        session_id: row.get(1)?,
+        attempt_id: row.get(2)?,
+        task_id: row.get(3)?,
+        source_type: row.get(4)?,
+        source_id: row.get(5)?,
+        event_type,
+        summary: row.get(7)?,
+        payload,
+        created_at: row.get(9)?,
+    })
+}
+
+fn compact_activity_payload(event_type: &str, value: &mut Value) {
+    if matches!(event_type, "tool_call" | "tool_call_update") {
+        if let Value::Object(map) = value {
+            if let Some(meta) = map.get("_meta") {
+                if serde_json::to_string(meta)
+                    .map(|serialized| serialized.len() > ACTIVITY_META_DROP_BYTES)
+                    .unwrap_or(false)
+                {
+                    map.remove("_meta");
+                }
+            }
+        }
+    }
+    compact_json_value(None, value);
+}
+
+fn compact_json_value(key: Option<&str>, value: &mut Value) {
+    const PRESERVED_KEYS: &[&str] = &[
+        "toolCallId",
+        "elicitationId",
+        "item_type",
+        "message_id",
+        "sessionUpdate",
+        "type",
+        "kind",
+        "status",
+        "path",
+        "title",
+        "reason",
+        "updatedAt",
+    ];
+    if key.is_some_and(|name| PRESERVED_KEYS.contains(&name)) {
+        return;
+    }
+    match value {
+        Value::String(text) => {
+            let limit = if matches!(key, Some("oldText" | "newText")) {
+                ACTIVITY_DIFF_LIMIT_BYTES
+            } else {
+                ACTIVITY_STRING_LIMIT_BYTES
+            };
+            if text.len() > limit {
+                *text = truncate_utf8_with_notice(text, limit);
+            }
+        }
+        Value::Array(items) => {
+            for item in items.iter_mut() {
+                compact_json_value(None, item);
+            }
+        }
+        Value::Object(map) => {
+            for (child_key, child_value) in map.iter_mut() {
+                compact_json_value(Some(child_key.as_str()), child_value);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn truncate_utf8_with_notice(value: &str, max_bytes: usize) -> String {
+    let mut end = max_bytes.min(value.len());
+    while end > 0 && !value.is_char_boundary(end) {
+        end -= 1;
+    }
+    let total = value.len();
+    format!("{}\n… [truncated, {total} bytes total]", &value[..end])
+}
+
 fn row_to_artifact(row: &rusqlite::Row<'_>) -> rusqlite::Result<AttemptArtifact> {
     Ok(AttemptArtifact {
         id: row.get(0)?,
@@ -2029,5 +2183,309 @@ mod tests {
 
         manager.ensure("builder", Some("Builder v2")).unwrap();
         assert_eq!(db.ui_revisions(), after_rename);
+    }
+
+    #[test]
+    fn task_activity_feed_slims_attempts_and_compacts_oversized_payloads() {
+        let db = Arc::new(Database::open_memory().unwrap());
+        insert_agent(&db, "builder");
+        let manager = SessionManager::new(db.clone());
+        manager.ensure("builder", Some("Builder")).unwrap();
+        db.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO tasks (id, title) VALUES ('task-heavy', 'Long training')",
+                [],
+            )?;
+            conn.execute(
+                "INSERT INTO task_queue (id, task_id, agent_id, status) VALUES
+                    (1, 'task-heavy', 'builder', 'completed'),
+                    (2, 'task-heavy', 'builder', 'completed')",
+                [],
+            )?;
+            Ok::<_, Error>(())
+        })
+        .unwrap();
+
+        let big_prompt = "P".repeat(20_000);
+        let first_result = "First result ".repeat(2_000);
+        let second_result = "Latest result summary";
+        let first = manager
+            .create_attempt(
+                "builder",
+                "task-heavy",
+                1,
+                "codex",
+                "task",
+                "task",
+                None,
+                &big_prompt,
+            )
+            .unwrap();
+        manager
+            .transition_attempt(&first.id, "completed", "Done 1", Some(&first_result), None)
+            .unwrap();
+        let second = manager
+            .create_attempt(
+                "builder",
+                "task-heavy",
+                2,
+                "codex",
+                "task",
+                "task",
+                None,
+                &big_prompt,
+            )
+            .unwrap();
+        manager
+            .transition_attempt(&second.id, "completed", "Done 2", Some(second_result), None)
+            .unwrap();
+
+        // Omitted heavy catalog payload should be dropped in SQL.
+        manager
+            .append_event(
+                "builder",
+                NewEvent {
+                    attempt_id: Some(&second.id),
+                    task_id: Some("task-heavy"),
+                    source_type: "acp",
+                    source_id: Some("codex"),
+                    event_type: "available_commands",
+                    summary: "Commands",
+                    payload: json!({ "available_commands": vec!["cmd"; 500] }),
+                },
+            )
+            .unwrap();
+        // Oversized tool output with multibyte UTF-8 and large _meta should compact safely.
+        let huge_output = "日本語ログ出力".repeat(4_000);
+        manager
+            .append_event(
+                "builder",
+                NewEvent {
+                    attempt_id: Some(&second.id),
+                    task_id: Some("task-heavy"),
+                    source_type: "acp",
+                    source_id: Some("codex"),
+                    event_type: "tool_call_update",
+                    summary: "Completed training step",
+                    payload: json!({
+                        "toolCallId": "call-42",
+                        "status": "completed",
+                        "rawOutput": { "output": huge_output },
+                        "_meta": { "blob": "m".repeat(10_000) }
+                    }),
+                },
+            )
+            .unwrap();
+        // Elicitation payload must never be truncated even when large.
+        let large_elicitation_desc = "E".repeat(20_000);
+        manager
+            .append_event(
+                "builder",
+                NewEvent {
+                    attempt_id: Some(&second.id),
+                    task_id: Some("task-heavy"),
+                    source_type: "acp",
+                    source_id: Some("codex"),
+                    event_type: "elicitation_pending",
+                    summary: "Needs input",
+                    payload: json!({
+                        "elicitationId": "elicit-1",
+                        "mode": "form",
+                        "message": large_elicitation_desc,
+                        "requestedSchema": { "type": "object", "properties": { "a": { "type": "string" } } }
+                    }),
+                },
+            )
+            .unwrap();
+
+        let feed = manager
+            .task_activity_feed("task-heavy", None, None, 50, 20)
+            .unwrap();
+        assert_eq!(feed.attempts.len(), 2);
+        assert_eq!(feed.attempts[0].id, second.id);
+        assert!(feed.attempts[0].prompt.is_empty());
+        assert_eq!(feed.attempts[0].result.as_deref(), Some(second_result));
+        assert_eq!(feed.attempts[1].id, first.id);
+        assert!(feed.attempts[1].prompt.is_empty());
+        assert!(feed.attempts[1].result.is_none());
+
+        let commands_event = feed
+            .events
+            .iter()
+            .find(|event| event.event_type == "available_commands")
+            .unwrap();
+        assert_eq!(commands_event.payload, json!({}));
+
+        let tool_event = feed
+            .events
+            .iter()
+            .find(|event| event.event_type == "tool_call_update")
+            .unwrap();
+        assert_eq!(tool_event.payload["toolCallId"], "call-42");
+        assert!(tool_event.payload.get("_meta").is_none());
+        let compacted_output = tool_event.payload["rawOutput"]["output"].as_str().unwrap();
+        assert!(compacted_output.contains("[truncated,"));
+        assert!(compacted_output.len() < 18_000);
+
+        let elicitation_event = feed
+            .events
+            .iter()
+            .find(|event| event.event_type == "elicitation_pending")
+            .unwrap();
+        assert_eq!(
+            elicitation_event.payload["message"].as_str().unwrap().len(),
+            20_000
+        );
+    }
+
+    #[test]
+    fn long_running_task_queries_stay_fast_on_large_history() {
+        use crate::tasks::board::{CreateTask, TaskBoard};
+        use crate::tasks::conversation::TaskConversation;
+        use std::time::Instant;
+
+        let db = Arc::new(Database::open_memory().unwrap());
+        insert_agent(&db, "trainer");
+        let manager = SessionManager::new(db.clone());
+        manager.ensure("trainer", Some("Trainer")).unwrap();
+        let task = TaskBoard::new(db.clone())
+            .create(&CreateTask {
+                title: "12h VE-llama.cpp training run".to_string(),
+                agent_id: Some("trainer".to_string()),
+                ..Default::default()
+            })
+            .unwrap();
+
+        // Populate a realistic 12+ hour training run: 1,500 messages, 200 attempts with
+        // large prompts/results, and 20,000 session_events including oversized tool logs.
+        let large_prompt = "prompt ".repeat(3_000);
+        let large_result = "result ".repeat(3_000);
+        let huge_tool_payload = json!({
+            "toolCallId": "call-train",
+            "status": "completed",
+            "rawOutput": "step=1000 loss=1.423\n".repeat(4_000),
+            "_meta": { "trace": "t".repeat(8_000) }
+        })
+        .to_string();
+        let small_payload = json!({
+            "toolCallId": "call-small",
+            "status": "completed",
+            "rawOutput": "ok"
+        })
+        .to_string();
+
+        db.with_conn(|conn| {
+            let tx = rusqlite::Transaction::new_unchecked(
+                conn,
+                rusqlite::TransactionBehavior::Immediate,
+            )?;
+            {
+                let mut msg_stmt = tx.prepare(
+                    "INSERT INTO task_messages (task_id, role, content, agent_id)
+                     VALUES (?1, ?2, ?3, ?4)",
+                )?;
+                let mut att_stmt = tx.prepare(
+                    "INSERT INTO task_message_attachments (id, message_id, name, mime_type, data, size)
+                     VALUES (?1, ?2, ?3, 'image/png', ?4, 16)",
+                )?;
+                for i in 0..1_500 {
+                    let role = if i % 2 == 0 { "user" } else { "assistant" };
+                    let agent = if role == "assistant" {
+                        Some("trainer")
+                    } else {
+                        None
+                    };
+                    msg_stmt.execute(rusqlite::params![
+                        &task.id,
+                        role,
+                        format!("Training checkpoint {i}: loss={:.4}", 2.5 - (i as f64 * 0.001)),
+                        agent
+                    ])?;
+                    if i % 10 == 0 {
+                        let msg_id = tx.last_insert_rowid();
+                        att_stmt.execute(rusqlite::params![
+                            format!("att-{i}"),
+                            msg_id,
+                            format!("loss-{i}.png"),
+                            b"0123456789abcdef".as_slice()
+                        ])?;
+                    }
+                }
+            }
+            {
+                let mut attempt_stmt = tx.prepare(
+                    "INSERT INTO work_attempts
+                     (id, session_id, task_id, kind, runner, status, prompt, result, created_at)
+                     VALUES (?1, 'trainer', ?2, 'task', 'codex', 'completed', ?3, ?4, ?5)",
+                )?;
+                for i in 0..200 {
+                    attempt_stmt.execute(rusqlite::params![
+                        format!("attempt-{i:04}"),
+                        &task.id,
+                        &large_prompt,
+                        &large_result,
+                        format!("2026-12-08 {:02}:{:02}:00", i / 60, i % 60),
+                    ])?;
+                }
+            }
+            {
+                let mut event_stmt = tx.prepare(
+                    "INSERT INTO session_events
+                     (session_id, attempt_id, task_id, source_type, source_id, event_type, summary, payload)
+                     VALUES ('trainer', 'attempt-0199', ?1, 'acp', 'codex', ?2, ?3, ?4)",
+                )?;
+                for i in 0..20_000 {
+                    let (event_type, payload) = if i % 50 == 0 {
+                        ("tool_call_update", huge_tool_payload.as_str())
+                    } else {
+                        ("tool_call_update", small_payload.as_str())
+                    };
+                    event_stmt.execute(rusqlite::params![
+                        &task.id,
+                        event_type,
+                        format!("Step event {i}"),
+                        payload,
+                    ])?;
+                }
+            }
+            tx.commit()?;
+            Ok::<_, Error>(())
+        })
+        .unwrap();
+
+        let conversation = TaskConversation::new(db.clone());
+        let msg_start = Instant::now();
+        let page = conversation
+            .get_messages_page(&task.id, None, None, 60)
+            .unwrap();
+        let msg_elapsed = msg_start.elapsed();
+        assert_eq!(page.messages.len(), 60);
+        assert_eq!(page.total, 1_500);
+        assert!(page.has_more_before);
+        assert!(
+            msg_elapsed.as_millis() < 100,
+            "paginated message load took {:?} (expected <100ms)",
+            msg_elapsed
+        );
+
+        let act_start = Instant::now();
+        let activity = manager
+            .task_activity_feed(&task.id, None, None, 250, 20)
+            .unwrap();
+        let act_elapsed = act_start.elapsed();
+        assert_eq!(activity.attempts.len(), 20);
+        assert_eq!(activity.events.len(), 250);
+        assert!(activity.has_more_before);
+        let serialized_activity = serde_json::to_vec(&activity).unwrap();
+        assert!(
+            act_elapsed.as_millis() < 100,
+            "task_activity_feed took {:?} (expected <100ms)",
+            act_elapsed
+        );
+        assert!(
+            serialized_activity.len() < 300_000,
+            "serialized activity payload unexpectedly large: {} bytes",
+            serialized_activity.len()
+        );
     }
 }

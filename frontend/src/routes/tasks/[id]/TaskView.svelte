@@ -135,12 +135,14 @@
 			kind: 'message';
 			key: string;
 			timestamp: string;
+			timestampMs: number;
 			role: string;
 			content: string;
 			messageId?: number;
 			agentId?: string | null;
 			attachments: { id?: string; name: string; src: string; mimeType?: string; size?: number }[];
 			visualizations: MessageVisualization[];
+			visualizationUrl?: (artifact: MessageVisualization) => string;
 			sequence: number;
 		}
 		| {
@@ -148,12 +150,14 @@
 			attempt: WorkAttempt;
 			key: string;
 			timestamp: string;
+			timestampMs: number;
 			sequence: number;
 		}
 		| {
 			kind: 'activity';
 			key: string;
 			timestamp: string;
+			timestampMs: number;
 			event: SessionEvent;
 			sequence: number;
 		};
@@ -242,9 +246,19 @@
 	let terminalRecheckPending = false;
 	let allTasksLoaded = false;
 	let allTasksLoading = false;
+	const MESSAGE_PAGE_SIZE = 60;
+	const MAX_LIVE_MESSAGES = 240;
+	const TRIMMED_LIVE_MESSAGES = 120;
 	const MAX_LIVE_ACTIVITY_EVENTS = 400;
 	const TRIMMED_LIVE_ACTIVITY_EVENTS = 300;
 	const TERMINAL_COMPACT_RECHECK_MS = 10_000;
+	let hasEarlierMessages = $state(false);
+	let loadingEarlierMessages = $state(false);
+	let totalMessageCount = $state(0);
+	let userLoadedEarlierMessages = false;
+	let remainingEarlierMessages = $derived(
+		hasEarlierMessages && totalMessageCount > messages.length ? totalMessageCount - messages.length : 0
+	);
 	let hasEarlierActivity = $state(false);
 	let loadingEarlierActivity = $state(false);
 	let userLoadedEarlierActivity = false;
@@ -275,15 +289,33 @@
 	let availableDeps = $derived(
 		allTasks.filter(t => t.id !== task?.id && t.status !== 'completed' && t.status !== 'cancelled')
 	);
-	let mirroredActivityEventIds = $derived(new Set(activityEvents.filter(event => {
-		const mirrorsTaskReply = event.payload?.item_type === 'agent_message' && messages.some(message =>
-			message.role === 'assistant' && (
-				message.content === event.summary ||
-				(event.summary.length >= 200 && message.content.startsWith(event.summary.slice(0, 180)))
-			)
-		);
-		return mirrorsTaskReply;
-	}).map(event => event.id)));
+	let assistantMessageIndex = $derived.by(() => {
+		const exactContents = new Set<string>();
+		const prefixes180 = new Set<string>();
+		for (const message of messages) {
+			if (message.role !== 'assistant') continue;
+			exactContents.add(message.content);
+			if (message.content.length >= 180) {
+				prefixes180.add(message.content.slice(0, 180));
+			}
+		}
+		return { exactContents, prefixes180 };
+	});
+	let mirroredActivityEventIds = $derived.by(() => {
+		const ids = new Set<number>();
+		const { exactContents, prefixes180 } = assistantMessageIndex;
+		if (exactContents.size === 0) return ids;
+		for (const event of activityEvents) {
+			if (event.payload?.item_type !== 'agent_message') continue;
+			if (
+				exactContents.has(event.summary)
+				|| (event.summary.length >= 200 && prefixes180.has(event.summary.slice(0, 180)))
+			) {
+				ids.add(event.id);
+			}
+		}
+		return ids;
+	});
 	let collapsedActivityEvents = $derived(collapseToolActivity(
 		coalesceAgentMessageFragments(activityEvents, messages, mirroredActivityEventIds)
 	));
@@ -308,18 +340,53 @@
 			? latestErrorAttempt?.error_message ?? null
 			: null
 	);
-	let transcriptItems = $derived((() => {
+	// Build message transcript entries independently of activityEvents so live
+	// activity churn preserves message object & attachment array references.
+	let messageTranscriptItems = $derived.by((): TranscriptItem[] => {
+		const encodedTaskId = encodeURIComponent(taskId);
+		return messages.map((message): TranscriptItem => {
+			const visualizations = message.visualizations ?? [];
+			return {
+				kind: 'message',
+				key: `message:${message.id}`,
+				timestamp: message.timestamp,
+				timestampMs: transcriptTimestamp(message.timestamp),
+				role: message.role,
+				content: message.content,
+				messageId: message.id,
+				agentId: message.agent_id,
+				attachments: (message.attachments ?? []).map((attachment) => ({
+					id: attachment.id,
+					name: attachment.name,
+					src: `/api/tasks/${encodedTaskId}/messages/${message.id}/attachments/${encodeURIComponent(attachment.id)}`,
+					mimeType: attachment.mime_type,
+					size: attachment.size,
+				})),
+				visualizations,
+				visualizationUrl: visualizations.length > 0
+					? (artifact) => tasks.visualizationUrl(taskId, message.id, artifact.id)
+					: undefined,
+				sequence: message.id,
+			};
+		});
+	});
+	let transcriptItems = $derived.by(() => {
 		const items: TranscriptItem[] = [];
 		const taskPrompt = task?.description?.trim();
-		const promptAlreadyPersisted = taskPrompt && messages.some(message =>
-			message.role === 'user' && message.content.trim() === taskPrompt
+		// When earlier messages exist on the server, the opening prompt may live on
+		// an unloaded page; wait until the full history is loaded before synthesizing it.
+		const promptAlreadyPersisted = Boolean(
+			taskPrompt && !hasEarlierMessages && messages.some(message =>
+				message.role === 'user' && message.content.trim() === taskPrompt
+			)
 		);
 
-		if (task && taskPrompt && !promptAlreadyPersisted) {
+		if (task && taskPrompt && !hasEarlierMessages && !promptAlreadyPersisted) {
 			items.push({
 				kind: 'message',
 				key: `task-prompt:${task.id}`,
 				timestamp: task.created_at,
+				timestampMs: transcriptTimestamp(task.created_at),
 				role: 'user',
 				content: taskPrompt,
 				attachments: [],
@@ -327,24 +394,7 @@
 				sequence: -1,
 			});
 		}
-		items.push(...messages.map((message): TranscriptItem => ({
-			kind: 'message',
-			key: `message:${message.id}`,
-			timestamp: message.timestamp,
-			role: message.role,
-			content: message.content,
-			messageId: message.id,
-			agentId: message.agent_id,
-			attachments: (message.attachments ?? []).map((attachment) => ({
-				id: attachment.id,
-				name: attachment.name,
-				src: `/api/tasks/${encodeURIComponent(taskId)}/messages/${message.id}/attachments/${encodeURIComponent(attachment.id)}`,
-				mimeType: attachment.mime_type,
-				size: attachment.size,
-			})),
-			visualizations: message.visualizations ?? [],
-			sequence: message.id,
-		})));
+		items.push(...messageTranscriptItems);
 		for (const event of activityTimelineEvents) {
 			if (latestErrorAttempt?.error_message && event.attempt_id === latestErrorAttempt.id &&
 				(event.event_type === 'attempt_failed' || event.event_type === 'authentication_required')) continue;
@@ -352,20 +402,23 @@
 				kind: 'activity',
 				key: `activity:${event.id}`,
 				timestamp: event.created_at,
+				timestampMs: transcriptTimestamp(event.created_at),
 				event,
 				sequence: event.id,
 			});
 		}
 		if (latestErrorAttempt && latestError) {
+			const failureTimestamp = latestErrorAttempt.completed_at ?? latestErrorAttempt.started_at ?? latestErrorAttempt.created_at;
 			items.push({
 				kind: 'failure', key: `failure:${latestErrorAttempt.id}`, attempt: latestErrorAttempt,
-				timestamp: latestErrorAttempt.completed_at ?? latestErrorAttempt.started_at ?? latestErrorAttempt.created_at,
+				timestamp: failureTimestamp,
+				timestampMs: transcriptTimestamp(failureTimestamp),
 				sequence: 0,
 			});
 		}
 
 		return items.sort(compareTranscriptItems);
-	})());
+	});
 	let pendingElicitations = $derived((() => {
 		const resolved = new Set(activityEvents
 			.filter(event => event.event_type === 'elicitation_resolved')
@@ -401,9 +454,7 @@
 	let latestResultAttempt = $derived(attempts[0]?.status === 'completed' ? attempts[0] : undefined);
 	let latestAttemptResult = $derived(latestResultAttempt?.result ?? null);
 	let latestResult = $derived(
-		latestAttemptResult && !messages.some(message =>
-			message.role === 'assistant' && message.content === latestAttemptResult
-		)
+		latestAttemptResult && !assistantMessageIndex.exactContents.has(latestAttemptResult)
 			? latestAttemptResult
 			: null
 	);
@@ -476,7 +527,7 @@
 	}
 
 	function compareTranscriptItems(left: TranscriptItem, right: TranscriptItem): number {
-		return transcriptTimestamp(left.timestamp) - transcriptTimestamp(right.timestamp)
+		return left.timestampMs - right.timestampMs
 			|| transcriptRank(left) - transcriptRank(right)
 			|| left.sequence - right.sequence;
 	}
@@ -558,9 +609,14 @@
 		let used = attempt.context_used;
 		let size = attempt.context_size;
 		if (typeof used !== 'number' || !Number.isFinite(used) || typeof size !== 'number' || !Number.isFinite(size)) {
-			const legacyUsage = [...events].reverse().find(event =>
-				event.event_type === 'usage' && event.attempt_id === attempt.id
-			);
+			let legacyUsage: SessionEvent | undefined;
+			for (let idx = events.length - 1; idx >= 0; idx -= 1) {
+				const candidate = events[idx];
+				if (candidate.event_type === 'usage' && candidate.attempt_id === attempt.id) {
+					legacyUsage = candidate;
+					break;
+				}
+			}
 			used = typeof legacyUsage?.payload.used === 'number' ? legacyUsage.payload.used : null;
 			size = typeof legacyUsage?.payload.size === 'number' ? legacyUsage.payload.size : null;
 		}
@@ -945,7 +1001,13 @@
 		resetHarnessControls(agentId);
 		// Activity is not a second catalog. Only the task snapshot supplies controls.
 
-		const commandsEvent = [...events].reverse().find((event) => event.event_type === 'available_commands');
+		let commandsEvent: SessionEvent | undefined;
+		for (let idx = events.length - 1; idx >= 0; idx -= 1) {
+			if (events[idx].event_type === 'available_commands') {
+				commandsEvent = events[idx];
+				break;
+			}
+		}
 		const commands = commandsEvent?.payload.available_commands;
 		availableCommands = Array.isArray(commands)
 			? commands.filter((command): command is AcpCommand => typeof command === 'object' && command !== null && typeof (command as Record<string, unknown>).name === 'string' && typeof (command as Record<string, unknown>).description === 'string')
@@ -1042,6 +1104,7 @@
 	}
 
 	function messagesEqual(left: TaskMessage, right: TaskMessage | undefined): boolean {
+		if (left === right) return true;
 		if (!right) return false;
 		return (
 			left.id === right.id
@@ -1216,10 +1279,10 @@
 	async function load() {
 		try {
 			const id = taskId;
-			const [loadedTask, loadedAgents, loadedMessages, activity, subResult] = await Promise.all([
+			const [loadedTask, loadedAgents, loadedMessagesPage, activity, subResult] = await Promise.all([
 				tasks.get(id),
 				agents.list().catch(() => []),
-				tasks.messages(id),
+				tasks.messagesPage(id, { limit: MESSAGE_PAGE_SIZE }),
 				tasks.activity(id),
 				tasks.subtasks(id).catch(() => ({ tasks: [] as Task[] })),
 			]);
@@ -1228,7 +1291,10 @@
 			resetHarnessControls(loadedTask.agent_id);
 			void refreshModelMenu(true);
 			agentList = loadedAgents;
-			messages = loadedMessages;
+			messages = loadedMessagesPage.messages;
+			hasEarlierMessages = loadedMessagesPage.has_more_before;
+			totalMessageCount = Math.max(loadedMessagesPage.total, loadedMessagesPage.messages.length);
+			userLoadedEarlierMessages = false;
 			applyAttempts(activity.attempts);
 			delegatedWork = activity.delegated_work ?? [];
 			activityEvents = activity.events;
@@ -1448,8 +1514,21 @@
 			const wasActiveBeforePoll = isTaskOrDelegatesActive();
 			const hadActivityCursor = Boolean(lastActivityEventId);
 			const afterMessageId = incrementalMessagePivot(messages);
+			const fetchPollMessages = () =>
+				afterMessageId !== undefined
+					? tasks.messages(id, afterMessageId).then((items) => ({
+						messages: items,
+						page: null as Awaited<ReturnType<typeof tasks.messagesPage>> | null,
+					}))
+					: tasks.messagesPage(id, { limit: MESSAGE_PAGE_SIZE }).then((page) => ({
+						messages: page.messages,
+						page,
+					}));
 			let newTask: Task;
-			let incomingMessages: TaskMessage[];
+			let messagePollResult: {
+				messages: TaskMessage[];
+				page: Awaited<ReturnType<typeof tasks.messagesPage>> | null;
+			};
 			let newActivity: Awaited<ReturnType<typeof tasks.activity>>;
 			let subResult: { tasks: Task[] };
 
@@ -1466,8 +1545,8 @@
 					lastTerminalCheckAt = Date.now();
 					return;
 				}
-				[incomingMessages, newActivity, subResult] = await Promise.all([
-					tasks.messages(id, afterMessageId),
+				[messagePollResult, newActivity, subResult] = await Promise.all([
+					fetchPollMessages(),
 					tasks.activity(id, { after: lastActivityEventId || undefined }),
 					tasks.subtasks(id).catch((err) => {
 						if (isTransientRefreshError(err)) throw err;
@@ -1476,9 +1555,9 @@
 					}),
 				]);
 			} else {
-				[newTask, incomingMessages, newActivity, subResult] = await Promise.all([
+				[newTask, messagePollResult, newActivity, subResult] = await Promise.all([
 					tasks.get(id),
-					tasks.messages(id, afterMessageId),
+					fetchPollMessages(),
 					tasks.activity(id, { after: lastActivityEventId || undefined }),
 					tasks.subtasks(id).catch((err) => {
 						if (isTransientRefreshError(err)) throw err;
@@ -1502,9 +1581,23 @@
 				initialLoad = false;
 				shouldScroll = true;
 			}
-			const mergedResult = mergeTaskMessages(messages, incomingMessages, afterMessageId);
+			const previousMessageLen = messages.length;
+			const mergedResult = mergeTaskMessages(messages, messagePollResult.messages, afterMessageId);
+			if (messagePollResult.page) {
+				hasEarlierMessages = messagePollResult.page.has_more_before;
+				totalMessageCount = Math.max(messagePollResult.page.total, mergedResult.merged.length);
+			}
 			if (mergedResult.changed) {
-				messages = mergedResult.merged;
+				let nextMessages = mergedResult.merged;
+				if (!messagePollResult.page) {
+					const addedCount = Math.max(0, nextMessages.length - previousMessageLen);
+					totalMessageCount = Math.max(totalMessageCount + addedCount, nextMessages.length);
+				}
+				if (followLatest && !userLoadedEarlierMessages && nextMessages.length > MAX_LIVE_MESSAGES) {
+					nextMessages = nextMessages.slice(-TRIMMED_LIVE_MESSAGES);
+					hasEarlierMessages = true;
+				}
+				messages = nextMessages;
 				prevMessageCount = messages.length;
 				if (mergedResult.shouldScroll) shouldScroll = true;
 			}
@@ -1582,6 +1675,40 @@
 		}
 	}
 
+	async function loadEarlierMessages() {
+		const oldestId = messages[0]?.id;
+		if (!oldestId || loadingEarlierMessages || !hasEarlierMessages) return;
+		userLoadedEarlierMessages = true;
+		loadingEarlierMessages = true;
+		const id = taskId;
+		const previousHeight = messagesEl?.scrollHeight ?? 0;
+		const previousTop = messagesEl?.scrollTop ?? 0;
+		try {
+			const older = await tasks.messagesPage(id, {
+				before_id: oldestId,
+				limit: MESSAGE_PAGE_SIZE,
+			});
+			if (disposed || taskId !== id) return;
+			const known = new Set(messages.map((message) => message.id));
+			const added = older.messages.filter((message) => !known.has(message.id));
+			if (added.length > 0) {
+				messages = [...added, ...messages].sort((left, right) => left.id - right.id);
+				prevMessageCount = messages.length;
+			}
+			hasEarlierMessages = older.has_more_before;
+			totalMessageCount = Math.max(older.total, messages.length);
+			requestAnimationFrame(() => requestAnimationFrame(() => {
+				if (disposed || !messagesEl) return;
+				messagesEl.scrollTop = previousTop + (messagesEl.scrollHeight - previousHeight);
+				lastTranscriptScrollTop = messagesEl.scrollTop;
+			}));
+		} catch (e) {
+			error = String(e);
+		} finally {
+			loadingEarlierMessages = false;
+		}
+	}
+
 	async function loadEarlierActivity() {
 		const oldestId = oldestContiguousActivityId ?? activityEvents.at(0)?.id;
 		if (!oldestId || loadingEarlierActivity || !hasEarlierActivity) return;
@@ -1643,11 +1770,17 @@
 
 	function jumpToLatest() {
 		userLoadedEarlierActivity = false;
+		userLoadedEarlierMessages = false;
 		const trimmedResult = trimLiveActivityEvents(activityEvents);
 		if (trimmedResult.trimmed) {
 			activityEvents = trimmedResult.events;
 			hasEarlierActivity = true;
 			oldestContiguousActivityId = trimmedResult.oldestContiguousId;
+		}
+		if (messages.length > MAX_LIVE_MESSAGES) {
+			messages = messages.slice(-TRIMMED_LIVE_MESSAGES);
+			prevMessageCount = messages.length;
+			hasEarlierMessages = true;
 		}
 		scrollToBottom(true);
 	}
@@ -2313,12 +2446,26 @@
 			<!-- Left: conversation -->
             <div class="flex-1 flex flex-col overflow-hidden">
 				<div bind:this={messagesEl} onscroll={handleTranscriptScroll} tabindex="-1" aria-label="Task transcript" data-task-transcript-scroll class="flex-1 space-y-4 overflow-y-auto px-3 py-4 sm:px-6 sm:py-5">
-					{#if hasEarlierActivity}
-						<div class="flex justify-center">
-							<button type="button" onclick={loadEarlierActivity} disabled={loadingEarlierActivity}
-								class="rounded-full border border-border/70 px-3 py-1 text-[11px] text-muted-foreground hover:bg-accent hover:text-foreground disabled:opacity-50">
-								{loadingEarlierActivity ? 'Loading earlier activity…' : 'Load earlier activity'}
-							</button>
+					{#if hasEarlierMessages || hasEarlierActivity}
+						<div class="flex flex-wrap items-center justify-center gap-2">
+							{#if hasEarlierMessages}
+								<button type="button" onclick={loadEarlierMessages} disabled={loadingEarlierMessages}
+									data-load-earlier-messages
+									class="rounded-full border border-border/70 px-3 py-1 text-[11px] text-muted-foreground hover:bg-accent hover:text-foreground disabled:opacity-50">
+									{loadingEarlierMessages
+										? 'Loading earlier messages…'
+										: remainingEarlierMessages > 0
+											? `Load earlier messages (${remainingEarlierMessages} earlier)`
+											: 'Load earlier messages'}
+								</button>
+							{/if}
+							{#if hasEarlierActivity}
+								<button type="button" onclick={loadEarlierActivity} disabled={loadingEarlierActivity}
+									data-load-earlier-activity
+									class="rounded-full border border-border/70 px-3 py-1 text-[11px] text-muted-foreground hover:bg-accent hover:text-foreground disabled:opacity-50">
+									{loadingEarlierActivity ? 'Loading earlier activity…' : 'Load earlier activity'}
+								</button>
+							{/if}
 						</div>
 					{/if}
 					<div class="flex flex-wrap items-center gap-2 text-[11px] text-muted-foreground">
@@ -2372,7 +2519,7 @@
 										selectionActions={isAssistant}
 										onselectionaction={handleSelectionAction}
 										visualizations={item.visualizations}
-										visualizationUrl={item.messageId === undefined ? undefined : (artifact) => tasks.visualizationUrl(taskId, item.messageId!, artifact.id)}
+										visualizationUrl={item.visualizationUrl}
 										visualizationFollowUpTarget="this Task"
 										onvisualizationfollowup={sendVisualizationFollowUp}
 									>

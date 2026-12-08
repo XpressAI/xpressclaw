@@ -1051,6 +1051,13 @@ export interface TaskActivity {
 	delegated_work?: DelegatedWork[];
 }
 
+export interface TaskMessagesPage {
+	messages: TaskMessage[];
+	has_more_before: boolean;
+	has_more_after: boolean;
+	total: number;
+}
+
 export interface DelegatedWork {
 	error_message?: string | null;
 	task_id: string;
@@ -1121,6 +1128,26 @@ export const tasks = {
 		request<TaskMessage[]>(
 			`/api/tasks/${id}/messages${afterId !== undefined ? `?after_id=${encodeURIComponent(afterId)}` : ''}`
 		),
+	messagesPage: async (
+		id: string,
+		options: { after_id?: number; before_id?: number; limit?: number } = {},
+	): Promise<TaskMessagesPage> => {
+		const params = new URLSearchParams();
+		params.set('paginated', 'true');
+		if (options.after_id !== undefined) params.set('after_id', String(options.after_id));
+		if (options.before_id !== undefined) params.set('before_id', String(options.before_id));
+		if (options.limit !== undefined) params.set('limit', String(options.limit));
+		const response = await request<TaskMessagesPage | TaskMessage[]>(`/api/tasks/${id}/messages?${params}`);
+		if (Array.isArray(response)) {
+			return {
+				messages: response,
+				has_more_before: false,
+				has_more_after: false,
+				total: response.length,
+			};
+		}
+		return response;
+	},
 	visualizationUrl: (taskId: string, messageId: number, artifactId: string) =>
 		`/api/tasks/${encodeURIComponent(taskId)}/messages/${messageId}/visualizations/${encodeURIComponent(artifactId)}`,
 	activity: (id: string, options: { after?: number; before?: number; limit?: number } = {}) => {

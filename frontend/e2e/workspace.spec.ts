@@ -10081,3 +10081,125 @@ test('workflow connections identify missing destinations without drawing danglin
 	await expect(page.locator('[data-step-id="gate"]')).toContainText('(missing)');
 	await expect(page.locator('[data-jump-connection]')).toHaveCount(0);
 });
+
+test('long task paginates messages on open, preserves scroll when loading earlier pages, and keeps incremental updates live', async ({ page }) => {
+	await installMockUiStream(page);
+	const allMessages = Array.from({ length: 130 }, (_, index) => {
+		const id = index + 1;
+		return {
+			id,
+			task_id: taskId,
+			agent_id: id % 2 === 0 ? agentId : null,
+			role: id % 2 === 1 ? 'user' : 'assistant',
+			content: `Long-run checkpoint message ${id}`,
+			attachments: [],
+			visualizations: [],
+			timestamp: timestamp(index + 1),
+		};
+	});
+
+	await mockApi(page, {
+		taskStatus: 'in_progress',
+		taskAttempts: [attempt('running', 64_000, null, null)],
+		taskActivityEvents: [],
+	});
+
+	const seenMessageUrls: string[] = [];
+	await page.route(`**/api/tasks/${taskId}/messages*`, async (route) => {
+		const url = new URL(route.request().url());
+		seenMessageUrls.push(`${url.pathname}${url.search}`);
+		const paginated = url.searchParams.get('paginated') === 'true'
+			|| url.searchParams.has('limit')
+			|| url.searchParams.has('before_id');
+		const limit = Number(url.searchParams.get('limit') ?? '60');
+		const beforeId = url.searchParams.has('before_id') ? Number(url.searchParams.get('before_id')) : null;
+		const afterId = url.searchParams.has('after_id') ? Number(url.searchParams.get('after_id')) : null;
+
+		if (!paginated) {
+			const filtered = afterId !== null
+				? allMessages.filter((message) => message.id > afterId)
+				: allMessages;
+			return route.fulfill({ json: filtered });
+		}
+
+		let matching = allMessages;
+		if (beforeId !== null) {
+			matching = allMessages.filter((message) => message.id < beforeId);
+		} else if (afterId !== null) {
+			matching = allMessages.filter((message) => message.id > afterId);
+			const slice = matching.slice(0, limit);
+			return route.fulfill({
+				json: {
+					messages: slice,
+					has_more_before: false,
+					has_more_after: matching.length > limit,
+					total: allMessages.length,
+				},
+			});
+		}
+		const hasMoreBefore = matching.length > limit;
+		const slice = hasMoreBefore ? matching.slice(matching.length - limit) : matching;
+		return route.fulfill({
+			json: {
+				messages: slice,
+				has_more_before: hasMoreBefore,
+				has_more_after: false,
+				total: allMessages.length,
+			},
+		});
+	});
+
+	await page.goto(`/tasks/${taskId}`);
+	const transcript = page.locator('[data-task-transcript]');
+	await expect(transcript).toBeVisible();
+	await expect(page.getByText('Long-run checkpoint message 130', { exact: true })).toBeVisible();
+	await expect(page.getByText('Long-run checkpoint message 71', { exact: true })).toBeAttached();
+	await expect(page.getByText('Long-run checkpoint message 70', { exact: true })).toHaveCount(0);
+	await expect(page.locator('[data-task-transcript] [data-transcript-kind="message"]')).toHaveCount(60);
+	expect(seenMessageUrls[0]).toContain('paginated=true');
+	expect(seenMessageUrls[0]).toContain('limit=60');
+
+	// Scroll to top, record the visible anchor (message 71), and load an earlier page.
+	const loadEarlier = page.locator('[data-load-earlier-messages]');
+	await expect(loadEarlier).toContainText('Load earlier messages (70 earlier)');
+	await loadEarlier.scrollIntoViewIfNeeded();
+	const anchorMessage = page.getByText('Long-run checkpoint message 71', { exact: true });
+	const anchorBefore = await anchorMessage.boundingBox();
+	expect(anchorBefore).not.toBeNull();
+
+	await loadEarlier.click();
+	await expect(page.getByText('Long-run checkpoint message 11', { exact: true })).toBeAttached();
+	await expect(page.getByText('Long-run checkpoint message 10', { exact: true })).toHaveCount(0);
+	await expect(loadEarlier).toContainText('Load earlier messages (10 earlier)');
+	await page.waitForTimeout(60);
+	const anchorAfter = await anchorMessage.boundingBox();
+	expect(anchorAfter).not.toBeNull();
+	expect(Math.abs(anchorAfter!.y - anchorBefore!.y)).toBeLessThanOrEqual(4);
+
+	// Load the final oldest page.
+	await loadEarlier.scrollIntoViewIfNeeded();
+	await loadEarlier.click();
+	await expect(page.getByText('Long-run checkpoint message 1', { exact: true })).toBeAttached();
+	await expect(loadEarlier).toHaveCount(0);
+
+	// Verify incremental ?after_id= live update appends cleanly without losing loaded history.
+	allMessages.push({
+		id: 131,
+		task_id: taskId,
+		agent_id: agentId,
+		role: 'assistant',
+		content: 'Long-run checkpoint message 131',
+		attachments: [],
+		visualizations: [],
+		timestamp: timestamp(132),
+	});
+	await page.evaluate(() => {
+		(window as unknown as { __mockUiStreamEmit?: (patch: Record<string, number>) => void }).__mockUiStreamEmit?.({
+			tasks: 2,
+			sessions: 2,
+		});
+	});
+	await expect(page.getByText('Long-run checkpoint message 131', { exact: true })).toBeAttached();
+	await expect(page.getByText('Long-run checkpoint message 1', { exact: true })).toBeAttached();
+	expect(seenMessageUrls.some((entry) => entry.includes('after_id=129'))).toBe(true);
+});
