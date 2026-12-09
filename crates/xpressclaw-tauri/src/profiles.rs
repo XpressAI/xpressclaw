@@ -1,3 +1,7 @@
+pub(crate) mod interactions;
+#[cfg(target_os = "linux")]
+pub(crate) use interactions::confirm_microphone;
+
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::Duration;
@@ -1302,7 +1306,7 @@ pub(crate) async fn download_session_cookie(
 ) -> Result<Option<Cookie<'static>>, String> {
     let _guard = state.mutation_lock.lock().await;
     let (profile, _) = require_active_profile_identity(state, webview).await?;
-    if !download_url_allowed(&profile.url, url) {
+    if !is_profile_http_url(&profile.url, url) {
         return Err("The file must belong to the selected Desktop instance".into());
     }
     Ok(webview
@@ -1312,7 +1316,7 @@ pub(crate) async fn download_session_cookie(
         .find(|cookie| cookie.name() == BROWSER_SESSION_COOKIE))
 }
 
-fn download_url_allowed(origin: &str, url: &reqwest::Url) -> bool {
+fn is_profile_http_url(origin: &str, url: &reqwest::Url) -> bool {
     matches!(url.scheme(), "http" | "https")
         && url.username().is_empty()
         && url.password().is_none()
@@ -2278,6 +2282,8 @@ mod tests {
     }
 
     fn read_http_request(stream: &mut std::net::TcpStream) -> String {
+        // Accepted sockets can inherit the listener's nonblocking mode on macOS and Windows.
+        stream.set_nonblocking(false).unwrap();
         stream
             .set_read_timeout(Some(Duration::from_millis(750)))
             .unwrap();
@@ -2350,7 +2356,7 @@ mod tests {
     #[test]
     fn download_sessions_stay_on_the_verified_origin() {
         let origin = "https://example.test:8935";
-        let allowed = |value| download_url_allowed(origin, &reqwest::Url::parse(value).unwrap());
+        let allowed = |value| is_profile_http_url(origin, &reqwest::Url::parse(value).unwrap());
         assert!(allowed("https://example.test:8935/api/file"));
         assert!(!allowed("https://example.test:8936/api/file"));
         assert!(!allowed("http://example.test:8935/api/file"));

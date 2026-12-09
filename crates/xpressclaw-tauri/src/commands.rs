@@ -42,6 +42,42 @@ pub async fn open_external_url(
     open::that(url.as_str()).map_err(|e| e.to_string())
 }
 
+/// Informational messages and action confirmations never open files or request devices.
+#[tauri::command]
+pub async fn show_desktop_message(
+    webview: tauri::WebviewWindow,
+    state: tauri::State<'_, ProfileState>,
+    message: String,
+    confirm: bool,
+) -> Result<bool, String> {
+    use tauri_plugin_dialog::{DialogExt, MessageDialogButtons};
+    crate::profiles::verify_active_profile_origin(&state, &webview)?;
+    let origin = state.active_url()?;
+    let title = format!("XpressClaw — {origin}");
+    let dialog = webview.clone();
+    let approved = tauri::async_runtime::spawn_blocking(move || {
+        let buttons = if confirm {
+            MessageDialogButtons::OkCancel
+        } else {
+            MessageDialogButtons::Ok
+        };
+        dialog
+            .dialog()
+            .message(message)
+            .title(title)
+            .parent(&dialog)
+            .buttons(buttons)
+            .blocking_show()
+    })
+    .await
+    .map_err(|error| error.to_string())?;
+    if approved && confirm {
+        crate::profiles::verify_active_profile_origin(&state, &webview)?;
+        return Ok(state.active_url()? == origin);
+    }
+    Ok(approved)
+}
+
 #[derive(serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum WindowAction {

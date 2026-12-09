@@ -3,6 +3,8 @@
 
 mod commands;
 mod downloads;
+#[cfg(target_os = "linux")]
+mod microphone;
 mod profiles;
 mod tray;
 
@@ -135,6 +137,11 @@ fn main() {
     // Older remote frontends and network error pages still need native controls.
     #[cfg(target_os = "linux")]
     {
+        builder = builder.plugin(
+            tauri::plugin::Builder::<_, ()>::new("microphone")
+                .on_webview_ready(microphone::install)
+                .build(),
+        );
         builder = builder.on_page_load(|webview, payload| {
             if matches!(payload.event(), tauri::webview::PageLoadEvent::Started) {
                 let _ = webview.window().set_decorations(true);
@@ -417,6 +424,10 @@ fn main() {
             commands::get_status,
             commands::open_browser,
             commands::open_external_url,
+            profiles::interactions::copy_text,
+            commands::show_desktop_message,
+            profiles::interactions::open_workspace_window,
+            profiles::interactions::paste_clipboard_image,
             commands::desktop_window_action,
             downloads::save_instance_download,
             profiles::list_instance_profiles,
@@ -497,6 +508,8 @@ pub(crate) fn enable_verified_local_capabilities(
     app: &tauri::AppHandle,
     url: &str,
 ) -> Result<(), String> {
+    // Older UI versions served by a verified local sidecar use the plugin APIs.
+    // Current UI versions use the same identity-checked commands as remote profiles.
     enable_image_paste_capability(app, url).map_err(|error| error.to_string())?;
     enable_workspace_window_capability(app, url).map_err(|error| error.to_string())?;
     enable_profile_capabilities(app, url, true)

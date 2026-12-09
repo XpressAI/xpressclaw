@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { copyText } from '$lib/utils';
 	import type { Snippet } from 'svelte';
 	import type { MessageVisualization } from '$lib/api';
 	import { renderContent } from '$lib/formatMessage';
@@ -122,7 +123,7 @@
 
 	async function copyMessage() {
 		try {
-			await navigator.clipboard.writeText(content);
+			await copyText(content);
 			copied = true;
 			window.setTimeout(() => (copied = false), 1_500);
 		} catch {

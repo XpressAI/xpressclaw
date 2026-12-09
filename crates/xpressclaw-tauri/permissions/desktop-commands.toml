@@ -7,6 +7,10 @@ commands.allow = [
   "get_status",
   "open_browser",
   "open_external_url",
+  "copy_text",
+  "show_desktop_message",
+  "open_workspace_window",
+  "paste_clipboard_image",
   "desktop_window_action",
   "save_instance_download",
   "list_instance_profiles",
@@ -21,9 +25,13 @@ commands.allow = [
 
 [[permission]]
 identifier = "desktop-profile-commands"
-description = "Allows one explicitly selected remote XpressClaw origin to manage its instance profile, control its own window, open browser links, and save files from the selected instance."
+description = "Allows the selected XpressClaw profile to authenticate, control workspace windows, open browser links, copy text, confirm clipboard image paste, and save instance files."
 commands.allow = [
   "open_external_url",
+  "copy_text",
+  "show_desktop_message",
+  "open_workspace_window",
+  "paste_clipboard_image",
   "desktop_window_action",
   "save_instance_download",
   "list_instance_profiles",

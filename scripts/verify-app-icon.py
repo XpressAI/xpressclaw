@@ -51,6 +51,8 @@ def main():
         return
     contents = args.app.resolve() / 'Contents'
     info = plistlib.loads((contents / 'Info.plist').read_bytes())
+    if not info.get('NSMicrophoneUsageDescription', '').strip():
+        raise RuntimeError('The app bundle is missing its microphone usage description')
     if info.get('CFBundleIconName') != 'XpressClaw':
         raise RuntimeError(f"Unexpected CFBundleIconName: {info.get('CFBundleIconName')!r}")
     if info.get('CFBundleIconFile') not in {'XpressClaw', 'XpressClaw.icns'}:
@@ -68,6 +70,10 @@ def main():
     signature = 'skipped'
     if not args.skip_signature:
         subprocess.run(['codesign', '--verify', '--deep', '--strict', str(args.app.resolve())], check=True)
+        signed = subprocess.run(['codesign', '-d', '--entitlements', '-', str(executable)],
+                                capture_output=True, check=True).stdout
+        if plistlib.loads(signed).get('com.apple.security.device.audio-input') is not True:
+            raise RuntimeError('The signed desktop executable is missing the audio-input entitlement')
         signature = 'valid'
     print(f"RESOURCES  OK   source hashes, CFBundleIconName, CFBundleIconFile, "
           f"Assets.car, XpressClaw.icns, executable ({' '.join(architectures)}), signature {signature}")

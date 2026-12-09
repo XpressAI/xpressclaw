@@ -56,12 +56,9 @@ file is atomically replaced with owner-only permissions on Unix. The key is
 stored as plaintext in that restricted file, never returned by the settings API,
 and never passed to an Agent harness.
 
-Microphone recording requires a supported browser with microphone permission
-and a secure context (HTTPS or localhost). Remote HTTP connections cannot use
-browser dictation. Chromium normally records WebM/Opus; Safari records MP4, so
-the provider must accept the browser's format. The macOS Desktop bundle includes
-the microphone usage description and audio-input entitlement; grant access in
-macOS settings if it was previously denied.
+Use HTTPS or localhost for dictation. On Linux Desktop, click **Dictate message** and choose **Allow microphone** in the XpressClaw prompt for your instance. **Finish dictation** becomes available once recording starts. On macOS, microphone access is under **System Settings → Privacy & Security → Microphone**. On Windows, enable microphone access for desktop apps under **Settings → Privacy & security → Microphone**.
+
+Choose an input device in your system sound settings if none is available. The Linux DEB and RPM install the GStreamer capture and recording plugins. Source installations also need the base, good and bad plugin sets. Linux Desktop records WebM/Opus when the WebView supports it and otherwise records mono PCM in a WAV file. Chromium normally records WebM/Opus and Safari records MP4. Configure a transcription service that accepts the recording format.
 
 Provider errors appear beside the microphone or read-aloud control. A 401
 usually indicates an invalid key; a 404 may indicate an incorrect base URL or

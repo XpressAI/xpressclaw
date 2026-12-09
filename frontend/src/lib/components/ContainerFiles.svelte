@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { confirmAction } from '$lib/userDialogs';
  import { onDestroy, untrack } from 'svelte';
  import { environments, type ContainerFileTarget, type WorkspaceEntry, type WorkspaceFile } from '$lib/api';
  import MonacoEditor from './MonacoEditor.svelte';
@@ -43,14 +44,19 @@
    await listing;
    if (request === sequence) busy = false;
  }
- export function refresh() {
+ export async function refresh() {
    if (target && (file?.path === target.path || (!file && !target.folder))) {
-     if (mayNavigate()) void openTarget(target);
+     const next = target;
+     if (await mayNavigate() && target === next) await openTarget(next);
    } else void browse(directory);
  }
- function mayNavigate() { return !dirty || window.confirm('Discard the unsaved changes in the current file?'); }
+ async function mayNavigate() {
+   if (!dirty) return true;
+   const current = sequence;
+   return (await confirmAction('Discard the unsaved changes in the current file?')) && sequence === current;
+ }
  async function browse(path: string) {
-  if (!mayNavigate()) return;
+  if (!(await mayNavigate())) return;
   const request = ++sequence; busy = true; error = '';
   try {
    const result = await environments.tree(agentId, path);
@@ -60,7 +66,7 @@
   finally { if (request === sequence) busy = false; }
  }
  async function open(path: string) {
-  if (!mayNavigate()) return;
+  if (!(await mayNavigate())) return;
   const request = ++sequence; busy = true; error = '';
    try { const result = await environments.readFile(agentId, path); if (request === sequence) { file = result; content = result.content; savedVersion = false; } }
   catch (cause) { if (request === sequence) error = String(cause); }

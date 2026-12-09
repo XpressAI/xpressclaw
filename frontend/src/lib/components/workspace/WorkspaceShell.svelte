@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { showMessage } from '$lib/userDialogs';
 	import type { Snippet } from 'svelte';
 	import { onMount } from 'svelte';
 	import { beforeNavigate, goto } from '$app/navigation';
@@ -888,7 +889,7 @@
 	function launchWorkspaceWindow(path: string, title: string) {
 		void openWorkspaceWindow(path, title).catch((error) => {
 			console.error('failed to open workspace window', error);
-			window.alert(error instanceof Error ? error.message : 'Could not open the window.');
+			void showMessage(error instanceof Error ? error.message : 'Could not open the window.');
 		});
 	}
 

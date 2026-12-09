@@ -2,7 +2,7 @@
 	import { onMount } from 'svelte';
 	import '@xterm/xterm/css/xterm.css';
 	import { request, environments } from '$lib/api';
-	import { openExternal } from '$lib/utils';
+	import { copyText, openExternal } from '$lib/utils';
 
 	let { agentId, initialSession = 'xpressclaw', authenticationMethod, onAuthenticated }: {
 		agentId: string; initialSession?: string; authenticationMethod?: string; onAuthenticated?: () => void;
@@ -24,7 +24,7 @@
 		if (!connected || !joinedSession) return;
 		const url = new URL(`/agents/${encodeURIComponent(agentId)}`, window.location.origin);
 		url.searchParams.set('tab', 'files'); url.searchParams.set('terminal', joinedSession);
-		try { await navigator.clipboard.writeText(url.toString()); shareMessage = 'Link copied'; }
+		try { await copyText(url.toString()); shareMessage = 'Link copied'; }
 		catch { shareMessage = url.toString(); }
 	}
 

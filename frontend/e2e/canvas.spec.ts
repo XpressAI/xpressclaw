@@ -670,8 +670,9 @@ test.describe('Spatial Canvas workspace', () => {
 		const initialAgents = await agentWindows.count();
 		async function selectFile(path: string) {
 			await page.locator('[data-canvas-fit]').click();
-			const details = taskWindow.getByRole('button', { name: 'Show task details' });
-			if (await details.isVisible()) await details.click();
+			const details = taskWindow.getByRole('button', { name: /^(Show|Hide) task details$/ });
+			await expect(details).toBeVisible();
+			if (await details.getAttribute('aria-expanded') === 'false') await details.click();
 			await taskWindow.getByRole('link', { name: path }).press('Enter');
 		}
 		await selectFile('src/app.ts');

@@ -14,6 +14,7 @@
 </script>
 
 <script lang="ts">
+	import { showMessage } from '$lib/userDialogs';
 	import { onMount, onDestroy, untrack } from 'svelte';
 	import { goto } from '$app/navigation';
 	import { agents, setup } from '$lib/api';
@@ -215,7 +216,7 @@
 		} catch (e) {
 			deleting = false;
 			showDeleteConfirm = false;
-			alert(String(e));
+			void showMessage(String(e));
 		}
 	}
 

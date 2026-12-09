@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { confirmAction } from '$lib/userDialogs';
 	import { onDestroy, onMount, untrack } from 'svelte';
 	import { Folder, FolderOpen, FileCode2, Image as ImageIcon, PanelLeft, RefreshCw, Save, Globe } from '@lucide/svelte';
 	import { workspaces, type Agent, type GitChange, type WorkspaceEntry, type WorkspaceFile, type WorkspaceGitDiff, type WorkspaceGitStatus } from '$lib/api';
@@ -139,7 +140,7 @@
 		const cleanPath = path.trim();
 		const targetAgentId = activeAgentId;
 		if (!targetAgentId || !cleanPath) return;
-		if (!force && dirty && !window.confirm('Discard unsaved changes in this editor?')) return;
+		if (!force && dirty && !(await confirmAction('Discard unsaved changes in this editor?'))) return;
 		if (isImageFilePath(cleanPath)) {
 			onOpenImage(targetAgentId, cleanPath, nodeId);
 			return;
@@ -211,8 +212,14 @@
 		}
 	}
 
-	function handleAgentChange(nextId: string) {
-		if (dirty && !window.confirm('Discard unsaved changes before switching agents?')) return;
+	async function handleAgentChange(select: HTMLSelectElement) {
+		const nextId = select.value;
+		if (dirty) {
+			const previous = activeAgentId;
+			select.value = previous;
+			if (!(await confirmAction('Discard unsaved changes before switching agents?')) || activeAgentId !== previous) return;
+		}
+		select.value = nextId;
 		sequence += 1;
 		treeSequence += 1;
 		saveSequence += 1;
@@ -256,7 +263,7 @@
 		<select
 			aria-label="Editor agent"
 			value={activeAgentId}
-			onchange={(event) => handleAgentChange(event.currentTarget.value)}
+			onchange={(event) => handleAgentChange(event.currentTarget)}
 			class="max-w-36 rounded border border-input bg-background px-1.5 py-1 text-[11px]"
 		>
 			{#if agents.length === 0}<option value="">No agents</option>{/if}

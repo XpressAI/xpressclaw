@@ -493,6 +493,7 @@
 					<iframe
 						title={selectedHtmlPath || fetchedHtmlUrl || 'HTML app preview'}
 						src={htmlBlobUrl}
+						allow="microphone 'none'; camera 'none'; display-capture 'none'"
 						sandbox="allow-scripts allow-forms"
 						referrerpolicy="no-referrer"
 						class="h-full w-full border-0 bg-white"
@@ -504,6 +505,7 @@
 					<iframe
 						title={classifiedUrl.normalizedUrl}
 						src={classifiedUrl.normalizedUrl}
+						allow="microphone 'none'; camera 'none'; display-capture 'none'"
 						sandbox={classifiedUrl.sandbox}
 						referrerpolicy="no-referrer"
 						class="h-full w-full border-0 bg-white"
