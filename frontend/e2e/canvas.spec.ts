@@ -723,7 +723,7 @@ test.describe('Spatial Canvas workspace', () => {
 				},
 			}),
 		);
-		await page.route('**/api/tasks/task-parent/messages', (route) =>
+		await page.route('**/api/tasks/task-parent/messages*', (route) =>
 			route.fulfill({
 				json: [
 					{

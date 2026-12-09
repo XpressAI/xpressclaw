@@ -56,6 +56,10 @@ pub struct RecentByAgentParams {
 #[derive(Deserialize)]
 pub struct MessagesParams {
     pub after_id: Option<i64>,
+    pub before_id: Option<i64>,
+    pub limit: Option<i64>,
+    #[serde(default)]
+    pub paginated: bool,
 }
 
 #[derive(Deserialize)]
@@ -722,12 +726,8 @@ async fn update_task_status(
         board
             .complete_and_roll_up_with(&id, req.agent_id.as_deref(), |completed| {
                 let output = conversation
-                    .get_messages(&completed.id)
+                    .latest_assistant_content(&completed.id)
                     .unwrap_or_default()
-                    .into_iter()
-                    .rev()
-                    .find(|message| message.role == "assistant")
-                    .map(|message| message.content)
                     .unwrap_or_default();
                 if let Err(error) = workflows.on_task_completed(&completed.id, "completed", &output)
                 {
@@ -820,7 +820,20 @@ async fn get_messages(
     Path(id): Path<String>,
     Query(params): Query<MessagesParams>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    if params.after_id.is_some() && params.before_id.is_some() {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "use either 'after_id' or 'before_id', not both" })),
+        ));
+    }
     let conv = TaskConversation::new(state.db.clone());
+    if params.paginated || params.limit.is_some() || params.before_id.is_some() {
+        let limit = params.limit.unwrap_or(80).clamp(1, 500);
+        let page = conv
+            .get_messages_page(&id, params.after_id, params.before_id, limit)
+            .map_err(internal_error)?;
+        return Ok(Json(json!(page)));
+    }
     let messages = conv
         .get_messages_after(&id, params.after_id)
         .map_err(internal_error)?;
@@ -934,7 +947,7 @@ async fn get_activity(
             _ => internal_error(error),
         })?;
     let activity = SessionManager::new(state.db.clone())
-        .task_activity(
+        .task_activity_feed(
             &id,
             params.after,
             params.before,
@@ -3940,5 +3953,213 @@ flows:
         assert_eq!(active_only.status(), StatusCode::OK);
         let active_body = body_json(active_only.into_body()).await;
         assert_eq!(active_body["tasks"].as_array().unwrap().len(), 0);
+    }
+
+    #[tokio::test]
+    async fn paginated_task_messages_route_preserves_legacy_array_and_scopes_attachments() {
+        let (app, db) = test_app_with_db();
+        let board = TaskBoard::new(db.clone());
+        let task = board
+            .create(&CreateTask {
+                title: "Paginated route test".to_string(),
+                agent_id: Some("atlas".to_string()),
+                ..Default::default()
+            })
+            .unwrap();
+        let conv = TaskConversation::new(db.clone());
+        let mut ids = Vec::new();
+        for index in 0..5 {
+            let attachments = if index == 0 || index == 4 {
+                vec![
+                    xpressclaw_core::tasks::attachments::DecodedImageAttachment {
+                        name: format!("file-{index}.png"),
+                        mime_type: "image/png".to_string(),
+                        data: b"png".to_vec(),
+                    },
+                ]
+            } else {
+                Vec::new()
+            };
+            let msg = conv
+                .add_message_with_attachments(
+                    &task.id,
+                    if index % 2 == 0 { "user" } else { "assistant" },
+                    &format!("Msg {index}"),
+                    &attachments,
+                )
+                .unwrap();
+            ids.push(msg.id);
+        }
+
+        // Legacy bare route still returns a JSON array of all messages.
+        let legacy = app
+            .clone()
+            .oneshot(
+                Request::get(format!("/tasks/{}/messages", task.id))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(legacy.status(), StatusCode::OK);
+        assert_eq!(
+            body_json(legacy.into_body())
+                .await
+                .as_array()
+                .unwrap()
+                .len(),
+            5
+        );
+
+        // Legacy after_id route still returns a JSON array.
+        let legacy_after = app
+            .clone()
+            .oneshot(
+                Request::get(format!("/tasks/{}/messages?after_id={}", task.id, ids[3]))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(legacy_after.status(), StatusCode::OK);
+        let legacy_after_body = body_json(legacy_after.into_body()).await;
+        assert_eq!(legacy_after_body.as_array().unwrap().len(), 1);
+        assert_eq!(legacy_after_body[0]["id"], ids[4]);
+
+        // Paginated initial page returns newest `limit` messages + metadata + scoped attachments.
+        let first_page = app
+            .clone()
+            .oneshot(
+                Request::get(format!(
+                    "/tasks/{}/messages?paginated=true&limit=2",
+                    task.id
+                ))
+                .body(Body::empty())
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(first_page.status(), StatusCode::OK);
+        let first_body = body_json(first_page.into_body()).await;
+        assert_eq!(first_body["total"], 5);
+        assert_eq!(first_body["has_more_before"], true);
+        assert_eq!(first_body["has_more_after"], false);
+        let first_msgs = first_body["messages"].as_array().unwrap();
+        assert_eq!(first_msgs.len(), 2);
+        assert_eq!(first_msgs[0]["id"], ids[3]);
+        assert_eq!(first_msgs[1]["id"], ids[4]);
+        assert_eq!(first_msgs[1]["attachments"][0]["name"], "file-4.png");
+
+        // Cursor before_id loads older page with its attachments.
+        let second_page = app
+            .clone()
+            .oneshot(
+                Request::get(format!(
+                    "/tasks/{}/messages?before_id={}&limit=3",
+                    task.id, ids[3]
+                ))
+                .body(Body::empty())
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(second_page.status(), StatusCode::OK);
+        let second_body = body_json(second_page.into_body()).await;
+        assert_eq!(second_body["total"], 5);
+        assert_eq!(second_body["has_more_before"], false);
+        let second_msgs = second_body["messages"].as_array().unwrap();
+        assert_eq!(second_msgs.len(), 3);
+        assert_eq!(second_msgs[0]["id"], ids[0]);
+        assert_eq!(second_msgs[0]["attachments"][0]["name"], "file-0.png");
+
+        // Reject combining after_id and before_id.
+        let bad = app
+            .oneshot(
+                Request::get(format!(
+                    "/tasks/{}/messages?after_id={}&before_id={}",
+                    task.id, ids[0], ids[4]
+                ))
+                .body(Body::empty())
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn activity_route_slims_attempts_and_oversized_tool_payloads() {
+        let (app, db) = test_app_with_db();
+        let board = TaskBoard::new(db.clone());
+        let task = board
+            .create(&CreateTask {
+                title: "Heavy activity route".to_string(),
+                agent_id: Some("atlas".to_string()),
+                ..Default::default()
+            })
+            .unwrap();
+        let sessions = SessionManager::new(db.clone());
+        sessions.ensure("atlas", Some("Atlas")).unwrap();
+        db.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO task_queue (id, task_id, agent_id, status) VALUES (1, ?1, 'atlas', 'completed')",
+                [&task.id],
+            )
+        })
+        .unwrap();
+        let attempt = sessions
+            .create_attempt(
+                "atlas",
+                &task.id,
+                1,
+                "codex",
+                "task",
+                "task",
+                None,
+                &"H".repeat(25_000),
+            )
+            .unwrap();
+        sessions
+            .transition_attempt(&attempt.id, "completed", "Done", Some("Final answer"), None)
+            .unwrap();
+        sessions
+            .append_event(
+                "atlas",
+                xpressclaw_core::sessions::NewEvent {
+                    attempt_id: Some(&attempt.id),
+                    task_id: Some(&task.id),
+                    source_type: "acp",
+                    source_id: Some("codex"),
+                    event_type: "tool_call_update",
+                    summary: "Completed command",
+                    payload: json!({
+                        "toolCallId": "tool-1",
+                        "rawOutput": "L".repeat(50_000),
+                    }),
+                },
+            )
+            .unwrap();
+
+        let resp = app
+            .oneshot(
+                Request::get(format!("/tasks/{}/activity", task.id))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = body_json(resp.into_body()).await;
+        assert_eq!(body["attempts"][0]["prompt"], "");
+        assert_eq!(body["attempts"][0]["result"], "Final answer");
+        let tool_event = body["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|event| event["event_type"] == "tool_call_update")
+            .unwrap();
+        let raw_output = tool_event["payload"]["rawOutput"].as_str().unwrap();
+        assert!(raw_output.contains("[truncated,"));
+        assert!(raw_output.len() < 18_000);
     }
 }

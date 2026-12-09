@@ -16,13 +16,13 @@
 	let itemType = $derived(String(event.payload?.item_type ?? ''));
 	let isAgentUpdate = $derived(event.event_type === 'runner_progress' && itemType === 'agent_message');
 	let richText = $derived(event.event_type === 'agent_thought');
-	let richHtml = $derived((isAgentUpdate || richText) ? renderContent(event.summary, { openLinksInNewWindow: true, renderStructuredAgentMarkup: true, downloadAgentId: event.session_id }) : '');
+	let richHtml = $derived((isAgentUpdate || (richText && expanded)) ? renderContent(event.summary, { openLinksInNewWindow: true, renderStructuredAgentMarkup: true, downloadAgentId: event.session_id }) : '');
 	let isTool = $derived(event.event_type === 'tool_call');
-	let toolDiffs = $derived(extractToolDiffs(event));
-	let toolContent = $derived(toolContentText(event));
-	let toolOutput = $derived(toolOutputText(event));
-	let toolInput = $derived(toolInputText(event));
-	let details = $derived(detailText(event));
+	let toolDiffs = $derived(expanded && isTool ? extractToolDiffs(event) : []);
+	let toolContent = $derived(expanded && isTool ? toolContentText(event) : '');
+	let toolOutput = $derived(expanded && isTool ? toolOutputText(event) : '');
+	let toolInput = $derived(expanded && isTool ? toolInputText(event) : '');
+	let details = $derived(expanded ? detailText(event) : '');
 
 	function eventLabel(eventType: string): string {
 		const labels: Record<string, string> = {

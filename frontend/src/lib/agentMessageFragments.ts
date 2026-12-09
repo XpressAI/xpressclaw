@@ -24,15 +24,6 @@ function isSameAgentMessageStream(previous: SessionEvent, next: SessionEvent): b
 		&& previousMessageId !== nextMessageId;
 }
 
-function isNearSimultaneous(previous: SessionEvent, next: SessionEvent): boolean {
-	const previousTime = serverTimestampMs(previous.created_at);
-	const nextTime = serverTimestampMs(next.created_at);
-	return previousTime !== null
-		&& nextTime !== null
-		&& nextTime >= previousTime
-		&& nextTime - previousTime <= MAX_FRAGMENT_GAP_MS;
-}
-
 function isClearContinuation(previous: string, next: string): boolean {
 	const previousText = previous.trimEnd();
 	const nextText = next.trimStart();
@@ -51,19 +42,45 @@ function isClearContinuation(previous: string, next: string): boolean {
 		|| ((previousEndsWord || previousEndsContinuation) && nextStartsLowercase);
 }
 
-function hasMessageBoundary(previous: SessionEvent, next: SessionEvent, messages: TaskMessage[]): boolean {
-	const previousTime = serverTimestampMs(previous.created_at);
-	const nextTime = serverTimestampMs(next.created_at);
-	if (previousTime === null || nextTime === null) return true;
+interface MessageBoundaryPoint {
+	time: number;
+	rank: number;
+}
 
-	return messages.some((message) => {
-		const messageTime = serverTimestampMs(message.timestamp);
-		if (messageTime === null) return false;
-		const messageRank = message.role === 'user' ? 0 : 2;
-		const followsPrevious = messageTime > previousTime || (messageTime === previousTime && messageRank > 1);
-		const precedesNext = messageTime < nextTime || (messageTime === nextTime && messageRank < 1);
-		return followsPrevious && precedesNext;
-	});
+function buildMessageBoundaryPoints(messages: TaskMessage[]): MessageBoundaryPoint[] {
+	const points: MessageBoundaryPoint[] = [];
+	for (const message of messages) {
+		const time = serverTimestampMs(message.timestamp);
+		if (time === null) continue;
+		points.push({ time, rank: message.role === 'user' ? 0 : 2 });
+	}
+	points.sort((left, right) => left.time - right.time || left.rank - right.rank);
+	return points;
+}
+
+function hasMessageBoundary(
+	previousTime: number | null,
+	nextTime: number | null,
+	points: MessageBoundaryPoint[],
+): boolean {
+	if (previousTime === null || nextTime === null) return true;
+	if (points.length === 0) return false;
+
+	// Binary search for the first message strictly after (previousTime, rank=1).
+	let lo = 0;
+	let hi = points.length;
+	while (lo < hi) {
+		const mid = (lo + hi) >>> 1;
+		const point = points[mid];
+		if (point.time > previousTime || (point.time === previousTime && point.rank > 1)) {
+			hi = mid;
+		} else {
+			lo = mid + 1;
+		}
+	}
+	if (lo >= points.length) return false;
+	const candidate = points[lo];
+	return candidate.time < nextTime || (candidate.time === nextTime && candidate.rank < 1);
 }
 
 function joinFragments(previous: string, next: string): string {
@@ -88,6 +105,7 @@ export function coalesceAgentMessageFragments(
 	boundaryEventIds: ReadonlySet<number> = new Set(),
 ): SessionEvent[] {
 	const coalesced: SessionEvent[] = [];
+	let messagePoints: MessageBoundaryPoint[] | null = null;
 
 	for (const event of events) {
 		const previousIndex = coalesced.length - 1;
@@ -97,16 +115,27 @@ export function coalesceAgentMessageFragments(
 			&& !boundaryEventIds.has(event.id)
 			&& isCodexAgentMessage(previous)
 			&& isCodexAgentMessage(event)
-			&& isSameAgentMessageStream(previous, event)
-			&& isNearSimultaneous(previous, event)
-			&& !hasMessageBoundary(previous, event, messages)
-			&& isClearContinuation(previous.summary, event.summary)) {
-			coalesced[previousIndex] = {
-				...previous,
-				summary: joinFragments(previous.summary, event.summary),
-				created_at: event.created_at,
-			};
-			continue;
+			&& isSameAgentMessageStream(previous, event)) {
+			const previousTime = serverTimestampMs(previous.created_at);
+			const nextTime = serverTimestampMs(event.created_at);
+			const nearSimultaneous = previousTime !== null
+				&& nextTime !== null
+				&& nextTime >= previousTime
+				&& nextTime - previousTime <= MAX_FRAGMENT_GAP_MS;
+			if (nearSimultaneous) {
+				if (messagePoints === null) {
+					messagePoints = buildMessageBoundaryPoints(messages);
+				}
+				if (!hasMessageBoundary(previousTime, nextTime, messagePoints)
+					&& isClearContinuation(previous.summary, event.summary)) {
+					coalesced[previousIndex] = {
+						...previous,
+						summary: joinFragments(previous.summary, event.summary),
+						created_at: event.created_at,
+					};
+					continue;
+				}
+			}
 		}
 
 		coalesced.push(event);
