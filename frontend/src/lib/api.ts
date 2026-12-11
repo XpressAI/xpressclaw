@@ -410,6 +410,8 @@ export interface DashboardActiveWork {
 	queued_at: string;
 	started_at: string | null;
 	activity: string;
+	/** For queued task attempts, the blocker named in `activity`. */
+	waiting_for?: QueueWait;
 }
 
 export interface DashboardEvent {
@@ -1043,12 +1045,22 @@ export interface TaskCounts {
 	cancelled: number;
 }
 
+/** Why queued work has not started; mirrors the dispatcher's conditions. */
+export interface QueueWait {
+	kind: 'dependency' | 'review_reservation' | 'agent_busy' | 'session_turn';
+	task_id: string | null;
+	task_title: string | null;
+	message: string;
+}
+
 export interface TaskActivity {
 	attempts: WorkAttempt[];
 	events: SessionEvent[];
 	has_more_before: boolean;
 	has_more_after: boolean;
 	delegated_work?: DelegatedWork[];
+	/** What the task's queued response is waiting for, if anything specific. */
+	queue_wait?: QueueWait | null;
 }
 
 export interface TaskMessagesPage {

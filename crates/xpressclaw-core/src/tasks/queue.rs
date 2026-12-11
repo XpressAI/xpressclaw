@@ -11,6 +11,89 @@ use crate::error::{Error, Result};
 use crate::projects::ensure_project_accepts_work;
 use crate::sessions::SessionManager;
 
+// Conditions that hold a queued attempt back. Each is the tail of a
+// `SELECT ... FROM ...` over the candidate's `task_queue q` and
+// `work_attempts candidate` rows. `claim_at` requires none to match, and
+// `queued_wait` reports the first that does, so the two cannot drift apart.
+
+/// A prerequisite task is not completed yet (blocker: `dependency`).
+const UNFINISHED_DEPENDENCY: &str = "FROM task_dependencies d
+    JOIN tasks dependency ON dependency.id = d.depends_on_id
+    WHERE d.task_id = q.task_id AND dependency.status != 'completed'";
+
+/// Another attempt in the same session is still active (blocker: `active`).
+const ACTIVE_SESSION_TURN: &str = "FROM work_attempts active
+    WHERE active.session_id = candidate.session_id
+      AND active.id != candidate.id
+      AND active.status IN ('preparing', 'running', 'waiting_for_input', 'review')";
+
+/// The agent is already running other queued work (blocker: `active_dispatch`).
+const ACTIVE_AGENT_DISPATCH: &str = "FROM task_queue active_dispatch
+    JOIN work_attempts active_owner ON active_owner.id = active_dispatch.attempt_id
+    WHERE active_dispatch.agent_id = q.agent_id
+      AND active_dispatch.status = 'running'
+      AND (
+          active_owner.status NOT IN ('completed', 'failed', 'cancelled', 'interrupted')
+          OR active_owner.container_id IS NOT NULL
+      )";
+
+/// The agent's lane is reserved while another task's pull request awaits
+/// review (ADR-035; blocker: `monitored_task`).
+const REVIEW_RESERVATION: &str = "FROM task_pull_requests monitored_pr
+    JOIN tasks monitored_task ON monitored_task.id = monitored_pr.task_id
+    WHERE monitored_pr.agent_id = q.agent_id
+      AND monitored_pr.task_id != q.task_id
+      AND monitored_pr.status IN ('waiting', 'attention')
+      AND monitored_task.status NOT IN ('completed', 'cancelled')";
+
+/// Why a queued attempt has not started.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QueueWaitKind {
+    /// A prerequisite task is unfinished.
+    Dependency,
+    /// The agent's lane is reserved by another task's pull-request review.
+    ReviewReservation,
+    /// The agent is working on another task.
+    AgentBusy,
+    /// An earlier turn of the same session is still active.
+    SessionTurn,
+}
+
+/// The first condition holding a queued attempt back, with the task causing it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QueueWait {
+    pub kind: QueueWaitKind,
+    pub task_id: Option<String>,
+    pub task_title: Option<String>,
+    pub message: String,
+}
+
+impl QueueWait {
+    fn new(kind: QueueWaitKind, task_id: Option<String>, task_title: Option<String>) -> Self {
+        let title = task_title
+            .as_deref()
+            .map(|title| format!("\u{201c}{title}\u{201d}"))
+            .unwrap_or_else(|| "another task".into());
+        let message = match kind {
+            QueueWaitKind::Dependency => format!("Waiting for prerequisite {title} to complete"),
+            QueueWaitKind::ReviewReservation => {
+                format!("Waiting for the pull-request review on {title}")
+            }
+            QueueWaitKind::AgentBusy => format!("Waiting for the Agent to finish {title}"),
+            QueueWaitKind::SessionTurn => {
+                "Waiting for the Agent's current turn in this session".into()
+            }
+        };
+        Self {
+            kind,
+            task_id,
+            task_title,
+            message,
+        }
+    }
+}
+
 /// A queued task item for native attempt dispatch.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct QueueItem {
@@ -873,6 +956,87 @@ impl TaskQueue {
         self.claim_at(None, chrono::Utc::now())
     }
 
+    /// Explain why a queued attempt has not started, using the same
+    /// conditions `claim_at` checks. `None` means nothing specific holds it
+    /// back; it is waiting for dispatcher capacity.
+    pub fn queued_wait(&self, attempt_id: &str) -> Result<Option<QueueWait>> {
+        // Ordered by what the user can act on: prerequisites, then a review
+        // reservation, then the Agent's other work.
+        let checks = [
+            (
+                QueueWaitKind::Dependency,
+                "dependency.id",
+                UNFINISHED_DEPENDENCY,
+            ),
+            (
+                QueueWaitKind::ReviewReservation,
+                "monitored_task.id",
+                REVIEW_RESERVATION,
+            ),
+            (
+                QueueWaitKind::AgentBusy,
+                "active_dispatch.task_id",
+                ACTIVE_AGENT_DISPATCH,
+            ),
+            (
+                QueueWaitKind::SessionTurn,
+                "active.task_id",
+                ACTIVE_SESSION_TURN,
+            ),
+        ];
+        self.db.with_conn(|conn| {
+            for (kind, blocker, condition) in checks {
+                let found: Option<Option<String>> = conn
+                    .query_row(
+                        &format!(
+                            "SELECT (SELECT {blocker} {condition} LIMIT 1)
+                             FROM task_queue q
+                             JOIN work_attempts candidate ON candidate.id = q.attempt_id
+                             WHERE q.attempt_id = ?1 AND q.status = 'queued'
+                               AND candidate.status = 'queued'
+                               AND EXISTS (SELECT 1 {condition})"
+                        ),
+                        [attempt_id],
+                        |row| row.get(0),
+                    )
+                    .optional()?;
+                let Some(task_id) = found else {
+                    continue;
+                };
+                let task_title = match task_id.as_deref() {
+                    Some(id) => conn
+                        .query_row("SELECT title FROM tasks WHERE id = ?1", [id], |row| {
+                            row.get(0)
+                        })
+                        .optional()?,
+                    None => None,
+                };
+                return Ok(Some(QueueWait::new(kind, task_id, task_title)));
+            }
+            Ok(None)
+        })
+    }
+
+    /// `queued_wait` for the task's oldest queued attempt, if it has one.
+    pub fn queued_wait_for_task(&self, task_id: &str) -> Result<Option<QueueWait>> {
+        let attempt_id: Option<String> = self.db.with_conn(|conn| {
+            Ok::<_, Error>(
+                conn.query_row(
+                    "SELECT attempt_id FROM task_queue
+                     WHERE task_id = ?1 AND status = 'queued' AND attempt_id IS NOT NULL
+                     ORDER BY queued_at, id LIMIT 1",
+                    [task_id],
+                    |row| row.get(0),
+                )
+                .optional()?,
+            )
+        })?;
+        match attempt_id {
+            Some(attempt_id) => self.queued_wait(&attempt_id),
+            None => Ok(None),
+        }
+    }
+
     pub(crate) fn claim_at(
         &self,
         agent_id: Option<&str>,
@@ -900,43 +1064,16 @@ impl TaskQueue {
                                 JOIN agents bound ON bound.id=b.local_agent_id AND bound.project_id=b.local_project_id
                                 WHERE c.attempt_id=candidate.id AND c.status='accepted' AND c.lease_until > unixepoch(?1)
                                   AND b.active=1 AND b.generation=c.binding_generation AND b.local_agent_id=q.agent_id AND t.agent_id=q.agent_id AND b.local_project_id=t.project_id))
-                           AND NOT EXISTS (
-                               SELECT 1 FROM task_dependencies d
-                               JOIN tasks dependency ON dependency.id = d.depends_on_id
-                               WHERE d.task_id = q.task_id AND dependency.status != 'completed'
-                           )
-                           AND NOT EXISTS (
-                               SELECT 1 FROM work_attempts active
-                               WHERE active.session_id = candidate.session_id
-                                 AND active.id != candidate.id
-                                 AND active.status IN (
-                                     'preparing', 'running', 'waiting_for_input', 'review'
-                                 )
-                           )
-                           AND NOT EXISTS (
-                               SELECT 1 FROM task_queue active_dispatch
-                               JOIN work_attempts active_owner
-                                 ON active_owner.id = active_dispatch.attempt_id
-                               WHERE active_dispatch.agent_id = q.agent_id
-                                 AND active_dispatch.status = 'running'
-                                 AND (
-                                     active_owner.status NOT IN (
-                                         'completed', 'failed', 'cancelled', 'interrupted'
-                                     )
-                                     OR active_owner.container_id IS NOT NULL
-                                 )
-                           )
-                           AND NOT EXISTS (
-                               SELECT 1 FROM task_pull_requests monitored_pr
-                               JOIN tasks monitored_task
-                                 ON monitored_task.id = monitored_pr.task_id
-                               WHERE monitored_pr.agent_id = q.agent_id
-                                 AND monitored_pr.task_id != q.task_id
-                                 AND monitored_pr.status IN ('waiting', 'attention')
-                                 AND monitored_task.status NOT IN ('completed', 'cancelled')
-                           )
+                           AND NOT EXISTS (SELECT 1 {unfinished_dependency})
+                           AND NOT EXISTS (SELECT 1 {active_session_turn})
+                           AND NOT EXISTS (SELECT 1 {active_agent_dispatch})
+                           AND NOT EXISTS (SELECT 1 {review_reservation})
                          ORDER BY t.priority DESC, t.position, q.queued_at, q.id LIMIT 1",
-                            eligible = super::planning::ELIGIBLE.replace("{recovery_grant}", &super::delegation_notifications::recovery_grant_sql())
+                            eligible = super::planning::ELIGIBLE.replace("{recovery_grant}", &super::delegation_notifications::recovery_grant_sql()),
+                            unfinished_dependency = UNFINISHED_DEPENDENCY,
+                            active_session_turn = ACTIVE_SESSION_TURN,
+                            active_agent_dispatch = ACTIVE_AGENT_DISPATCH,
+                            review_reservation = REVIEW_RESERVATION,
                         ),
                         rusqlite::params![
                             now.to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
@@ -1861,6 +1998,74 @@ mod tests {
             .unwrap();
         assert_eq!(queue.claim_next().unwrap().unwrap().id, follow_up.id);
         assert_eq!(queue.get(waiting.id).unwrap().status, "queued");
+    }
+
+    fn create_for(board: &TaskBoard, agent: &str, title: &str) -> crate::tasks::board::Task {
+        board
+            .create(&CreateTask {
+                title: title.into(),
+                agent_id: Some(agent.into()),
+                ..Default::default()
+            })
+            .unwrap()
+    }
+
+    #[test]
+    fn queued_wait_names_the_review_holding_the_agent_lane() {
+        use crate::workers::github_review::GithubReviewManager;
+
+        let (db, queue) = setup();
+        let board = TaskBoard::new(db.clone());
+        let review_task = create_for(&board, "atlas", "Await PR review");
+        let next_task = create_for(&board, "atlas", "Must wait for review");
+        GithubReviewManager::new(db.clone())
+            .register(
+                &review_task.id,
+                "atlas",
+                "XpressAI/example",
+                "https://github.com/XpressAI/example/pull/7",
+            )
+            .unwrap();
+        queue.enqueue(&next_task.id, "atlas").unwrap();
+        assert!(queue.claim_next().unwrap().is_none());
+
+        let wait = queue.queued_wait_for_task(&next_task.id).unwrap().unwrap();
+        assert_eq!(wait.kind, QueueWaitKind::ReviewReservation);
+        assert_eq!(wait.task_id.as_deref(), Some(review_task.id.as_str()));
+        assert_eq!(wait.task_title.as_deref(), Some("Await PR review"));
+        assert_eq!(
+            wait.message,
+            "Waiting for the pull-request review on \u{201c}Await PR review\u{201d}"
+        );
+    }
+
+    #[test]
+    fn queued_wait_names_the_task_the_agent_is_running() {
+        let (db, queue) = setup();
+        let board = TaskBoard::new(db.clone());
+        let running = create_for(&board, "atlas", "Long build");
+        let next_task = create_for(&board, "atlas", "Next request");
+        queue.enqueue(&running.id, "atlas").unwrap();
+        assert_eq!(queue.claim_next().unwrap().unwrap().task_id, running.id);
+        queue.enqueue(&next_task.id, "atlas").unwrap();
+        assert!(queue.claim_next().unwrap().is_none());
+
+        let wait = queue.queued_wait_for_task(&next_task.id).unwrap().unwrap();
+        assert_eq!(wait.kind, QueueWaitKind::AgentBusy);
+        assert_eq!(wait.task_id.as_deref(), Some(running.id.as_str()));
+    }
+
+    #[test]
+    fn queued_wait_is_none_when_only_capacity_remains() {
+        let (db, queue) = setup();
+        let board = TaskBoard::new(db.clone());
+        let task = create_for(&board, "atlas", "Ready to run");
+        queue.enqueue(&task.id, "atlas").unwrap();
+
+        // Nothing specific holds it back, and the dispatcher would claim it.
+        assert_eq!(queue.queued_wait_for_task(&task.id).unwrap(), None);
+        assert_eq!(queue.claim_next().unwrap().unwrap().task_id, task.id);
+        assert_eq!(queue.queued_wait_for_task(&task.id).unwrap(), None);
     }
 
     #[test]

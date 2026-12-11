@@ -958,6 +958,10 @@ async fn get_activity(
     let mut result = json!(activity);
     result["delegated_work"] =
         json!(xpressclaw_core::tasks::delegation::list(&state.db, &id).map_err(internal_error)?);
+    // What a queued response is waiting for, so the UI can name the blocker.
+    result["queue_wait"] = json!(TaskQueue::new(state.db.clone())
+        .queued_wait_for_task(&id)
+        .map_err(internal_error)?);
     Ok(Json(result))
 }
 
