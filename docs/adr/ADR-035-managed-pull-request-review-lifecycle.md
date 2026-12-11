@@ -92,7 +92,10 @@ and ordinary tasks no longer report completion while review is outstanding.
 Feedback handling survives control-plane restarts without consuming model or
 container time. Because the queue lane is reserved, a long review can delay
 other tasks assigned to the same agent; users can explicitly cancel the task
-when they need to override that ordering.
+when they need to override that ordering. Queued work held by a reservation says so: the task view
+and dashboard name the task whose review holds the lane and link to it, using
+the same conditions the dispatcher checks (`TaskQueue::queued_wait`), rather
+than a generic wait for an Agent slot.
 
 The GitHub MCP source is embedded in the XpressClaw binary at runtime. An app
 upgrade therefore applies lifecycle behavior even when an otherwise compatible

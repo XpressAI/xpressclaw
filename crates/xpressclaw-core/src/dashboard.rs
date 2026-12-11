@@ -131,6 +131,10 @@ pub struct DashboardActiveWork {
     pub queued_at: String,
     pub started_at: Option<String>,
     pub activity: String,
+    /// For queued task attempts, what is holding them back (see
+    /// `TaskQueue::queued_wait`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub waiting_for: Option<crate::tasks::queue::QueueWait>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -864,6 +868,24 @@ impl DashboardManager {
     }
 
     fn active_work(&self, project_id: Option<&str>) -> Result<Vec<DashboardActiveWork>> {
+        let mut active_work = self.active_work_rows(project_id)?;
+        // Queued attempts name their real blocker instead of a generic slot
+        // wait. Resolved after the row query so each lookup uses its own
+        // connection.
+        let queue = crate::tasks::queue::TaskQueue::new(self.db.clone());
+        for work in &mut active_work {
+            if work.work_kind != "attempt" || work.phase != "queued" {
+                continue;
+            }
+            if let Some(wait) = queue.queued_wait(&work.work_id)? {
+                work.activity = safe_preview(&wait.message, 240);
+                work.waiting_for = Some(wait);
+            }
+        }
+        Ok(active_work)
+    }
+
+    fn active_work_rows(&self, project_id: Option<&str>) -> Result<Vec<DashboardActiveWork>> {
         self.db.with_conn(|conn| {
             let mut statement = conn.prepare(
                 "SELECT work_kind, work_id, project_id, project_name, agent_id,
@@ -934,6 +956,7 @@ impl DashboardManager {
                         queued_at: row.get(11)?,
                         started_at: row.get(12)?,
                         activity: safe_preview(&row.get::<_, String>(13)?, 240),
+                        waiting_for: None,
                     })
                 })?
                 .collect::<std::result::Result<Vec<_>, _>>()?;

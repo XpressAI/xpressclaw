@@ -329,6 +329,8 @@ async function mockApi(
 		taskMessages?: Record<string, unknown>[];
 		taskActivityEvents?: Record<string, unknown>[];
 		taskAttempts?: Record<string, unknown>[];
+		/** `queue_wait` returned with the task's activity. */
+		queueWait?: Record<string, unknown>;
 		taskErrorDismissals?: Map<string, string>;
 		taskErrorDismissalRequests?: string[];
 		attemptResult?: string;
@@ -1458,6 +1460,9 @@ async function mockApi(
 			return;
 		}
 
+		if (options.queueWait && path === `/api/tasks/${taskId}/activity` && response && typeof response === 'object') {
+			response = { ...(response as Record<string, unknown>), queue_wait: options.queueWait };
+		}
 		await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(response) });
 	});
 }
@@ -8048,6 +8053,36 @@ for (const width of [390, 1440]) {
 		await expect(page.getByText('The agent is queued to respond', { exact: true })).toHaveCount(0);
 	});
 }
+
+test('a queued response names the review that holds the agent', async ({ page }) => {
+	const queueWait = {
+		kind: 'review_reservation',
+		task_id: 'pr-review-task',
+		task_title: 'Get up to date with current PRs',
+		message: 'Waiting for the pull-request review on “Get up to date with current PRs”',
+	};
+	await mockApi(page, {
+		taskStatus: 'in_progress', taskActivityStatus: 'in_progress',
+		taskAttempts: [attempt('queued', 10_000, null, null, { trigger_message_id: 2 })],
+		queueWait,
+	});
+	await page.goto(`/tasks/${taskId}`);
+
+	const wait = page.locator('[data-queue-wait="review_reservation"]');
+	await expect(wait).toContainText(queueWait.message);
+	await expect(wait.getByRole('link', { name: 'Open the blocking task' })).toHaveAttribute('href', '/tasks/pr-review-task');
+	await expect(page.getByText('The agent is queued to respond', { exact: true })).toHaveCount(0);
+});
+
+test('a queued response without a specific blocker keeps the generic label', async ({ page }) => {
+	await mockApi(page, {
+		taskStatus: 'in_progress', taskActivityStatus: 'in_progress',
+		taskAttempts: [attempt('queued', 10_000, null, null, { trigger_message_id: 2 })],
+	});
+	await page.goto(`/tasks/${taskId}`);
+	await expect(page.getByText('The agent is queued to respond', { exact: true })).toBeVisible();
+	await expect(page.getByRole('link', { name: 'Open the blocking task' })).toHaveCount(0);
+});
 
 test('delegated work refreshes on quiet polls and freezes completed duration', async ({ page }) => {
 	const state = await delegatedApi(page);

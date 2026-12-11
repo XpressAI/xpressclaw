@@ -13,7 +13,7 @@
 	import { tasks, agents, sessions, workspaces, ApiError } from '$lib/api';
 	import { isTransientRefreshError, subscribeLiveUpdates, subscribeLiveUpdatesVisibility, usePaneActive, useReportPaneRetainState, type UiDomain } from '$lib/liveUpdates';
 	import { selectChoices, isModelOption, isReasoningOption, isAdditionalModelOption, reconcileConfig, duplicatesReasoningMode } from '$lib/acpConfig';
-	import type { TaskControlSnapshot, AcpCommand, AcpConfigOption, AcpModeState, DelegatedWork, Task, TaskMessage, Agent, WorkAttempt, SessionEvent, ImageAttachmentUpload, GitChange, TaskDirectory, TaskDirectoryFile, WorkspaceGitStatus, MessageVisualization } from '$lib/api';
+	import type { TaskControlSnapshot, AcpCommand, AcpConfigOption, AcpModeState, DelegatedWork, QueueWait, Task, TaskMessage, Agent, WorkAttempt, SessionEvent, ImageAttachmentUpload, GitChange, TaskDirectory, TaskDirectoryFile, WorkspaceGitStatus, MessageVisualization } from '$lib/api';
 	import { timeAgo, openExternal } from '$lib/utils';
 	import { serverTimestampMs } from '$lib/serverTime';
 	import { renderContent } from '$lib/formatMessage';
@@ -171,6 +171,9 @@
 	let activityEvents = $state<SessionEvent[]>([]);
 	let subtaskList = $state<Task[]>([]);
 	let delegatedWork = $state<DelegatedWork[]>([]);
+	let queueWait = $state<QueueWait | null>(null);
+	// Prerequisites already have their own explanation above the queue line.
+	let queueBlocker = $derived(queueWait && queueWait.kind !== 'dependency' ? queueWait : null);
 	let planSteps = $derived(subtaskList.filter(item => item.provenance === 'native_plan'));
 	let agentList = $state<Agent[]>([]);
 	let taskProjectId = $derived(task?.project_id || agentList.find((agent) => agent.id === task?.agent_id)?.project_id || null);
@@ -1300,6 +1303,7 @@
 			userLoadedEarlierMessages = false;
 			applyAttempts(activity.attempts);
 			delegatedWork = activity.delegated_work ?? [];
+			queueWait = activity.queue_wait ?? null;
 			activityEvents = activity.events;
 			hasEarlierActivity = activity.has_more_before;
 			subtaskList = subResult.tasks;
@@ -1578,6 +1582,8 @@
 			applyAttempts(newActivity.attempts);
 			const nextDelegated = newActivity.delegated_work ?? [];
 			if (!sameSnapshot(delegatedWork, nextDelegated)) delegatedWork = nextDelegated;
+			const nextQueueWait = newActivity.queue_wait ?? null;
+			if (!sameSnapshot(queueWait, nextQueueWait)) queueWait = nextQueueWait;
 			if (!sameSnapshot(subtaskList, subResult.tasks)) subtaskList = subResult.tasks;
 			let shouldScroll = false;
 			if (initialLoad) {
@@ -2810,7 +2816,12 @@
 							{#if queuedAttempt}<p class="text-xs text-muted-foreground">Your message is saved and will run when these prerequisites are complete.</p>{/if}
 						</div>
 					{:else if queuedAttempt}
-						<div class="py-2 pl-10"><AgentLoading label="The agent is queued to respond" phase="queued" startedAt={queuedAttempt.response_queued_at ?? queuedAttempt.created_at} /></div>
+						<div class="py-2 pl-10" data-queue-wait={queueBlocker?.kind}>
+							<AgentLoading label={queueBlocker?.message ?? 'The agent is queued to respond'} phase="queued" startedAt={queuedAttempt.response_queued_at ?? queuedAttempt.created_at} />
+							{#if queueBlocker?.task_id && queueBlocker.task_id !== task.id}
+								<a class="mt-1 inline-block text-xs text-muted-foreground underline hover:text-foreground" href="/tasks/{queueBlocker.task_id}">Open the blocking task</a>
+							{/if}
+						</div>
 					{:else if task.status === 'waiting_for_input'}
 						<div class="flex items-center gap-2 text-xs text-orange-400">
 							<span class="h-2 w-2 rounded-full bg-orange-400 animate-pulse"></span>
