@@ -37,7 +37,8 @@ class VerifyAppIconEntitlementsTest(unittest.TestCase):
     def test_reads_audio_input_entitlement_from_signed_macos_binary(self):
         with tempfile.TemporaryDirectory() as tmpdir:
             signed_bin = Path(tmpdir) / 'signed-with-entitlements'
-            shutil.copy2('/usr/bin/true', signed_bin)
+            shutil.copyfile('/usr/bin/true', signed_bin)
+            signed_bin.chmod(0o755)
             subprocess.run(
                 [
                     'codesign',
@@ -55,7 +56,8 @@ class VerifyAppIconEntitlementsTest(unittest.TestCase):
             self.assertIs(entitlements.get('com.apple.security.device.audio-input'), True)
 
             plain_bin = Path(tmpdir) / 'signed-without-entitlements'
-            shutil.copy2('/usr/bin/true', plain_bin)
+            shutil.copyfile('/usr/bin/true', plain_bin)
+            plain_bin.chmod(0o755)
             subprocess.run(
                 ['codesign', '--force', '--sign', '-', str(plain_bin)],
                 check=True,
