@@ -25,6 +25,53 @@ let httpCalls = 0;
 let cancellationStarted;
 const cancelling = new Promise((done) => { cancellationStarted = done; });
 
+const requiredMcpTools = [
+  { server: 'github', tool: 'gh' },
+  { server: 'xpressclaw', tool: 'list_project_tasks' },
+  { server: 'http-fixture', tool: 'network_probe' },
+];
+
+function parsePromptMcpTools(systemInstruction) {
+  const text = (systemInstruction?.parts ?? []).map((part) => part.text ?? '').join('\n');
+  const match = text.match(/<mcp_servers>([\s\S]*?)<\/mcp_servers>/);
+  const byServer = new Map();
+  if (!match) return byServer;
+  let currentServer = null;
+  let inFence = false;
+  for (const rawLine of match[1].split('\n')) {
+    const line = rawLine.trim();
+    if (line.startsWith('```')) {
+      inFence = !inFence;
+      continue;
+    }
+    if (inFence || !line || line === 'Eager:' || line === 'Lazy:') continue;
+    if (line.startsWith('# ')) {
+      currentServer = line.slice(2).trim();
+      if (!byServer.has(currentServer)) byServer.set(currentServer, new Set());
+    } else if (currentServer) {
+      byServer.get(currentServer).add(line);
+    }
+  }
+  return byServer;
+}
+
+function mcpCallFor(tools, systemInstruction, server, tool, args) {
+  const eagerName = `mcp_${server}_${tool}`;
+  if (tools.some((entry) => entry.name === eagerName)) {
+    return { name: eagerName, args };
+  }
+  assert.ok(
+    tools.some((entry) => entry.name === 'call_mcp_tool'),
+    `Missing injected tool: ${eagerName} (and call_mcp_tool is unavailable)`,
+  );
+  const promptTools = parsePromptMcpTools(systemInstruction);
+  assert.ok(
+    promptTools.get(server)?.has(tool),
+    `Missing injected MCP tool in <mcp_servers>: ${server}/${tool}`,
+  );
+  return { name: 'call_mcp_tool', args: { ServerName: server, ToolName: tool, Arguments: args } };
+}
+
 function stream(response, parts) {
   response.writeHead(200, { 'content-type': 'text/event-stream' });
   response.end(`data: ${JSON.stringify({
@@ -74,12 +121,12 @@ const server = createServer(async (request, response) => {
         cancellationStarted();
         return;
       }
-      for (const name of ['mcp_github_gh', 'mcp_xpressclaw_list_project_tasks', 'mcp_http-fixture_network_probe']) {
-        assert.ok(tools.some((tool) => tool.name === name), `Missing injected tool: ${name}`);
+      for (const { server, tool } of requiredMcpTools) {
+        mcpCallFor(tools, body.systemInstruction, server, tool, {});
       }
       const calls = [
-        { name: 'mcp_xpressclaw_list_project_tasks', args: { toolSummary: 'List project tasks' } },
-        { name: 'mcp_http-fixture_network_probe', args: { toolSummary: 'Check HTTP MCP' } },
+        mcpCallFor(tools, body.systemInstruction, 'xpressclaw', 'list_project_tasks', { toolSummary: 'List project tasks' }),
+        mcpCallFor(tools, body.systemInstruction, 'http-fixture', 'network_probe', { toolSummary: 'Check HTTP MCP' }),
         { name: 'run_command', args: { CommandLine: "printf 'permission-ok' > command-result", toolSummary: 'Write smoke fixture', WaitMsBeforeAsync: 1000 } },
       ];
       const call = calls[modelStep++];
@@ -183,6 +230,7 @@ try {
   const thought = session.configOptions.find((option) => option.category === 'thought_level');
   await processClient.request('session/set_config_option', { sessionId, configId: thought.id, value: thought.options.at(-1).value });
   const prompted = await processClient.request('session/prompt', { sessionId, prompt: [{ type: 'text', text: 'Exercise the smoke tools and reply.' }] });
+  if (fixtureError) throw fixtureError;
   assert.equal(prompted.stopReason, 'end_turn');
   assert.equal(await readFile(join(cwd, 'command-result'), 'utf8'), 'permission-ok');
   assert.ok(processClient.permissions > 0);
