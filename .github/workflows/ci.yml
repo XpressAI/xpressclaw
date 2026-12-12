@@ -66,6 +66,9 @@ jobs:
       - name: Verify adaptive icon catalog
         run: python3 scripts/verify-app-icon.py --catalog-only
 
+      - name: Verify macOS entitlement check
+        run: python3 -m unittest scripts/tests/test_verify_app_icon.py
+
   macos-desktop:
     name: macOS Desktop
     needs: lint
