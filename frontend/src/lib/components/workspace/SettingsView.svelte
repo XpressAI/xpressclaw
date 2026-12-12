@@ -5,6 +5,7 @@
 	const loaders = {
 		'settings-server': () => import('../../../routes/settings/server/+page.svelte'),
 		'settings-connect': () => import('../../../routes/settings/connect/+page.svelte'),
+		'settings-mobile': () => import('../../../routes/settings/mobile/+page.svelte'),
 		'settings-collaboration': () => import('../../../routes/settings/collaboration/+page.svelte'),
 		'settings-proxy': () => import('../../../routes/settings/proxy/+page.svelte'),
 		'settings-mcp': () => import('../../../routes/settings/mcp/+page.svelte'),

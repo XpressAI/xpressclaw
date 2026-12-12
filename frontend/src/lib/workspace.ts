@@ -37,6 +37,7 @@ export type WorkspaceTabKind =
 	| 'settings-sync'
 	| 'settings-speech'
 	| 'settings-connect'
+	| 'settings-mobile'
 	| 'settings-server';
 
 export interface WorkspaceTab {
@@ -147,12 +148,13 @@ export function describeWorkspacePath(route: string): Omit<WorkspaceTab, 'id' | 
 	if (pathname === '/settings/sync') return { path: route, kind: 'settings-sync', title: 'Settings', resourceId: null };
 	if (pathname === '/settings/speech') return { path: route, kind: 'settings-speech', title: 'Settings', resourceId: null };
 	if (pathname === '/settings/connect') return { path: route, kind: 'settings-connect', title: 'Settings', resourceId: null };
+	if (pathname === '/settings/mobile') return { path: route, kind: 'settings-mobile', title: 'Settings', resourceId: null };
 	return { path: '/settings', kind: 'settings', title: 'Settings', resourceId: null };
 }
 
 export function sameWorkspaceTab(tab: WorkspaceTab, route: string): boolean {
 	const next = describeWorkspacePath(route);
-	const settingsKinds: WorkspaceTabKind[] = ['settings', 'settings-proxy', 'settings-collaboration', 'settings-mcp', 'settings-sync', 'settings-speech', 'settings-connect', 'settings-server'];
+	const settingsKinds: WorkspaceTabKind[] = ['settings', 'settings-proxy', 'settings-collaboration', 'settings-mcp', 'settings-sync', 'settings-speech', 'settings-connect', 'settings-mobile', 'settings-server'];
 	const automationKinds: WorkspaceTabKind[] = ['automations', 'schedules', 'workflows'];
 	if (settingsKinds.includes(tab.kind) && settingsKinds.includes(next.kind)) return true;
 	if (automationKinds.includes(tab.kind) && automationKinds.includes(next.kind)) return true;

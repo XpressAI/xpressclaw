@@ -385,6 +385,14 @@ pub async fn serve_on_with_bound_callback(
             _ = lease_shutdown.cancelled() => {},
         }
     });
+    let mobile_state = state.clone();
+    let mobile_shutdown = shutdown.clone();
+    tokio::spawn(async move {
+        tokio::select! {
+            _ = crate::mobile::run(mobile_state) => {},
+            _ = mobile_shutdown.cancelled() => {},
+        }
+    });
 
     // Consume tasks with ACP agent processes inside retained project
     // containers. The former harness dispatcher and desired-state agent
