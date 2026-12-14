@@ -41,6 +41,7 @@ pub const HARNESS_RUNTIME_MOUNT: &str = "/opt/xpressclaw/harnesses";
 const DB_STATE_KEY: &str = "harness_runtime_state:v1";
 const RESULT_MARKER: &str = "__XPRESSCLAW_HARNESS_RESULT__:";
 const UPSTREAM_CACHE_TTL: Duration = Duration::from_secs(300);
+const UPSTREAM_FAILURE_COOLDOWN: Duration = Duration::from_secs(600);
 const HOST_VERSION_CACHE_TTL: Duration = Duration::from_secs(60);
 const MAX_RETAINED_VERSIONS: usize = 4;
 
@@ -341,6 +342,11 @@ pub struct HarnessRuntimeManager {
     /// during this process lifetime so a broken or offline upstream never
     /// causes repeated stalls before every turn.
     auto_update_attempts: std::sync::Mutex<HashMap<String, String>>,
+    /// Cooldown timestamps after failed upstream version resolution in
+    /// `maybe_auto_update_for_host_mismatch` so offline/unreachable upstreams
+    /// do not stall every subsequent turn before `auto_update_attempts` can be
+    /// populated.
+    upstream_failure_cooldown: std::sync::Mutex<HashMap<String, Instant>>,
     http: reqwest::Client,
 }
 
@@ -361,6 +367,7 @@ impl HarnessRuntimeManager {
             registry_cache: AsyncMutex::new(None),
             host_cache: AsyncMutex::new(HashMap::new()),
             auto_update_attempts: std::sync::Mutex::new(HashMap::new()),
+            upstream_failure_cooldown: std::sync::Mutex::new(HashMap::new()),
             http: build_http_client(),
         }
     }
@@ -374,8 +381,32 @@ impl HarnessRuntimeManager {
             registry_cache: AsyncMutex::new(None),
             host_cache: AsyncMutex::new(HashMap::new()),
             auto_update_attempts: std::sync::Mutex::new(HashMap::new()),
+            upstream_failure_cooldown: std::sync::Mutex::new(HashMap::new()),
             http: build_http_client(),
         }
+    }
+
+    fn is_in_upstream_failure_cooldown(&self, kind: &str) -> bool {
+        let mut failures = self.upstream_failure_cooldown.lock().unwrap();
+        match failures.get(kind) {
+            Some(failed_at) if failed_at.elapsed() < UPSTREAM_FAILURE_COOLDOWN => true,
+            Some(_) => {
+                failures.remove(kind);
+                false
+            }
+            None => false,
+        }
+    }
+
+    fn record_upstream_failure(&self, kind: &str) {
+        self.upstream_failure_cooldown
+            .lock()
+            .unwrap()
+            .insert(kind.to_string(), Instant::now());
+    }
+
+    fn clear_upstream_failure(&self, kind: &str) {
+        self.upstream_failure_cooldown.lock().unwrap().remove(kind);
     }
 
     fn kind_lock(&self, kind: &str) -> Arc<AsyncMutex<()>> {
@@ -479,6 +510,7 @@ impl HarnessRuntimeManager {
                 resolved: resolved.clone(),
             },
         );
+        self.clear_upstream_failure(kind);
         Ok(resolved)
     }
 
@@ -880,6 +912,39 @@ impl HarnessRuntimeManager {
         let resolved = self
             .resolve_specific_or_latest(kind, requested_version)
             .await?;
+        self.install_resolved_locked(docker, resolved, installer_image_hint)
+            .await
+    }
+
+    /// Install an already-resolved upstream harness spec into the shared
+    /// `xpressclaw-harnesses` volume under the per-kind lock. Reusing the
+    /// resolved spec avoids re-querying upstream and works for ACP Registry
+    /// binary harnesses that do not accept an arbitrary version override.
+    pub async fn install_resolved(
+        &self,
+        docker: &DockerManager,
+        resolved: ResolvedUpstreamHarness,
+        installer_image_hint: Option<&str>,
+    ) -> Result<HarnessUpdateOutcome> {
+        if !supports_live_update(&resolved.kind) {
+            return Err(Error::Backend(format!(
+                "Harness '{}' does not support live runtime updates",
+                resolved.kind
+            )));
+        }
+        let lock = self.kind_lock(&resolved.kind);
+        let _guard = lock.lock().await;
+        self.install_resolved_locked(docker, resolved, installer_image_hint)
+            .await
+    }
+
+    async fn install_resolved_locked(
+        &self,
+        docker: &DockerManager,
+        resolved: ResolvedUpstreamHarness,
+        installer_image_hint: Option<&str>,
+    ) -> Result<HarnessUpdateOutcome> {
+        let kind = resolved.kind.as_str();
         let installer_image = self
             .select_installer_image(docker, kind, installer_image_hint)
             .await?;
@@ -1048,10 +1113,18 @@ impl HarnessRuntimeManager {
         if !mismatch {
             return None;
         }
+        if self.is_in_upstream_failure_cooldown(kind) {
+            debug!(
+                kind,
+                "auto-update skipped: upstream resolution is in failure cooldown"
+            );
+            return None;
+        }
 
         let upstream = match self.resolve_upstream(kind, false).await {
             Ok(upstream) => upstream,
             Err(error) => {
+                self.record_upstream_failure(kind);
                 debug!(kind, %error, "auto-update skipped: could not resolve upstream");
                 return None;
             }
@@ -1076,21 +1149,22 @@ impl HarnessRuntimeManager {
             attempted.insert(kind.to_string(), upstream.version.clone());
         }
 
+        let target_version = upstream.version.clone();
         info!(
             kind,
-            target = %upstream.version,
+            target = %target_version,
             reason = reason.as_deref().unwrap_or("host CLI newer than container"),
             "auto-updating live harness runtime to match host CLI"
         );
         match self
-            .install_or_update(docker, kind, Some(&upstream.version), installer_image_hint)
+            .install_resolved(docker, upstream, installer_image_hint)
             .await
         {
             Ok(outcome) => Some(outcome),
             Err(error) => {
                 warn!(
                     kind,
-                    target = %upstream.version,
+                    target = %target_version,
                     %error,
                     "automatic live harness update failed; continuing with existing harness"
                 );
@@ -2154,5 +2228,79 @@ model = "gpt-6.2-sol"
             parse_toml_top_level_string(sample, "model").as_deref(),
             Some("gpt-6.3-astra")
         );
+    }
+
+    #[test]
+    fn upstream_failure_cooldown_tracks_and_clears_per_kind() {
+        let manager = HarnessRuntimeManager::new_ephemeral();
+        assert!(!manager.is_in_upstream_failure_cooldown("codex"));
+
+        manager.record_upstream_failure("codex");
+        assert!(manager.is_in_upstream_failure_cooldown("codex"));
+        assert!(!manager.is_in_upstream_failure_cooldown("claude"));
+
+        manager.clear_upstream_failure("codex");
+        assert!(!manager.is_in_upstream_failure_cooldown("codex"));
+
+        // An expired timestamp should auto-clear on check.
+        manager.upstream_failure_cooldown.lock().unwrap().insert(
+            "codex".to_string(),
+            Instant::now() - UPSTREAM_FAILURE_COOLDOWN - Duration::from_secs(1),
+        );
+        assert!(!manager.is_in_upstream_failure_cooldown("codex"));
+        assert!(!manager
+            .upstream_failure_cooldown
+            .lock()
+            .unwrap()
+            .contains_key("codex"));
+    }
+
+    #[tokio::test]
+    async fn acp_registry_binary_resolution_works_without_version_override() {
+        let manager = HarnessRuntimeManager::new_ephemeral();
+        *manager.registry_cache.lock().await = Some(CachedRegistry {
+            fetched_at: Instant::now(),
+            value: json!({
+                "agents": [{
+                    "id": "opencode",
+                    "version": "2.6.0",
+                    "distribution": {
+                        "binary": {
+                            "linux-x86_64": {
+                                "archive": "https://example.invalid/opencode-amd64.tar.gz",
+                                "cmd": "./opencode",
+                                "sha256": "aaa"
+                            },
+                            "linux-aarch64": {
+                                "archive": "https://example.invalid/opencode-arm64.tar.gz",
+                                "cmd": "./opencode",
+                                "sha256": "bbb"
+                            }
+                        }
+                    }
+                }]
+            }),
+        });
+
+        let resolved = manager
+            .resolve_upstream("opencode", false)
+            .await
+            .expect("cached ACP Registry binary should resolve");
+        assert_eq!(resolved.kind, "opencode");
+        assert_eq!(resolved.version, "2.6.0");
+        assert!(matches!(
+            resolved.install_spec,
+            HarnessInstallSpec::Binary { .. }
+        ));
+
+        // Passing an explicit version override still rejects ACP Registry binary harnesses,
+        // which is why auto-update must install the resolved spec directly via `install_resolved`.
+        let err = manager
+            .resolve_specific_or_latest("opencode", Some("2.6.0"))
+            .await
+            .expect_err("version override must be rejected for ACP Registry binary");
+        assert!(err
+            .to_string()
+            .contains("not supported for ACP Registry binary"));
     }
 }

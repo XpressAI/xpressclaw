@@ -121,6 +121,7 @@ struct NativeAttemptRuntime {
 struct ProjectAcpProcess {
     runner_kind: String,
     fingerprint: String,
+    overlay_version: Option<String>,
     container_id: String,
     process: AcpProcess,
 }
@@ -456,6 +457,30 @@ impl ProjectAcpProcesses {
             .clone()
     }
 
+    async fn needs_restart_for_overlay(
+        &self,
+        agent_id: &str,
+        spec: &ContainerSpec,
+        harness_overlay_version: Option<&str>,
+    ) -> Result<bool> {
+        let desired_fingerprint = format!(
+            "{}:{}",
+            retained_process_fingerprint(spec)?,
+            harness_overlay_version.unwrap_or("")
+        );
+        let slot = {
+            let slots = self.slots.lock().unwrap();
+            slots.get(agent_id).cloned()
+        };
+        let Some(slot) = slot else {
+            return Ok(false);
+        };
+        let entry = slot.lock().await;
+        Ok(entry.as_ref().is_some_and(|current| {
+            current.process.is_alive() && current.fingerprint != desired_fingerprint
+        }))
+    }
+
     async fn get_or_start(
         &self,
         docker: &DockerManager,
@@ -463,8 +488,9 @@ impl ProjectAcpProcesses {
         spec: &ContainerSpec,
         runner_kind: &str,
     ) -> Result<ProjectAcpProcess> {
-        self.get_or_start_with_overlay(docker, agent_id, spec, runner_kind, None)
-            .await
+        self.get_or_start_with_overlay(docker, agent_id, spec, runner_kind, None, true)
+            .await?
+            .ok_or_else(|| Error::Container("ACP process restart unexpectedly deferred".into()))
     }
 
     async fn get_or_start_with_overlay(
@@ -474,7 +500,8 @@ impl ProjectAcpProcesses {
         spec: &ContainerSpec,
         runner_kind: &str,
         harness_overlay_version: Option<&str>,
-    ) -> Result<ProjectAcpProcess> {
+        allow_restart_live: bool,
+    ) -> Result<Option<ProjectAcpProcess>> {
         let fingerprint = format!(
             "{}:{}",
             retained_process_fingerprint(spec)?,
@@ -496,7 +523,14 @@ impl ProjectAcpProcesses {
         if reusable {
             let current = entry.as_mut().unwrap();
             current.runner_kind = runner_kind.to_string();
-            return Ok(current.clone());
+            return Ok(Some(current.clone()));
+        }
+        if !allow_restart_live
+            && entry
+                .as_ref()
+                .is_some_and(|current| current.process.is_alive())
+        {
+            return Ok(None);
         }
 
         let previous = entry.take();
@@ -517,11 +551,12 @@ impl ProjectAcpProcesses {
         let started = ProjectAcpProcess {
             runner_kind: runner_kind.to_string(),
             fingerprint,
+            overlay_version: harness_overlay_version.map(str::to_string),
             container_id,
             process,
         };
         *entry = Some(started.clone());
-        Ok(started)
+        Ok(Some(started))
     }
 
     async fn stop_if_current(
@@ -1137,7 +1172,6 @@ async fn execute_conversation_turn_once(
         return Ok(TurnOutcome::RetryPreparation);
     };
     docker.restore_forwards(&db, &agent.name).await;
-    let overlay_version = harness_runtime.active_version(&kind);
     let live = conversation_processes
         .get_or_start(
             &docker,
@@ -1146,7 +1180,7 @@ async fn execute_conversation_turn_once(
             &base,
             &spec,
             &pi_process_environment,
-            overlay_version.as_deref(),
+            base.overlay_version.as_deref(),
         )
         .await?;
     let session = queue.session(&turn.conversation_id, &turn.agent_id)?;
@@ -1482,18 +1516,19 @@ async fn start_project_with_recovery(
         .project_configuration_needs_recovery(agent, spec)
         .await?
     {
-        return Ok(Some((
-            guard,
-            processes
-                .get_or_start_with_overlay(
-                    docker,
-                    agent,
-                    spec,
-                    &runner_kind,
-                    overlay_version.as_deref(),
-                )
-                .await?,
-        )));
+        if let Some(process) = processes
+            .get_or_start_with_overlay(
+                docker,
+                agent,
+                spec,
+                &runner_kind,
+                overlay_version.as_deref(),
+                false,
+            )
+            .await?
+        {
+            return Ok(Some((guard, process)));
+        }
     }
     drop(guard);
     let exclusive = lifecycle.slot(agent).write_owned().await;
@@ -1505,15 +1540,26 @@ async fn start_project_with_recovery(
     if !Arc::ptr_eq(&config.read().unwrap(), prepared_config) {
         return Ok(None);
     }
+    let mut recovered_container = false;
+    let overlay_version = harness_runtime.and_then(|mgr| mgr.active_version(&runner_kind));
     if docker
         .project_configuration_needs_recovery(agent, spec)
         .await?
     {
         docker.recover_project_configuration(agent, spec).await?;
+        recovered_container = true;
+        conversations.retire_agent_everywhere(agent).await;
+        processes.retire_agent(agent).await;
+    } else if processes
+        .needs_restart_for_overlay(agent, spec, overlay_version.as_deref())
+        .await?
+    {
+        // Quiesced exclusive lease guarantees no active conversation or task
+        // lane is using the shared container while we restart it for the new
+        // live harness overlay (without rebuilding or modifying the container).
         conversations.retire_agent_everywhere(agent).await;
         processes.retire_agent(agent).await;
     }
-    let overlay_version = harness_runtime.and_then(|mgr| mgr.active_version(&runner_kind));
     let process = match processes
         .get_or_start_with_overlay(
             docker,
@@ -1521,20 +1567,30 @@ async fn start_project_with_recovery(
             spec,
             &runner_kind,
             overlay_version.as_deref(),
+            true,
         )
         .await
     {
-        Ok(process) => process,
+        Ok(Some(process)) => process,
+        Ok(None) => {
+            return Err(Error::Container(
+                "ACP process restart unexpectedly deferred under exclusive lease".to_string(),
+            ));
+        }
         Err(error) => {
-            if let Err(rollback) = docker.rollback_project_recovery(agent).await {
-                return Err(Error::Container(format!(
-                    "Could not start the recovered environment: {error}. {rollback}"
-                )));
+            if recovered_container {
+                if let Err(rollback) = docker.rollback_project_recovery(agent).await {
+                    return Err(Error::Container(format!(
+                        "Could not start the recovered environment: {error}. {rollback}"
+                    )));
+                }
             }
             return Err(error);
         }
     };
-    docker.finish_project_recovery(agent).await?;
+    if recovered_container {
+        docker.finish_project_recovery(agent).await?;
+    }
     Ok(Some((OwnedRwLockWriteGuard::downgrade(exclusive), process)))
 }
 
@@ -3089,15 +3145,16 @@ fn configure_jouzu_mcp_bridge(
 }
 
 fn rewrite_jouzu_wrapper_command(command: &mut [String]) {
-    if command.first().map(String::as_str) == Some("jouzu") {
-        command[0] = JOUZU_MCP_WRAPPER.to_string();
-    } else if command.len() >= 5
-        && command[0] == "/bin/sh"
-        && command[1] == "-lc"
-        && command[3] == "xpressclaw-startup"
-        && command[4] == "jouzu"
+    let mut offset = 0;
+    while command.len() >= offset + 5
+        && command[offset] == "/bin/sh"
+        && ((command[offset + 1] == "-c" && command[offset + 3] == "xpressclaw-harness")
+            || (command[offset + 1] == "-lc" && command[offset + 3] == "xpressclaw-startup"))
     {
-        command[4] = JOUZU_MCP_WRAPPER.to_string();
+        offset += 4;
+    }
+    if command.get(offset).map(String::as_str) == Some("jouzu") {
+        command[offset] = JOUZU_MCP_WRAPPER.to_string();
     }
 }
 
@@ -9600,5 +9657,55 @@ flows:
             .unwrap();
         assert_eq!(turns.len(), 1);
         assert_eq!(turns[0].agent_id, "reviewer");
+    }
+
+    #[test]
+    fn rewrite_jouzu_wrapper_handles_direct_harness_and_startup_wrappers() {
+        let mut direct = vec!["jouzu".to_string(), "acp".to_string()];
+        rewrite_jouzu_wrapper_command(&mut direct);
+        assert_eq!(direct[0], JOUZU_MCP_WRAPPER);
+        assert_eq!(direct[1], "acp");
+
+        let mut harness_wrapped = wrap_command_with_harness_runtime(
+            vec!["jouzu".to_string(), "acp".to_string()],
+            "jouzu",
+        );
+        rewrite_jouzu_wrapper_command(&mut harness_wrapped);
+        assert_eq!(harness_wrapped[3], "xpressclaw-harness");
+        assert_eq!(harness_wrapped[4], JOUZU_MCP_WRAPPER);
+        assert_eq!(harness_wrapped[5], "acp");
+
+        let mut startup_then_harness = wrap_command_with_harness_runtime(
+            vec![
+                "/bin/sh".to_string(),
+                "-lc".to_string(),
+                "echo hi; exec \"$@\"".to_string(),
+                "xpressclaw-startup".to_string(),
+                "jouzu".to_string(),
+                "acp".to_string(),
+            ],
+            "jouzu",
+        );
+        rewrite_jouzu_wrapper_command(&mut startup_then_harness);
+        assert_eq!(startup_then_harness[3], "xpressclaw-harness");
+        assert_eq!(startup_then_harness[7], "xpressclaw-startup");
+        assert_eq!(startup_then_harness[8], JOUZU_MCP_WRAPPER);
+        assert_eq!(startup_then_harness[9], "acp");
+
+        let mut harness_then_startup = vec![
+            "/bin/sh".to_string(),
+            "-lc".to_string(),
+            "echo hi; exec \"$@\"".to_string(),
+            "xpressclaw-startup".to_string(),
+        ];
+        harness_then_startup.extend(wrap_command_with_harness_runtime(
+            vec!["jouzu".to_string(), "acp".to_string()],
+            "jouzu",
+        ));
+        rewrite_jouzu_wrapper_command(&mut harness_then_startup);
+        assert_eq!(harness_then_startup[3], "xpressclaw-startup");
+        assert_eq!(harness_then_startup[7], "xpressclaw-harness");
+        assert_eq!(harness_then_startup[8], JOUZU_MCP_WRAPPER);
+        assert_eq!(harness_then_startup[9], "acp");
     }
 }
