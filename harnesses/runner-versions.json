@@ -4,7 +4,7 @@
   "runners": {
     "codex": {
       "auto_update": true,
-      "version": "2.14.0",
+      "version": "2.14.1",
       "acp_command": [
         "codex-acp"
       ],
@@ -18,7 +18,7 @@
         }
       ],
       "build_args": {
-        "CODEX_ACP_VERSION": "2.14.0"
+        "CODEX_ACP_VERSION": "2.14.1"
       }
     },
     "claude": {
@@ -42,7 +42,7 @@
     },
     "antigravity": {
       "auto_update": true,
-      "version": "1.5.29",
+      "version": "1.5.30",
       "acp_command": [
         "agy",
         "acp",
@@ -64,10 +64,10 @@
         "AGENT_KIND": "antigravity",
         "AGENT_BINARY": "agy",
         "AGENT_PATH": "antigravity",
-        "AGENT_ARCHIVE_AMD64": "https://github.com/google-antigravity/antigravity-cli/releases/download/1.5.29/agy_cli_linux_x64.tar.gz",
-        "AGENT_ARCHIVE_ARM64": "https://github.com/google-antigravity/antigravity-cli/releases/download/1.5.29/agy_cli_linux_arm64.tar.gz",
-        "AGENT_SHA256_AMD64": "617ab53be8c77ad6c496ca9d3d108f569612b82785d639c69c45b0075b263555",
-        "AGENT_SHA256_ARM64": "b9669b72775e0fe604ae71389b2b4fd34bf4a0dc8ed4edae7806349a677a6a20"
+        "AGENT_ARCHIVE_AMD64": "https://github.com/google-antigravity/antigravity-cli/releases/download/1.5.30/agy_cli_linux_x64.tar.gz",
+        "AGENT_ARCHIVE_ARM64": "https://github.com/google-antigravity/antigravity-cli/releases/download/1.5.30/agy_cli_linux_arm64.tar.gz",
+        "AGENT_SHA256_AMD64": "716f4af3c71492cb6b42a71bce39cce7f861c301f6919ba5348c295adb036060",
+        "AGENT_SHA256_ARM64": "7e03cd5ba796e4ee2c961e3085a1fe6561e7bb554e5f27f4c7535171c33ed192"
       }
     },
     "deepseek-harness": {
@@ -196,7 +196,7 @@
     },
     "jouzu": {
       "auto_update": true,
-      "version": "0.2.7",
+      "version": "0.2.8",
       "acp_command": [
         "jouzu",
         "acp"
@@ -212,7 +212,7 @@
       ],
       "build_args": {
         "AGENT_KIND": "jouzu",
-        "AGENT_PACKAGE": "jouzu@0.2.7",
+        "AGENT_PACKAGE": "jouzu@0.2.8",
         "AGENT_BINARY": "jouzu"
       }
     },
@@ -327,7 +327,7 @@
     },
     "glm": {
       "auto_update": true,
-      "version": "1.20.0",
+      "version": "1.21.0",
       "acp_command": [
         "glm-acp-agent"
       ],
@@ -342,13 +342,13 @@
       ],
       "build_args": {
         "AGENT_KIND": "glm",
-        "AGENT_PACKAGE": "glm-acp-agent@1.20.0",
+        "AGENT_PACKAGE": "glm-acp-agent@1.21.0",
         "AGENT_BINARY": "glm-acp-agent"
       }
     },
     "grok": {
       "auto_update": true,
-      "version": "1.0.111",
+      "version": "1.0.112",
       "acp_command": [
         "grok",
         "agent",
@@ -365,7 +365,7 @@
       ],
       "build_args": {
         "AGENT_KIND": "grok",
-        "AGENT_PACKAGE": "@xai-official/grok@1.0.111",
+        "AGENT_PACKAGE": "@xai-official/grok@1.0.112",
         "AGENT_BINARY": "grok"
       }
     },

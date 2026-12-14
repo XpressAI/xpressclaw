@@ -258,9 +258,12 @@ async fn stop_agent(
     Ok(Json(agent_json(&record, &config, session.as_ref())))
 }
 
-/// Pull the newest published image for a built-in ACP harness and pin this
-/// Agent to the immutable digest that was actually received. This only selects
-/// the image for a future rebuild, so active work never blocks the download.
+/// Update a built-in ACP harness. For harnesses that support the decoupled
+/// shared runtime volume (`xpressclaw-harnesses`), installs the latest upstream
+/// version directly into the shared volume, smoke-tests it, and recycles idle
+/// ACP processes without deleting or rebuilding any container. Falls back to
+/// pulling a new published image for non-live harnesses or when no base image
+/// is present locally yet.
 async fn update_runner_image(
     State(state): State<AppState>,
     Path(id): Path<String>,
@@ -291,6 +294,48 @@ async fn update_runner_image(
             "Only built-in XpressClaw harness images can be updated from the published registry",
         ));
     }
+
+    if xpressclaw_core::harness_runtime::supports_live_update(&kind) {
+        let image_hint =
+            xpressclaw_core::workers::native::resolved_runner_image(&current_agent.runner, &kind)
+                .ok();
+        let retained_image = docker
+            .retained_project_image(&record.name)
+            .await
+            .ok()
+            .flatten();
+        let has_local_base = retained_image.is_some()
+            || match image_hint.as_deref() {
+                Some(img) => docker.has_image(img).await,
+                None => false,
+            };
+        if has_local_base {
+            let installer_hint = retained_image.as_deref().or(image_hint.as_deref());
+            let outcome = state
+                .harness_runtime
+                .install_or_update(&docker, &kind, None, installer_hint)
+                .await
+                .map_err(internal_error)?;
+            let (retired_agents, busy_agents) =
+                super::harnesses::retire_idle_agents_for_kind(&state, &kind).await;
+            return Ok(Json(json!({
+                "kind": outcome.kind,
+                "image": current_agent.runner.image,
+                "previous_version": outcome.previous_version,
+                "version": outcome.version,
+                "bundled_cli_version": outcome.bundled_cli_version,
+                "changed": outcome.changed,
+                "live_update": true,
+                "rebuild_required": false,
+                "environment_stopped": false,
+                "environment_preserved": true,
+                "installed_versions": outcome.installed_versions,
+                "retired_agents": retired_agents,
+                "busy_agents": busy_agents,
+            })));
+        }
+    }
+
     let latest_image = latest_runner_image(&kind, current_agent.runner.container_engine)
         .ok_or_else(|| bad_request("The selected harness has no published XpressClaw image"))?;
     docker
@@ -317,9 +362,12 @@ async fn update_runner_image(
             .await?;
 
     Ok(Json(json!({
+        "kind": kind,
         "image": image,
         "version": version,
         "changed": changed,
+        "live_update": false,
+        "rebuild_required": true,
         "environment_stopped": false,
         "environment_preserved": true,
     })))

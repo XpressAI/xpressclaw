@@ -5,6 +5,7 @@ pub mod db;
 pub mod desktop_auth;
 pub mod error;
 pub mod external_tools;
+pub mod harness_runtime;
 pub mod runtime;
 pub mod sync;
 pub mod system;

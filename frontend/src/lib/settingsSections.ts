@@ -7,6 +7,7 @@ export const SETTINGS_SECTIONS: {
 	href: string;
 }[] = [
 	{ kind: 'settings', label: 'Profile', shortLabel: 'P', href: '/settings' },
+	{ kind: 'settings-harnesses', label: 'Harnesses', shortLabel: 'H', href: '/settings/harnesses' },
 	{ kind: 'settings-speech', label: 'Speech', shortLabel: 'S', href: '/settings/speech' },
 	{ kind: 'settings-connect', label: 'Xpress AI Connect', shortLabel: 'X', href: '/settings/connect' },
 	{ kind: 'settings-mobile', label: 'Mobile App', shortLabel: 'Mo', href: '/settings/mobile' },

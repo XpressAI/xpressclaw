@@ -7,7 +7,17 @@ if [ ! -r "$config" ]; then
   exit 1
 fi
 
-exec /usr/local/bin/pi \
-  --extension /usr/local/lib/node_modules/pi-mcp-adapter/index.ts \
+pi_bin="/usr/local/bin/pi"
+pi_mcp_ext="/usr/local/lib/node_modules/pi-mcp-adapter/index.ts"
+harness_dir="${XPRESSCLAW_PI_HARNESS_DIR:-/opt/xpressclaw/harnesses/pi/current}"
+if [ -x "$harness_dir/bin/pi" ]; then
+  pi_bin="$harness_dir/bin/pi"
+fi
+if [ -f "$harness_dir/lib/node_modules/pi-mcp-adapter/index.ts" ]; then
+  pi_mcp_ext="$harness_dir/lib/node_modules/pi-mcp-adapter/index.ts"
+fi
+
+exec "$pi_bin" \
+  --extension "$pi_mcp_ext" \
   --mcp-config "$config" \
   "$@"

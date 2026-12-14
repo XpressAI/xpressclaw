@@ -169,11 +169,19 @@ export const agents = {
 		`/api/agents/${id}/config`, { method: 'PATCH', body: JSON.stringify(data) }
 	),
 	updateRunnerImage: (id: string) => request<{
+		kind?: string;
 		image: string;
+		previous_version?: string | null;
 		version: string | null;
+		bundled_cli_version?: string | null;
 		changed: boolean;
+		live_update?: boolean;
+		rebuild_required?: boolean;
 		environment_stopped: boolean;
 		environment_preserved: boolean;
+		installed_versions?: InstalledHarnessVersion[];
+		retired_agents?: string[];
+		busy_agents?: string[];
 	}>(`/api/agents/${id}/runner-image/update`, { method: 'POST', body: '{}' }),
 	environment: (id: string) => request<{ preserved_environments: PreservedEnvironment[] }>(`/api/agents/${id}/environment`),
 	rebuildEnvironment: (id: string) => request<{ rebuilt: boolean; preserved_environments: PreservedEnvironment[] }>(
@@ -768,6 +776,75 @@ export interface AgentAuthentication {
 	methods: { id: string; name: string; description: string | null; kind: 'terminal' | 'agent'; api_key: boolean }[];
 }
 
+export interface InstalledHarnessVersion {
+	version: string;
+	bundled_cli_version?: string | null;
+	arch?: string | null;
+	installed_at?: string | null;
+}
+
+export interface HarnessRuntimeStatus {
+	kind: string;
+	name: string;
+	supports_live_update: boolean;
+	auto_update: boolean;
+	pin_reason?: string | null;
+	manifest_version: string;
+	active_version?: string | null;
+	effective_version?: string | null;
+	bundled_cli_version?: string | null;
+	installed_versions: InstalledHarnessVersion[];
+	latest_version?: string | null;
+	latest_bundled_cli_version?: string | null;
+	update_available: boolean;
+	host_version?: string | null;
+	host_configured_model?: string | null;
+	host_mismatch: boolean;
+	mismatch_reason?: string | null;
+	agent_count?: number;
+}
+
+export interface HarnessUpdateResult {
+	kind: string;
+	previous_version?: string | null;
+	version: string;
+	bundled_cli_version?: string | null;
+	changed: boolean;
+	live_update: boolean;
+	environment_preserved: boolean;
+	rebuild_required: boolean;
+	installed_versions: InstalledHarnessVersion[];
+	retired_agents: string[];
+	busy_agents: string[];
+}
+
+export const harnesses = {
+	list: (options?: { refresh?: boolean; checkUpstream?: boolean }) => {
+		const params = new URLSearchParams();
+		if (options?.refresh) params.set('refresh', 'true');
+		if (options?.checkUpstream === false) params.set('check_upstream', 'false');
+		const qs = params.toString();
+		return request<{ auto_update_harnesses: boolean; harnesses: HarnessRuntimeStatus[] }>(
+			`/api/harnesses${qs ? `?${qs}` : ''}`
+		);
+	},
+	update: (kind: string, version?: string) =>
+		request<HarnessUpdateResult>(`/api/harnesses/${encodeURIComponent(kind)}/update`, {
+			method: 'POST',
+			body: JSON.stringify(version ? { version } : {})
+		}),
+	rollback: (kind: string, version: string) =>
+		request<HarnessUpdateResult>(`/api/harnesses/${encodeURIComponent(kind)}/rollback`, {
+			method: 'POST',
+			body: JSON.stringify({ version })
+		}),
+	updateSettings: (data: { auto_update_harnesses: boolean }) =>
+		request<{ auto_update_harnesses: boolean }>('/api/harnesses/settings', {
+			method: 'PUT',
+			body: JSON.stringify(data)
+		})
+};
+
 export interface RunnerReadiness {
 	authentication_status?: AgentAuthentication['status'];
 	protocol: string;
@@ -782,6 +859,7 @@ export interface RunnerReadiness {
 	using_retained?: boolean;
 	can_prepare?: boolean;
 	runner_update?: { current_version: string; available_version: string } | null;
+	harness_runtime?: HarnessRuntimeStatus | null;
 	workspace: string;
 	workspace_present: boolean;
 	model: string | null;

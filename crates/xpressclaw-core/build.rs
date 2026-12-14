@@ -2,6 +2,7 @@ use std::env;
 
 fn main() {
     println!("cargo:rerun-if-env-changed=XPRESSCLAW_RUNNER_TAG");
+    println!("cargo:rerun-if-changed=../../harnesses/runner-versions.json");
 
     let tag = env::var("XPRESSCLAW_RUNNER_TAG").unwrap_or_else(|_| "latest".to_string());
     assert!(

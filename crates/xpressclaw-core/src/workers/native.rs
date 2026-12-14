@@ -44,6 +44,10 @@ use crate::docker::manager::{
 use crate::docker::ssh_forwarding::ssh_agent_forwarding;
 use crate::error::{Error, Result};
 use crate::external_tools::path_for_external_tool;
+use crate::harness_runtime::{
+    harness_runtime_mount, supports_live_update, wrap_command_with_harness_runtime,
+    HarnessRuntimeManager,
+};
 use crate::message_artifacts::{bound_published_file_name, prepare_message_artifacts};
 use crate::repositories::{
     agent_callback_capability, discover_github_access, run_repository_blocking,
@@ -108,6 +112,7 @@ struct NativeAttemptRuntime {
     processes: Arc<ProjectAcpProcesses>,
     conversation_processes: Arc<ConversationAcpProcesses>,
     runtime_lifecycle: Arc<NativeRuntimeLifecycle>,
+    harness_runtime: Arc<HarnessRuntimeManager>,
     control_plane_port: u16,
     control_plane_token: Arc<str>,
 }
@@ -292,6 +297,7 @@ impl ConversationAcpProcesses {
             .clone()
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn get_or_start(
         &self,
         docker: &DockerManager,
@@ -300,8 +306,13 @@ impl ConversationAcpProcesses {
         base: &ProjectAcpProcess,
         spec: &ContainerSpec,
         process_environment: &[String],
+        harness_overlay_version: Option<&str>,
     ) -> Result<ConversationAcpProcess> {
-        let fingerprint = retained_process_fingerprint(spec)?;
+        let fingerprint = format!(
+            "{}:{}",
+            retained_process_fingerprint(spec)?,
+            harness_overlay_version.unwrap_or("")
+        );
         let slot = self.slot(conversation_id, agent_id);
         let mut entry = slot.lock().await;
         if entry.as_ref().is_some_and(|current| {
@@ -452,7 +463,23 @@ impl ProjectAcpProcesses {
         spec: &ContainerSpec,
         runner_kind: &str,
     ) -> Result<ProjectAcpProcess> {
-        let fingerprint = retained_process_fingerprint(spec)?;
+        self.get_or_start_with_overlay(docker, agent_id, spec, runner_kind, None)
+            .await
+    }
+
+    async fn get_or_start_with_overlay(
+        &self,
+        docker: &DockerManager,
+        agent_id: &str,
+        spec: &ContainerSpec,
+        runner_kind: &str,
+        harness_overlay_version: Option<&str>,
+    ) -> Result<ProjectAcpProcess> {
+        let fingerprint = format!(
+            "{}:{}",
+            retained_process_fingerprint(spec)?,
+            harness_overlay_version.unwrap_or("")
+        );
         let slot = self.slot(agent_id);
         let mut entry = slot.lock().await;
         let retained_id = docker
@@ -518,7 +545,7 @@ impl ProjectAcpProcesses {
         Ok(())
     }
 
-    async fn retire_agent(&self, agent_id: &str) -> bool {
+    pub async fn retire_agent(&self, agent_id: &str) -> bool {
         let slot = self.slots.lock().unwrap().remove(agent_id);
         let Some(slot) = slot else {
             return false;
@@ -529,6 +556,32 @@ impl ProjectAcpProcesses {
         process.process.shutdown();
         let _ = tokio::time::timeout(Duration::from_secs(2), process.process.wait_for_exit()).await;
         true
+    }
+
+    /// Retire all connected ACP processes running `runner_kind` so their next
+    /// turn restarts inside the same retained container using an updated live
+    /// harness overlay. Returns the retired Agent IDs.
+    pub async fn retire_kind(&self, runner_kind: &str) -> Vec<String> {
+        let slots: Vec<(String, Arc<AsyncMutex<Option<ProjectAcpProcess>>>)> = self
+            .slots
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(id, slot)| (id.clone(), slot.clone()))
+            .collect();
+        let mut retired = Vec::new();
+        for (agent_id, slot) in slots {
+            let matches = {
+                let guard = slot.lock().await;
+                guard
+                    .as_ref()
+                    .is_some_and(|entry| entry.runner_kind == runner_kind)
+            };
+            if matches && self.retire_agent(&agent_id).await {
+                retired.push(agent_id);
+            }
+        }
+        retired
     }
 }
 
@@ -543,6 +596,8 @@ pub struct NativeDispatcherServices {
     pub project_processes: Arc<ProjectAcpProcesses>,
     /// Per-Agent launch/use barrier shared with destructive lifecycle routes.
     pub runtime_lifecycle: Arc<NativeRuntimeLifecycle>,
+    /// Shared live harness runtime manager for non-destructive updates.
+    pub harness_runtime: Arc<HarnessRuntimeManager>,
     /// Ephemeral capability used only on the container callback listener.
     pub control_plane_token: Arc<str>,
 }
@@ -565,6 +620,7 @@ pub async fn start_dispatcher(
         conversation_processes,
         project_processes: processes,
         runtime_lifecycle,
+        harness_runtime,
         control_plane_token,
     } = services;
     let installation_id = match db.installation_id() {
@@ -586,6 +642,7 @@ pub async fn start_dispatcher(
     let conversation_controls = turn_controls.clone();
     let conversation_base_processes = processes.clone();
     let conversation_runtime_lifecycle = runtime_lifecycle.clone();
+    let conversation_harness_runtime = harness_runtime.clone();
     let conversation_control_token = control_plane_token.clone();
     let task_conversation_processes = conversation_processes.clone();
     tokio::spawn(async move {
@@ -599,6 +656,7 @@ pub async fn start_dispatcher(
             conversation_base_processes,
             conversation_processes,
             conversation_runtime_lifecycle,
+            conversation_harness_runtime,
             control_plane_port,
             conversation_control_token,
         )
@@ -646,6 +704,7 @@ pub async fn start_dispatcher(
                 let processes = processes.clone();
                 let conversation_processes = task_conversation_processes.clone();
                 let runtime_lifecycle = runtime_lifecycle.clone();
+                let harness_runtime = harness_runtime.clone();
                 let control_plane_token = control_plane_token.clone();
                 let permit = DispatchPermit::new(concurrency.clone(), permit);
                 let retry_capacity = permit.retry_capacity();
@@ -670,6 +729,7 @@ pub async fn start_dispatcher(
                                 processes,
                                 conversation_processes,
                                 runtime_lifecycle,
+                                harness_runtime,
                                 control_plane_port,
                                 control_plane_token,
                             },
@@ -721,6 +781,7 @@ async fn start_conversation_dispatcher(
     project_processes: Arc<ProjectAcpProcesses>,
     conversation_processes: Arc<ConversationAcpProcesses>,
     runtime_lifecycle: Arc<NativeRuntimeLifecycle>,
+    harness_runtime: Arc<HarnessRuntimeManager>,
     control_plane_port: u16,
     control_plane_token: Arc<str>,
 ) {
@@ -767,6 +828,7 @@ async fn start_conversation_dispatcher(
                     project_processes: project_processes.clone(),
                     conversation_processes: conversation_processes.clone(),
                     runtime_lifecycle: runtime_lifecycle.clone(),
+                    harness_runtime: harness_runtime.clone(),
                     control_plane_port,
                     control_plane_token: control_plane_token.clone(),
                 };
@@ -829,6 +891,7 @@ struct ConversationAttemptRuntime {
     project_processes: Arc<ProjectAcpProcesses>,
     conversation_processes: Arc<ConversationAcpProcesses>,
     runtime_lifecycle: Arc<NativeRuntimeLifecycle>,
+    harness_runtime: Arc<HarnessRuntimeManager>,
     control_plane_port: u16,
     control_plane_token: Arc<str>,
 }
@@ -865,6 +928,7 @@ async fn execute_conversation_turn_once(
         project_processes,
         conversation_processes,
         runtime_lifecycle,
+        harness_runtime,
         control_plane_port,
         control_plane_token,
     } = runtime;
@@ -1066,12 +1130,14 @@ async fn execute_conversation_turn_once(
         _runtime_lifecycle_guard,
         &config_source,
         &config,
+        Some(harness_runtime.as_ref()),
     )
     .await?
     else {
         return Ok(TurnOutcome::RetryPreparation);
     };
     docker.restore_forwards(&db, &agent.name).await;
+    let overlay_version = harness_runtime.active_version(&kind);
     let live = conversation_processes
         .get_or_start(
             &docker,
@@ -1080,6 +1146,7 @@ async fn execute_conversation_turn_once(
             &base,
             &spec,
             &pi_process_environment,
+            overlay_version.as_deref(),
         )
         .await?;
     let session = queue.session(&turn.conversation_id, &turn.agent_id)?;
@@ -1384,6 +1451,7 @@ async fn start_project_with_recovery(
     guard: OwnedRwLockReadGuard<()>,
     config: &Arc<RwLock<Arc<Config>>>,
     prepared_config: &Arc<Config>,
+    harness_runtime: Option<&HarnessRuntimeManager>,
 ) -> Result<Option<(OwnedRwLockReadGuard<()>, ProjectAcpProcess)>> {
     let configured = prepared_config
         .agents
@@ -1393,6 +1461,23 @@ async fn start_project_with_recovery(
             name: agent.to_string(),
         })?;
     let runner_kind = resolve_runner_kind(configured)?;
+    if let Some(harness_runtime) = harness_runtime {
+        if configured.runner.subscription_auth && prepared_config.system.auto_update_harnesses {
+            let image_version = docker
+                .image_label(&spec.image, "io.xpressclaw.runner.version")
+                .await;
+            harness_runtime
+                .maybe_auto_update_for_host_mismatch(
+                    docker,
+                    &runner_kind,
+                    image_version.as_deref(),
+                    Some(&spec.image),
+                    true,
+                )
+                .await;
+        }
+    }
+    let overlay_version = harness_runtime.and_then(|mgr| mgr.active_version(&runner_kind));
     if !docker
         .project_configuration_needs_recovery(agent, spec)
         .await?
@@ -1400,7 +1485,13 @@ async fn start_project_with_recovery(
         return Ok(Some((
             guard,
             processes
-                .get_or_start(docker, agent, spec, &runner_kind)
+                .get_or_start_with_overlay(
+                    docker,
+                    agent,
+                    spec,
+                    &runner_kind,
+                    overlay_version.as_deref(),
+                )
                 .await?,
         )));
     }
@@ -1422,8 +1513,15 @@ async fn start_project_with_recovery(
         conversations.retire_agent_everywhere(agent).await;
         processes.retire_agent(agent).await;
     }
+    let overlay_version = harness_runtime.and_then(|mgr| mgr.active_version(&runner_kind));
     let process = match processes
-        .get_or_start(docker, agent, spec, &runner_kind)
+        .get_or_start_with_overlay(
+            docker,
+            agent,
+            spec,
+            &runner_kind,
+            overlay_version.as_deref(),
+        )
         .await
     {
         Ok(process) => process,
@@ -1556,6 +1654,7 @@ async fn execute_item_once(runtime: NativeAttemptRuntime, item: QueueItem) -> Re
         processes,
         conversation_processes,
         runtime_lifecycle,
+        harness_runtime,
         control_plane_port,
         control_plane_token,
     } = runtime;
@@ -1839,6 +1938,7 @@ async fn execute_item_once(runtime: NativeAttemptRuntime, item: QueueItem) -> Re
         _runtime_lifecycle_guard,
         &config_source,
         &config,
+        Some(harness_runtime.as_ref()),
     )
     .await?
     else {
@@ -3893,7 +3993,11 @@ fn build_spec(
     let image = resolved_runner_image(&agent.runner, kind)?;
     let command = acp_command_for(&agent.runner, kind, &repository.container_root)?;
     let command = with_startup_commands(command, &agent.runner.startup_commands);
+    let command = wrap_command_with_harness_runtime(command, kind);
     let mut volumes = repository_volume_mounts(&config.system.data_dir, &agent.name, repository)?;
+    if supports_live_update(kind) {
+        volumes.push(harness_runtime_mount());
+    }
     for volume in &agent.volumes {
         let mount = parse_volume(volume).ok_or_else(|| {
             Error::Backend(format!(
@@ -5166,7 +5270,7 @@ mod tests {
             let busy_turn = lifecycle.enter("agent").await;
             let requested_turn = lifecycle.enter("agent").await;
             let changed = ContainerSpec { environment: prepared_config.agents[0].runner.environment.iter().map(|(key,value)| format!("{key}={value}")).collect(), ..spec.clone() };
-            let mut recovery = Box::pin(start_project_with_recovery(&db, &docker, "agent", &changed, &processes, &conversations, &lifecycle, requested_turn, &config, &prepared_config));
+            let mut recovery = Box::pin(start_project_with_recovery(&db, &docker, "agent", &changed, &processes, &conversations, &lifecycle, requested_turn, &config, &prepared_config, None));
             assert!(tokio::time::timeout(Duration::from_millis(100), &mut recovery).await.is_err());
             assert!(docker.is_container_running(&parent.container_id).await);
             // Settings change while the recovery is waiting. It must not
@@ -5180,7 +5284,7 @@ mod tests {
             assert!(docker.is_container_running(&parent.container_id).await);
             let (requested_turn, refreshed) = enter_agent_runtime_config(&config, &lifecycle, "agent").await;
             let changed = ContainerSpec { environment: refreshed.agents[0].runner.environment.iter().map(|(key,value)| format!("{key}={value}")).collect(), ..changed };
-            let (guard, updated) = start_project_with_recovery(&db, &docker, "agent", &changed, &processes, &conversations, &lifecycle, requested_turn, &config, &refreshed).await.unwrap().unwrap();
+            let (guard, updated) = start_project_with_recovery(&db, &docker, "agent", &changed, &processes, &conversations, &lifecycle, requested_turn, &config, &refreshed, None).await.unwrap().unwrap();
             docker.validate_project_configuration("agent", &changed).await.unwrap();
             assert_ne!(updated.container_id, parent.container_id);
             let environment = engine.inspect_container(&updated.container_id, None).await.unwrap().config.unwrap().env.unwrap();
@@ -5190,7 +5294,7 @@ mod tests {
             drop(guard);
             let fail_initialize = r#"require('readline').createInterface({input:process.stdin}).on('line',line=>{const m=JSON.parse(line);console.log(JSON.stringify({jsonrpc:'2.0',id:m.id,error:{code:-32603,message:'fixture initialization failed'}}));});"#;
             let broken = ContainerSpec { cmd: Some(vec!["node".into(), "-e".into(), fail_initialize.into()]), ..changed.clone() };
-            let failed = start_project_with_recovery(&db, &docker, "agent", &broken, &processes, &conversations, &lifecycle, lifecycle.enter("agent").await, &config, &refreshed).await;
+            let failed = start_project_with_recovery(&db, &docker, "agent", &broken, &processes, &conversations, &lifecycle, lifecycle.enter("agent").await, &config, &refreshed, None).await;
             assert!(failed.is_err());
             assert_eq!(docker.validate_project_configuration("agent", &changed).await.unwrap().as_deref(), Some(updated.container_id.as_str()));
             assert!(docker.is_container_running(&updated.container_id).await);
