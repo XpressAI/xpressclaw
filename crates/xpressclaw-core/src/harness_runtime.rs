@@ -112,6 +112,15 @@ pub fn supports_live_update(kind: &str) -> bool {
         })
 }
 
+/// Whether an agent running `image` for `kind` participates in the shared
+/// live harness overlay volume (`/opt/xpressclaw/harnesses`).
+///
+/// Custom or derivative images (and non-builtin tags) are excluded so updating
+/// built-in harnesses never overrides a user's pinned or customized image.
+pub fn uses_live_harness_overlay(image: &str, kind: &str) -> bool {
+    supports_live_update(kind) && crate::acp::is_builtin_runner_image_for_kind(image, kind)
+}
+
 /// Container-side directory containing the active overlay executables for `kind`.
 pub fn harness_current_bin_dir(kind: &str) -> String {
     format!("{HARNESS_RUNTIME_MOUNT}/{kind}/current/bin")
@@ -2498,5 +2507,28 @@ model = "gpt-6.2-sol"
             .unwrap();
         assert!(junie_pos < codex_pos);
         assert!(codex_pos < claude_pos);
+    }
+
+    #[test]
+    fn uses_live_harness_overlay_excludes_custom_and_derivative_images() {
+        let codex = agent_definition("codex").unwrap();
+        assert!(uses_live_harness_overlay(codex.minimal_image, "codex"));
+        assert!(uses_live_harness_overlay(codex.host_image, "codex"));
+        assert!(uses_live_harness_overlay(
+            "ghcr.io/xpressai/xpressclaw-runner-codex:latest",
+            "codex"
+        ));
+        assert!(!uses_live_harness_overlay(
+            "myorg/custom-codex:latest",
+            "codex"
+        ));
+        assert!(!uses_live_harness_overlay(
+            "ghcr.io/xpressai/xpressclaw-runner-codex:my-pin",
+            "codex"
+        ));
+        assert!(!uses_live_harness_overlay(
+            "ghcr.io/xpressai/xpressclaw-runner-deepseek-harness:latest",
+            "deepseek-harness"
+        ));
     }
 }

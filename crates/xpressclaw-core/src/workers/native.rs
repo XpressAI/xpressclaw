@@ -45,7 +45,7 @@ use crate::docker::ssh_forwarding::ssh_agent_forwarding;
 use crate::error::{Error, Result};
 use crate::external_tools::path_for_external_tool;
 use crate::harness_runtime::{
-    harness_runtime_mount, supports_live_update, wrap_command_with_harness_runtime,
+    harness_runtime_mount, uses_live_harness_overlay, wrap_command_with_harness_runtime,
     HarnessRuntimeManager,
 };
 use crate::message_artifacts::{bound_published_file_name, prepare_message_artifacts};
@@ -1495,23 +1495,28 @@ async fn start_project_with_recovery(
             name: agent.to_string(),
         })?;
     let runner_kind = resolve_runner_kind(configured)?;
-    if let Some(harness_runtime) = harness_runtime {
-        if configured.runner.subscription_auth && prepared_config.system.auto_update_harnesses {
-            let image_version = docker
-                .image_label(&spec.image, "io.xpressclaw.runner.version")
-                .await;
-            harness_runtime
-                .maybe_auto_update_for_host_mismatch(
-                    docker,
-                    &runner_kind,
-                    image_version.as_deref(),
-                    Some(&spec.image),
-                    true,
-                )
-                .await;
+    let live_overlay = uses_live_harness_overlay(&spec.image, &runner_kind);
+    if live_overlay {
+        if let Some(harness_runtime) = harness_runtime {
+            if configured.runner.subscription_auth && prepared_config.system.auto_update_harnesses {
+                let image_version = docker
+                    .image_label(&spec.image, "io.xpressclaw.runner.version")
+                    .await;
+                harness_runtime
+                    .maybe_auto_update_for_host_mismatch(
+                        docker,
+                        &runner_kind,
+                        image_version.as_deref(),
+                        Some(&spec.image),
+                        true,
+                    )
+                    .await;
+            }
         }
     }
-    let overlay_version = harness_runtime.and_then(|mgr| mgr.active_version(&runner_kind));
+    let overlay_version = live_overlay
+        .then(|| harness_runtime.and_then(|mgr| mgr.active_version(&runner_kind)))
+        .flatten();
     if !docker
         .project_configuration_needs_recovery(agent, spec)
         .await?
@@ -1541,7 +1546,9 @@ async fn start_project_with_recovery(
         return Ok(None);
     }
     let mut recovered_container = false;
-    let overlay_version = harness_runtime.and_then(|mgr| mgr.active_version(&runner_kind));
+    let overlay_version = live_overlay
+        .then(|| harness_runtime.and_then(|mgr| mgr.active_version(&runner_kind)))
+        .flatten();
     if docker
         .project_configuration_needs_recovery(agent, spec)
         .await?
@@ -4048,11 +4055,16 @@ fn build_spec(
     github: Option<&github::GithubSessionAccess>,
 ) -> Result<ContainerSpec> {
     let image = resolved_runner_image(&agent.runner, kind)?;
+    let live_overlay = uses_live_harness_overlay(&image, kind);
     let command = acp_command_for(&agent.runner, kind, &repository.container_root)?;
+    let command = if live_overlay {
+        wrap_command_with_harness_runtime(command, kind)
+    } else {
+        command
+    };
     let command = with_startup_commands(command, &agent.runner.startup_commands);
-    let command = wrap_command_with_harness_runtime(command, kind);
     let mut volumes = repository_volume_mounts(&config.system.data_dir, &agent.name, repository)?;
-    if supports_live_update(kind) {
+    if live_overlay {
         volumes.push(harness_runtime_mount());
     }
     for volume in &agent.volumes {
@@ -8420,6 +8432,67 @@ flows:
             assert_eq!(changed, kind == "antigravity");
             assert_eq!(spec.init, (kind == "antigravity").then_some(true));
         }
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn build_spec_applies_harness_overlay_inside_startup_and_skips_custom_images() {
+        let root = tempfile::tempdir().unwrap();
+        let repository = RuntimeRepository {
+            bootstrap_root: root.path().into(),
+            active_root: root.path().into(),
+            active: false,
+            git_dir: None,
+            git_common_dir: None,
+            container_bootstrap: "/workspace".into(),
+            container_root: "/workspace".into(),
+        };
+        let (docker, _, server) =
+            crate::docker::manager::tests::mock_retained_image(json!({})).await;
+
+        let mut managed = AgentConfig::default();
+        managed.runner.kind = "codex".into();
+        managed.runner.subscription_auth = false;
+        managed.runner.ssh_agent_forwarding = false;
+        managed.runner.startup_commands = vec!["export PATH=/custom:$PATH".into()];
+        let managed_spec = build_spec(
+            &Config::default(),
+            &managed,
+            "codex",
+            &docker,
+            &repository,
+            None,
+        )
+        .unwrap();
+        let cmd = managed_spec.cmd.as_ref().unwrap();
+        assert_eq!(cmd[3], "xpressclaw-startup");
+        assert_eq!(cmd[7], "xpressclaw-harness");
+        assert_eq!(cmd[8], "codex-acp");
+        assert!(managed_spec
+            .volumes
+            .iter()
+            .any(|v| v.source == crate::harness_runtime::HARNESS_RUNTIME_VOLUME && v.read_only));
+
+        let mut custom_image = managed.clone();
+        custom_image.runner.image = "myorg/custom-codex:v1".into();
+        let custom_spec = build_spec(
+            &Config::default(),
+            &custom_image,
+            "codex",
+            &docker,
+            &repository,
+            None,
+        )
+        .unwrap();
+        let custom_cmd = custom_spec.cmd.as_ref().unwrap();
+        assert_eq!(custom_cmd[3], "xpressclaw-startup");
+        assert_eq!(custom_cmd[4], "codex-acp");
+        assert!(!custom_cmd.iter().any(|arg| arg == "xpressclaw-harness"));
+        assert!(!custom_spec
+            .volumes
+            .iter()
+            .any(|v| v.source == crate::harness_runtime::HARNESS_RUNTIME_VOLUME));
+
         server.abort();
     }
 

@@ -228,10 +228,15 @@ async fn readiness(
         }
         _ => None,
     };
-    let harness_runtime = state
-        .harness_runtime
-        .status_for(&kind, runtime_image_version.as_deref(), false, false)
-        .await;
+    let harness_runtime =
+        if xpressclaw_core::harness_runtime::uses_live_harness_overlay(&image, &kind) {
+            state
+                .harness_runtime
+                .status_for(&kind, runtime_image_version.as_deref(), false, false)
+                .await
+        } else {
+            None
+        };
     let has_live_overlay = harness_runtime
         .as_ref()
         .is_some_and(|status| status.active_version.is_some());

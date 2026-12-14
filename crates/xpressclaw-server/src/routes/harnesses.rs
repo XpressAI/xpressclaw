@@ -7,7 +7,9 @@ use axum::{Json, Router};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use xpressclaw_core::acp::{canonical_agent_kind, ACP_AGENTS};
-use xpressclaw_core::harness_runtime::{supports_live_update, HarnessUpdateOutcome};
+use xpressclaw_core::harness_runtime::{
+    supports_live_update, uses_live_harness_overlay, HarnessUpdateOutcome,
+};
 use xpressclaw_core::workers::native::{resolve_runner_kind, resolved_runner_image};
 
 use crate::state::AppState;
@@ -201,7 +203,9 @@ fn first_agent_image_for_kind(state: &AppState, kind: &str) -> Option<String> {
     let config = state.config();
     config.agents.iter().find_map(|agent| {
         if resolve_runner_kind(agent).ok().as_deref() == Some(kind) {
-            resolved_runner_image(&agent.runner, kind).ok()
+            resolved_runner_image(&agent.runner, kind)
+                .ok()
+                .filter(|image| uses_live_harness_overlay(image, kind))
         } else {
             None
         }
@@ -222,6 +226,12 @@ pub(crate) async fn retire_idle_agents_for_kind(
     let mut busy = Vec::new();
     for agent in &config.agents {
         if resolve_runner_kind(agent).ok().as_deref() != Some(kind) {
+            continue;
+        }
+        let Ok(image) = resolved_runner_image(&agent.runner, kind) else {
+            continue;
+        };
+        if !uses_live_harness_overlay(&image, kind) {
             continue;
         }
         if let Some(_guard) = state
