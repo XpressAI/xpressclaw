@@ -1499,15 +1499,24 @@ async fn start_project_with_recovery(
     if live_overlay {
         if let Some(harness_runtime) = harness_runtime {
             if configured.runner.subscription_auth && prepared_config.system.auto_update_harnesses {
+                // Compare host CLI against the image actually backing the
+                // retained environment (not a newer configured image that has
+                // not replaced the retained container yet).
+                let effective_image = docker
+                    .retained_project_image(agent)
+                    .await
+                    .ok()
+                    .flatten()
+                    .unwrap_or_else(|| spec.image.clone());
                 let image_version = docker
-                    .image_label(&spec.image, "io.xpressclaw.runner.version")
+                    .image_label(&effective_image, "io.xpressclaw.runner.version")
                     .await;
                 harness_runtime
                     .maybe_auto_update_for_host_mismatch(
                         docker,
                         &runner_kind,
                         image_version.as_deref(),
-                        Some(&spec.image),
+                        Some(&effective_image),
                         true,
                     )
                     .await;
@@ -1515,7 +1524,7 @@ async fn start_project_with_recovery(
         }
     }
     let overlay_version = live_overlay
-        .then(|| harness_runtime.and_then(|mgr| mgr.active_version(&runner_kind)))
+        .then(|| harness_runtime.and_then(|mgr| mgr.active_overlay_fingerprint(&runner_kind)))
         .flatten();
     if !docker
         .project_configuration_needs_recovery(agent, spec)
@@ -1547,7 +1556,7 @@ async fn start_project_with_recovery(
     }
     let mut recovered_container = false;
     let overlay_version = live_overlay
-        .then(|| harness_runtime.and_then(|mgr| mgr.active_version(&runner_kind)))
+        .then(|| harness_runtime.and_then(|mgr| mgr.active_overlay_fingerprint(&runner_kind)))
         .flatten();
     if docker
         .project_configuration_needs_recovery(agent, spec)

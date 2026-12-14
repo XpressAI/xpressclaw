@@ -229,6 +229,8 @@ pub fn version_is_newer(candidate: &str, current: &str) -> bool {
 pub struct InstalledHarnessVersion {
     pub version: String,
     #[serde(default)]
+    pub install_id: Option<String>,
+    #[serde(default)]
     pub bundled_cli_version: Option<String>,
     #[serde(default)]
     pub arch: Option<String>,
@@ -239,6 +241,10 @@ pub struct InstalledHarnessVersion {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct HarnessKindState {
     pub active_version: Option<String>,
+    #[serde(default)]
+    pub active_install_id: Option<String>,
+    #[serde(default)]
+    pub package_fingerprint: Option<String>,
     #[serde(default)]
     pub bundled_cli_version: Option<String>,
     #[serde(default)]
@@ -441,6 +447,25 @@ impl HarnessRuntimeManager {
             .harnesses
             .get(kind)
             .and_then(|entry| entry.active_version.clone())
+    }
+
+    /// Return a fingerprint uniquely identifying the active overlay
+    /// installation for `kind` (combining adapter version with installation
+    /// generation/timestamp) so updating companion packages under the same
+    /// adapter version (e.g. Pi CLI or `pi-mcp-adapter`) still invalidates
+    /// running ACP process fingerprints on the next turn.
+    pub fn active_overlay_fingerprint(&self, kind: &str) -> Option<String> {
+        let state = self.state.read().unwrap();
+        let entry = state.harnesses.get(kind)?;
+        let version = entry.active_version.as_deref()?;
+        match entry
+            .active_install_id
+            .as_deref()
+            .or(entry.updated_at.as_deref())
+        {
+            Some(generation) if !generation.is_empty() => Some(format!("{version}@{generation}")),
+            _ => Some(version.to_string()),
+        }
     }
 
     pub fn kind_state(&self, kind: &str) -> HarnessKindState {
@@ -968,7 +993,10 @@ impl HarnessRuntimeManager {
                 spec_needs_zip(&resolved.install_spec),
             )
             .await?;
-        let previous = self.active_version(kind);
+        let previous_state = self.kind_state(kind);
+        let previous = previous_state.active_version.clone();
+        let package_fingerprint =
+            install_spec_fingerprint(&resolved.version, &resolved.install_spec);
 
         info!(
             kind,
@@ -981,6 +1009,7 @@ impl HarnessRuntimeManager {
         let payload = json!({
             "kind": kind,
             "version": resolved.version,
+            "packageFingerprint": package_fingerprint,
             "maxRetained": MAX_RETAINED_VERSIONS,
             "spec": resolved.install_spec,
             "piWrapper": pi_wrapper,
@@ -1008,9 +1037,14 @@ impl HarnessRuntimeManager {
             .or(resolved.bundled_cli_version);
         let mut final_state = next_state;
         final_state.bundled_cli_version = bundled.clone();
+        if final_state.package_fingerprint.is_none() {
+            final_state.package_fingerprint = Some(package_fingerprint.clone());
+        }
         self.record_kind_state(kind, final_state.clone());
 
-        let changed = previous.as_deref() != Some(active_version.as_str());
+        let changed = previous.as_deref() != Some(active_version.as_str())
+            || previous_state.package_fingerprint.as_deref()
+                != final_state.package_fingerprint.as_deref();
         info!(
             kind,
             previous = previous.as_deref().unwrap_or("none"),
@@ -1405,6 +1439,8 @@ fn parse_helper_result(output: &str) -> Result<Value> {
 
 fn apply_helper_result_to_state(value: &Value) -> Result<HarnessKindState> {
     let active_version = value["active_version"].as_str().map(str::to_string);
+    let active_install_id = value["install_id"].as_str().map(str::to_string);
+    let package_fingerprint = value["package_fingerprint"].as_str().map(str::to_string);
     let bundled_cli_version = value["bundled_cli_version"].as_str().map(str::to_string);
     let arch = value["arch"].as_str().map(str::to_string);
     let updated_at = value["installed_at"].as_str().map(str::to_string);
@@ -1412,11 +1448,32 @@ fn apply_helper_result_to_state(value: &Value) -> Result<HarnessKindState> {
         serde_json::from_value(value["installed_versions"].clone()).unwrap_or_default();
     Ok(HarnessKindState {
         active_version,
+        active_install_id,
+        package_fingerprint,
         bundled_cli_version,
         arch,
         updated_at,
         installed_versions,
     })
+}
+
+fn install_spec_fingerprint(version: &str, spec: &HarnessInstallSpec) -> String {
+    match spec {
+        HarnessInstallSpec::Npm { packages, .. } => {
+            let mut sorted = packages.clone();
+            sorted.sort();
+            format!("npm:{version}:{}", sorted.join(","))
+        }
+        HarnessInstallSpec::Binary {
+            archive_amd64,
+            sha256_amd64,
+            archive_arm64,
+            sha256_arm64,
+            ..
+        } => format!(
+            "binary:{version}:{archive_amd64}:{sha256_amd64}:{archive_arm64}:{sha256_arm64}"
+        ),
+    }
 }
 
 fn registry_agent<'a>(registry: &'a Value, id: &str) -> Result<&'a Value> {
@@ -1953,6 +2010,7 @@ function listInstalled(kindDir) {
     const meta = safeReadJson(path.join(versionsDir, entry.name, '.xpressclaw-harness.json')) || {};
     return {
       version: meta.version || entry.name,
+      install_id: meta.install_id || null,
       bundled_cli_version: meta.bundled_cli_version || null,
       arch: meta.arch || null,
       installed_at: meta.installed_at || null,
@@ -2094,7 +2152,7 @@ function extractZip(archivePath, destDir) {
 
 async function main() {
   const payload = JSON.parse(process.argv[1]);
-  const { kind, version, maxRetained = 4, spec, piWrapper } = payload;
+  const { kind, version, packageFingerprint = null, maxRetained = 4, spec, piWrapper } = payload;
   const kindDir = path.join(ROOT, kind);
   const versionsDir = path.join(kindDir, 'versions');
   fs.mkdirSync(versionsDir, { recursive: true });
@@ -2178,9 +2236,12 @@ async function main() {
     }
 
     const bundledCli = detectBundledCli(kind, staging);
+    const installId = crypto.randomBytes(12).toString('hex');
     const meta = {
       kind,
       version,
+      install_id: installId,
+      package_fingerprint: packageFingerprint,
       bundled_cli_version: bundledCli,
       arch: process.arch,
       installed_at: new Date().toISOString(),
@@ -2213,6 +2274,8 @@ async function main() {
     const finalList = listInstalled(kindDir);
     console.log(RESULT_MARKER + JSON.stringify({
       active_version: version,
+      install_id: installId,
+      package_fingerprint: packageFingerprint,
       bundled_cli_version: bundledCli,
       arch: process.arch,
       installed_at: meta.installed_at,
@@ -2250,6 +2313,7 @@ function listInstalled(kindDir) {
       const meta = safeReadJson(path.join(versionsDir, entry.name, '.xpressclaw-harness.json')) || {};
       return {
         version: meta.version || entry.name,
+        install_id: meta.install_id || null,
         bundled_cli_version: meta.bundled_cli_version || null,
         arch: meta.arch || null,
         installed_at: meta.installed_at || null,
@@ -2274,6 +2338,8 @@ fs.renameSync(tmpLink, path.join(kindDir, 'current'));
 const meta = safeReadJson(path.join(targetDir, '.xpressclaw-harness.json')) || {};
 console.log(RESULT_MARKER + JSON.stringify({
   active_version: version,
+  install_id: meta.install_id || null,
+  package_fingerprint: meta.package_fingerprint || null,
   bundled_cli_version: meta.bundled_cli_version || null,
   arch: meta.arch || process.arch,
   installed_at: meta.installed_at || new Date().toISOString(),
@@ -2530,5 +2596,64 @@ model = "gpt-6.2-sol"
             "ghcr.io/xpressai/xpressclaw-runner-deepseek-harness:latest",
             "deepseek-harness"
         ));
+    }
+
+    #[test]
+    fn active_overlay_fingerprint_distinguishes_companion_reinstalls_under_same_adapter_version() {
+        let manager = HarnessRuntimeManager::new_ephemeral();
+        assert_eq!(manager.active_overlay_fingerprint("pi"), None);
+
+        let first = apply_helper_result_to_state(&json!({
+            "active_version": "0.0.36",
+            "install_id": "gen-1",
+            "package_fingerprint": "npm:0.0.36:@mariozechner/pi-coding-agent@0.53.0,pi-acp@0.0.36,pi-mcp-adapter@1.0.0",
+            "installed_at": "2026-12-14T00:00:00Z",
+            "installed_versions": []
+        }))
+        .unwrap();
+        manager.record_kind_state("pi", first);
+        let fp1 = manager.active_overlay_fingerprint("pi").unwrap();
+
+        let second = apply_helper_result_to_state(&json!({
+            "active_version": "0.0.36",
+            "install_id": "gen-2",
+            "package_fingerprint": "npm:0.0.36:@mariozechner/pi-coding-agent@0.54.0,pi-acp@0.0.36,pi-mcp-adapter@1.1.0",
+            "installed_at": "2026-12-14T00:05:00Z",
+            "installed_versions": []
+        }))
+        .unwrap();
+        manager.record_kind_state("pi", second);
+        let fp2 = manager.active_overlay_fingerprint("pi").unwrap();
+
+        assert_eq!(manager.active_version("pi").as_deref(), Some("0.0.36"));
+        assert_ne!(fp1, fp2);
+        assert_eq!(fp1, "0.0.36@gen-1");
+        assert_eq!(fp2, "0.0.36@gen-2");
+
+        // Verify install_spec_fingerprint changes when companion npm packages change.
+        let spec_a = HarnessInstallSpec::Npm {
+            packages: vec![
+                "pi-acp@0.0.36".into(),
+                "@mariozechner/pi-coding-agent@0.53.0".into(),
+                "pi-mcp-adapter@1.0.0".into(),
+            ],
+            binary: "pi-acp".into(),
+            extra_binary: Some("pi".into()),
+            acp_command: vec!["pi-acp".into()],
+        };
+        let spec_b = HarnessInstallSpec::Npm {
+            packages: vec![
+                "pi-acp@0.0.36".into(),
+                "@mariozechner/pi-coding-agent@0.54.0".into(),
+                "pi-mcp-adapter@1.1.0".into(),
+            ],
+            binary: "pi-acp".into(),
+            extra_binary: Some("pi".into()),
+            acp_command: vec!["pi-acp".into()],
+        };
+        assert_ne!(
+            install_spec_fingerprint("0.0.36", &spec_a),
+            install_spec_fingerprint("0.0.36", &spec_b)
+        );
     }
 }
