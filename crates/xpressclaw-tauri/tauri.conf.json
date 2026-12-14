@@ -2,7 +2,7 @@
   "$schema": "https://raw.githubusercontent.com/nicedoc/tauri-conf-schema/main/schema.json",
   "productName": "xpressclaw",
   "identifier": "ai.xpress.xpressclaw",
-  "version": "0.6.0",
+  "version": "0.6.6",
   "build": {
     "frontendDist": "../../frontend/build",
     "devUrl": "http://localhost:5173",
@@ -54,10 +54,20 @@
     "linux": {
       "deb": {
         "desktopTemplate": "linux/xpressclaw.desktop",
-        "depends": ["xdg-utils", "gstreamer1.0-plugins-base", "gstreamer1.0-plugins-good", "gstreamer1.0-plugins-bad"]
+        "depends": [
+          "xdg-utils",
+          "gstreamer1.0-plugins-base",
+          "gstreamer1.0-plugins-good",
+          "gstreamer1.0-plugins-bad"
+        ]
       },
       "rpm": {
-        "depends": ["xdg-utils", "gstreamer1-plugins-base", "gstreamer1-plugins-good", "gstreamer1-plugins-bad-free"]
+        "depends": [
+          "xdg-utils",
+          "gstreamer1-plugins-base",
+          "gstreamer1-plugins-good",
+          "gstreamer1-plugins-bad-free"
+        ]
       }
     }
   },
