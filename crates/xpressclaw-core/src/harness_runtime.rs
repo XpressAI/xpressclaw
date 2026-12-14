@@ -952,7 +952,12 @@ impl HarnessRuntimeManager {
     ) -> Result<HarnessUpdateOutcome> {
         let kind = resolved.kind.as_str();
         let installer_image = self
-            .select_installer_image(docker, kind, installer_image_hint)
+            .select_installer_image(
+                docker,
+                kind,
+                installer_image_hint,
+                spec_needs_zip(&resolved.install_spec),
+            )
             .await?;
         let previous = self.active_version(kind);
 
@@ -1041,7 +1046,7 @@ impl HarnessRuntimeManager {
         let _guard = lock.lock().await;
 
         let installer_image = self
-            .select_installer_image(docker, kind, installer_image_hint)
+            .select_installer_image(docker, kind, installer_image_hint, false)
             .await?;
         let previous = self.active_version(kind);
         let payload = json!({
@@ -1186,39 +1191,11 @@ impl HarnessRuntimeManager {
         docker: &DockerManager,
         kind: &str,
         hint: Option<&str>,
+        prefer_unzip: bool,
     ) -> Result<String> {
-        let mut candidates = Vec::new();
-        if let Some(hint) = hint.map(str::trim).filter(|value| !value.is_empty()) {
-            candidates.push(hint.to_string());
-        }
-        if let Some(def) = agent_definition(kind) {
-            candidates.push(def.minimal_image.to_string());
-            candidates.push(def.host_image.to_string());
-            candidates.push(def.local_minimal_image.to_string());
-            candidates.push(def.local_host_image.to_string());
-            if let Some((repo, _)) = def.minimal_image.rsplit_once(':') {
-                candidates.push(format!("{repo}:latest"));
-            }
-            if let Some((repo, _)) = def.host_image.rsplit_once(':') {
-                candidates.push(format!("{repo}:latest"));
-            }
-        }
-        for candidate in &candidates {
-            if docker.has_image(candidate).await {
-                return Ok(candidate.clone());
-            }
-        }
-        // Fallback: any already-pulled XpressClaw runner image has Node + tar/unzip.
-        for agent in ACP_AGENTS {
-            for candidate in [
-                agent.minimal_image,
-                agent.host_image,
-                agent.local_minimal_image,
-                agent.local_host_image,
-            ] {
-                if docker.has_image(candidate).await {
-                    return Ok(candidate.to_string());
-                }
+        for candidate in installer_image_candidates(kind, hint, prefer_unzip) {
+            if docker.has_image(&candidate).await {
+                return Ok(candidate);
             }
         }
         Err(Error::Backend(format!(
@@ -1867,6 +1844,75 @@ fn find_on_path(executable: &str) -> Option<PathBuf> {
     None
 }
 
+fn spec_needs_zip(spec: &HarnessInstallSpec) -> bool {
+    match spec {
+        HarnessInstallSpec::Binary {
+            archive_amd64,
+            archive_arm64,
+            ..
+        } => {
+            archive_amd64.to_ascii_lowercase().ends_with(".zip")
+                || archive_arm64.to_ascii_lowercase().ends_with(".zip")
+        }
+        HarnessInstallSpec::Npm { .. } => false,
+    }
+}
+
+fn runner_image_has_native_unzip(kind: &str) -> bool {
+    runner_versions_manifest()
+        .runners
+        .get(kind)
+        .is_some_and(|runner| matches!(runner.dockerfile.as_str(), "binary" | "codex"))
+}
+
+fn push_unique(list: &mut Vec<String>, candidate: String) {
+    if !list.iter().any(|existing| existing == &candidate) {
+        list.push(candidate);
+    }
+}
+
+fn push_agent_images(list: &mut Vec<String>, def: &crate::acp::AcpAgentDefinition) {
+    for candidate in [
+        def.minimal_image,
+        def.host_image,
+        def.local_minimal_image,
+        def.local_host_image,
+    ] {
+        push_unique(list, candidate.to_string());
+    }
+    if let Some((repo, _)) = def.minimal_image.rsplit_once(':') {
+        push_unique(list, format!("{repo}:latest"));
+    }
+    if let Some((repo, _)) = def.host_image.rsplit_once(':') {
+        push_unique(list, format!("{repo}:latest"));
+    }
+}
+
+fn installer_image_candidates(kind: &str, hint: Option<&str>, prefer_unzip: bool) -> Vec<String> {
+    let mut candidates = Vec::new();
+    if let Some(hint) = hint.map(str::trim).filter(|value| !value.is_empty()) {
+        push_unique(&mut candidates, hint.to_string());
+    }
+    if let Some(def) = agent_definition(kind) {
+        push_agent_images(&mut candidates, def);
+    }
+    // Prefer fallback runner images that install native `unzip` (`binary` and
+    // `codex` Dockerfiles) before falling back to other Node-based runner
+    // images (which still work for ZIPs via the built-in Node zlib extractor).
+    if prefer_unzip {
+        for agent in ACP_AGENTS
+            .iter()
+            .filter(|agent| runner_image_has_native_unzip(agent.kind))
+        {
+            push_agent_images(&mut candidates, agent);
+        }
+    }
+    for agent in ACP_AGENTS {
+        push_agent_images(&mut candidates, agent);
+    }
+    candidates
+}
+
 /// Encode `command` as base64 JSON for `verify-acp-initialize.mjs`.
 pub fn encode_smoke_command_b64(command: &[String]) -> String {
     let encoded = serde_json::to_string(command).unwrap_or_else(|_| "[]".to_string());
@@ -1879,6 +1925,7 @@ const INSTALLER_JS: &str = r#"
 const fs = require('node:fs');
 const path = require('node:path');
 const crypto = require('node:crypto');
+const zlib = require('node:zlib');
 const { execFileSync, spawnSync } = require('node:child_process');
 
 const ROOT = '/opt/xpressclaw/harnesses';
@@ -1949,6 +1996,93 @@ async function downloadFile(url, destPath, expectedSha256) {
   fs.writeFileSync(destPath, buffer);
 }
 
+function extractZipWithNode(archivePath, destDir) {
+  const buf = fs.readFileSync(archivePath);
+  const destRoot = path.resolve(destDir);
+  const minEocd = Math.max(0, buf.length - 65557);
+  let eocd = -1;
+  for (let i = buf.length - 22; i >= minEocd; i--) {
+    if (buf.readUInt32LE(i) === 0x06054b50) {
+      eocd = i;
+      break;
+    }
+  }
+  if (eocd < 0) throw new Error('Invalid ZIP archive: missing end of central directory');
+  const entryCount = buf.readUInt16LE(eocd + 10);
+  const cdOffset = buf.readUInt32LE(eocd + 16);
+  if (entryCount === 0xffff || cdOffset === 0xffffffff) {
+    throw new Error('ZIP64 archives require the unzip binary');
+  }
+  let offset = cdOffset;
+  for (let idx = 0; idx < entryCount; idx++) {
+    if (offset + 46 > buf.length || buf.readUInt32LE(offset) !== 0x02014b50) {
+      throw new Error('Invalid ZIP central directory header');
+    }
+    const method = buf.readUInt16LE(offset + 10);
+    const compSize = buf.readUInt32LE(offset + 20);
+    const uncompSize = buf.readUInt32LE(offset + 24);
+    const nameLen = buf.readUInt16LE(offset + 28);
+    const extraLen = buf.readUInt16LE(offset + 30);
+    const commentLen = buf.readUInt16LE(offset + 32);
+    const externalAttr = buf.readUInt32LE(offset + 38);
+    const localHeaderOffset = buf.readUInt32LE(offset + 42);
+    if (compSize === 0xffffffff || uncompSize === 0xffffffff || localHeaderOffset === 0xffffffff) {
+      throw new Error('ZIP64 entries require the unzip binary');
+    }
+    const entryName = buf.subarray(offset + 46, offset + 46 + nameLen).toString('utf8');
+    offset += 46 + nameLen + extraLen + commentLen;
+
+    const outPath = path.resolve(destRoot, entryName);
+    if (outPath !== destRoot && !outPath.startsWith(destRoot + path.sep)) {
+      throw new Error(`Refusing ZIP path traversal entry: ${entryName}`);
+    }
+    if (entryName.endsWith('/')) {
+      fs.mkdirSync(outPath, { recursive: true });
+      continue;
+    }
+    if (localHeaderOffset + 30 > buf.length || buf.readUInt32LE(localHeaderOffset) !== 0x04034b50) {
+      throw new Error(`Invalid ZIP local header for ${entryName}`);
+    }
+    const localNameLen = buf.readUInt16LE(localHeaderOffset + 26);
+    const localExtraLen = buf.readUInt16LE(localHeaderOffset + 28);
+    const dataStart = localHeaderOffset + 30 + localNameLen + localExtraLen;
+    const compressed = buf.subarray(dataStart, dataStart + compSize);
+    let data;
+    if (method === 0) {
+      data = compressed;
+    } else if (method === 8) {
+      data = zlib.inflateRawSync(compressed);
+    } else {
+      throw new Error(`Unsupported ZIP compression method ${method} for ${entryName}`);
+    }
+    fs.mkdirSync(path.dirname(outPath), { recursive: true });
+    const unixMode = (externalAttr >>> 16) & 0xffff;
+    if ((unixMode & 0o170000) === 0o120000) {
+      const linkTarget = data.toString('utf8');
+      const resolvedTarget = path.resolve(path.dirname(outPath), linkTarget);
+      if (resolvedTarget !== destRoot && !resolvedTarget.startsWith(destRoot + path.sep)) {
+        throw new Error(`Refusing ZIP symlink outside destination: ${entryName} -> ${linkTarget}`);
+      }
+      try { fs.unlinkSync(outPath); } catch {}
+      fs.symlinkSync(linkTarget, outPath);
+    } else {
+      fs.writeFileSync(outPath, data);
+      const perms = unixMode & 0o777;
+      if (perms) fs.chmodSync(outPath, perms);
+    }
+  }
+}
+
+function extractZip(archivePath, destDir) {
+  const res = spawnSync('unzip', ['-q', archivePath, '-d', destDir], { stdio: 'inherit' });
+  if (!res.error && res.status === 0) return;
+  if (res.error && res.error.code === 'ENOENT') {
+    extractZipWithNode(archivePath, destDir);
+    return;
+  }
+  throw new Error(`unzip failed with status ${res.status ?? res.error}`);
+}
+
 async function main() {
   const payload = JSON.parse(process.argv[1]);
   const { kind, version, maxRetained = 4, spec, piWrapper } = payload;
@@ -1996,7 +2130,7 @@ async function main() {
       fs.mkdirSync(optDir, { recursive: true });
       fs.mkdirSync(binDir, { recursive: true });
       if (url.endsWith('.zip')) {
-        execFileSync('unzip', ['-q', archivePath, '-d', optDir], { stdio: 'inherit' });
+        extractZip(archivePath, optDir);
       } else if (url.endsWith('.tar.gz') || url.endsWith('.tgz')) {
         execFileSync('tar', ['-xzf', archivePath, '-C', optDir], { stdio: 'inherit' });
       } else {
@@ -2323,5 +2457,46 @@ model = "gpt-6.2-sol"
         assert!(err
             .to_string()
             .contains("not supported for ACP Registry binary"));
+    }
+
+    #[test]
+    fn installer_image_candidates_prioritize_native_unzip_images_for_zip_harnesses() {
+        let zip_spec = HarnessInstallSpec::Binary {
+            binary: "junie".into(),
+            path: "junie".into(),
+            archive_amd64: "https://example.invalid/junie-amd64.zip".into(),
+            sha256_amd64: String::new(),
+            archive_arm64: "https://example.invalid/junie-arm64.zip".into(),
+            sha256_arm64: String::new(),
+            acp_command: vec!["junie".into()],
+        };
+        assert!(spec_needs_zip(&zip_spec));
+
+        let tgz_spec = HarnessInstallSpec::Binary {
+            binary: "opencode".into(),
+            path: "opencode".into(),
+            archive_amd64: "https://example.invalid/opencode-amd64.tar.gz".into(),
+            sha256_amd64: String::new(),
+            archive_arm64: "https://example.invalid/opencode-arm64.tar.gz".into(),
+            sha256_arm64: String::new(),
+            acp_command: vec!["opencode".into()],
+        };
+        assert!(!spec_needs_zip(&tgz_spec));
+
+        let candidates = installer_image_candidates("junie", None, true);
+        let junie_pos = candidates
+            .iter()
+            .position(|img| img.contains("xpressclaw-runner-junie"))
+            .unwrap();
+        let codex_pos = candidates
+            .iter()
+            .position(|img| img.contains("xpressclaw-runner-codex"))
+            .unwrap();
+        let claude_pos = candidates
+            .iter()
+            .position(|img| img.contains("xpressclaw-runner-claude"))
+            .unwrap();
+        assert!(junie_pos < codex_pos);
+        assert!(codex_pos < claude_pos);
     }
 }
