@@ -46,6 +46,7 @@ const HOST_VERSION_CACHE_TTL: Duration = Duration::from_secs(60);
 const MAX_RETAINED_VERSIONS: usize = 4;
 
 const EMBEDDED_MANIFEST_JSON: &str = include_str!("../../../harnesses/runner-versions.json");
+const EMBEDDED_PI_WITH_MCP: &str = include_str!("../../../harnesses/native/common/pi-with-mcp");
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct RunnerVersionsManifest {
@@ -144,7 +145,8 @@ pub fn wrap_command_with_harness_runtime(command: Vec<String>, kind: &str) -> Ve
         ));
     } else if kind == "pi" {
         script.push_str(&format!(
-            "if [ -d \"{current_dir}\" ]; then XPRESSCLAW_PI_HARNESS_DIR=\"{current_dir}\"; export XPRESSCLAW_PI_HARNESS_DIR; fi\n"
+            "if [ -d \"{current_dir}\" ]; then XPRESSCLAW_PI_HARNESS_DIR=\"{current_dir}\"; export XPRESSCLAW_PI_HARNESS_DIR; fi\n\
+             if [ \"${{PI_ACP_PI_COMMAND:-}}\" = \"/opt/xpressclaw/pi-with-mcp\" ] && [ -x \"{bin_dir}/pi-with-mcp\" ]; then PI_ACP_PI_COMMAND=\"{bin_dir}/pi-with-mcp\"; export PI_ACP_PI_COMMAND; fi\n"
         ));
     }
     script.push_str("exec \"$@\"");
@@ -387,9 +389,13 @@ impl HarnessRuntimeManager {
     }
 
     fn is_in_upstream_failure_cooldown(&self, kind: &str) -> bool {
+        self.is_in_upstream_failure_cooldown_with_ttl(kind, UPSTREAM_FAILURE_COOLDOWN)
+    }
+
+    fn is_in_upstream_failure_cooldown_with_ttl(&self, kind: &str, ttl: Duration) -> bool {
         let mut failures = self.upstream_failure_cooldown.lock().unwrap();
         match failures.get(kind) {
-            Some(failed_at) if failed_at.elapsed() < UPSTREAM_FAILURE_COOLDOWN => true,
+            Some(failed_at) if failed_at.elapsed() < ttl => true,
             Some(_) => {
                 failures.remove(kind);
                 false
@@ -957,11 +963,13 @@ impl HarnessRuntimeManager {
             "installing live harness runtime into shared volume"
         );
 
+        let pi_wrapper = (kind == "pi").then(|| EMBEDDED_PI_WITH_MCP.replace("\r\n", "\n"));
         let payload = json!({
             "kind": kind,
             "version": resolved.version,
             "maxRetained": MAX_RETAINED_VERSIONS,
             "spec": resolved.install_spec,
+            "piWrapper": pi_wrapper,
         });
         let output = self
             .run_volume_helper(
@@ -1943,7 +1951,7 @@ async function downloadFile(url, destPath, expectedSha256) {
 
 async function main() {
   const payload = JSON.parse(process.argv[1]);
-  const { kind, version, maxRetained = 4, spec } = payload;
+  const { kind, version, maxRetained = 4, spec, piWrapper } = payload;
   const kindDir = path.join(ROOT, kind);
   const versionsDir = path.join(kindDir, 'versions');
   fs.mkdirSync(versionsDir, { recursive: true });
@@ -1970,6 +1978,11 @@ async function main() {
         if (!fs.existsSync(extraPath)) {
           throw new Error(`Expected companion binary ${spec.extra_binary} was not installed`);
         }
+      }
+      if (kind === 'pi' && typeof piWrapper === 'string' && piWrapper.length > 0) {
+        const piWrapperPath = path.join(staging, 'bin', 'pi-with-mcp');
+        fs.writeFileSync(piWrapperPath, piWrapper, { mode: 0o755 });
+        fs.chmodSync(piWrapperPath, 0o755);
       }
     } else if (spec.type === 'binary') {
       const arch = process.arch === 'arm64' ? 'arm64' : process.arch === 'x64' ? 'amd64' : null;
@@ -2194,6 +2207,15 @@ mod tests {
 
         let custom = wrap_command_with_harness_runtime(vec!["my-agent".into()], "custom");
         assert_eq!(custom, vec!["my-agent"]);
+
+        let pi = wrap_command_with_harness_runtime(vec!["pi-acp".into()], "pi");
+        assert!(
+            pi[2].contains("XPRESSCLAW_PI_HARNESS_DIR=\"/opt/xpressclaw/harnesses/pi/current\"")
+        );
+        assert!(pi[2].contains(
+            "PI_ACP_PI_COMMAND=\"/opt/xpressclaw/harnesses/pi/current/bin/pi-with-mcp\""
+        ));
+        assert!(EMBEDDED_PI_WITH_MCP.contains("XPRESSCLAW_PI_HARNESS_DIR"));
     }
 
     #[test]
@@ -2242,12 +2264,11 @@ model = "gpt-6.2-sol"
         manager.clear_upstream_failure("codex");
         assert!(!manager.is_in_upstream_failure_cooldown("codex"));
 
-        // An expired timestamp should auto-clear on check.
-        manager.upstream_failure_cooldown.lock().unwrap().insert(
-            "codex".to_string(),
-            Instant::now() - UPSTREAM_FAILURE_COOLDOWN - Duration::from_secs(1),
-        );
-        assert!(!manager.is_in_upstream_failure_cooldown("codex"));
+        // An expired cooldown entry should auto-clear on check (avoiding
+        // `Instant::now() - Duration` subtraction, which underflows on
+        // freshly-booted Windows VMs).
+        manager.record_upstream_failure("codex");
+        assert!(!manager.is_in_upstream_failure_cooldown_with_ttl("codex", Duration::ZERO));
         assert!(!manager
             .upstream_failure_cooldown
             .lock()
