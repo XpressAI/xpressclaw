@@ -1890,21 +1890,31 @@ fn probe_executable_version(executables: &[&str]) -> Option<String> {
     None
 }
 
+fn find_in_dir(
+    dir: &std::path::Path,
+    executable: &str,
+    prefer_windows_shims: bool,
+) -> Option<PathBuf> {
+    if prefer_windows_shims {
+        for ext in ["exe", "cmd", "bat"] {
+            let with_ext = dir.join(format!("{executable}.{ext}"));
+            if with_ext.is_file() {
+                return Some(with_ext);
+            }
+        }
+    }
+    let candidate = dir.join(executable);
+    if candidate.is_file() {
+        return Some(candidate);
+    }
+    None
+}
+
 fn find_on_path(executable: &str) -> Option<PathBuf> {
     let path_var = std::env::var_os("PATH")?;
     for dir in std::env::split_paths(&path_var) {
-        let candidate = dir.join(executable);
-        if candidate.is_file() {
-            return Some(candidate);
-        }
-        #[cfg(windows)]
-        {
-            for ext in ["exe", "cmd", "bat"] {
-                let with_ext = dir.join(format!("{executable}.{ext}"));
-                if with_ext.is_file() {
-                    return Some(with_ext);
-                }
-            }
+        if let Some(found) = find_in_dir(&dir, executable, cfg!(windows)) {
+            return Some(found);
         }
     }
     None
@@ -2001,7 +2011,7 @@ function safeReadJson(file) {
   try { return JSON.parse(fs.readFileSync(file, 'utf8')); } catch { return null; }
 }
 
-function listInstalled(kindDir) {
+function listInstalledEntries(kindDir) {
   const versionsDir = path.join(kindDir, 'versions');
   if (!fs.existsSync(versionsDir)) return [];
   const entries = fs.readdirSync(versionsDir, { withFileTypes: true })
@@ -2009,6 +2019,7 @@ function listInstalled(kindDir) {
   const items = entries.map((entry) => {
     const meta = safeReadJson(path.join(versionsDir, entry.name, '.xpressclaw-harness.json')) || {};
     return {
+      dirName: entry.name,
       version: meta.version || entry.name,
       install_id: meta.install_id || null,
       bundled_cli_version: meta.bundled_cli_version || null,
@@ -2018,6 +2029,23 @@ function listInstalled(kindDir) {
   });
   items.sort((a, b) => (b.installed_at || '').localeCompare(a.installed_at || ''));
   return items;
+}
+
+function summarizeInstalled(entries) {
+  const seen = new Set();
+  const list = [];
+  for (const item of entries) {
+    if (seen.has(item.version)) continue;
+    seen.add(item.version);
+    list.push({
+      version: item.version,
+      install_id: item.install_id,
+      bundled_cli_version: item.bundled_cli_version,
+      arch: item.arch,
+      installed_at: item.installed_at,
+    });
+  }
+  return list;
 }
 
 function detectBundledCli(kind, stagingDir) {
@@ -2249,29 +2277,33 @@ async function main() {
     fs.writeFileSync(path.join(staging, '.xpressclaw-harness.json'), JSON.stringify(meta, null, 2));
     fs.chmodSync(path.join(staging, '.xpressclaw-harness.json'), 0o644);
 
-    const finalDir = path.join(versionsDir, version);
-    const backupDir = `${finalDir}.old-${process.pid}-${Date.now()}`;
-    const hadExisting = fs.existsSync(finalDir);
-    if (hadExisting) fs.renameSync(finalDir, backupDir);
+    let previousDirName = null;
     try {
-      fs.renameSync(staging, finalDir);
-      atomicSymlink(path.join('versions', version), path.join(kindDir, 'current'));
-    } catch (err) {
-      if (hadExisting && fs.existsSync(backupDir) && !fs.existsSync(finalDir)) {
-        fs.renameSync(backupDir, finalDir);
-      }
-      throw err;
-    }
-    if (hadExisting) fs.rmSync(backupDir, { recursive: true, force: true });
+      previousDirName = path.basename(fs.readlinkSync(path.join(kindDir, 'current')));
+    } catch {}
 
-    const installed = listInstalled(kindDir);
-    for (const stale of installed.slice(maxRetained)) {
-      if (stale.version !== version) {
-        fs.rmSync(path.join(versionsDir, stale.version), { recursive: true, force: true });
+    const dirName = `${version}--${installId}`;
+    const finalDir = path.join(versionsDir, dirName);
+    fs.renameSync(staging, finalDir);
+    atomicSymlink(path.join('versions', dirName), path.join(kindDir, 'current'));
+
+    const allEntries = listInstalledEntries(kindDir);
+    const keepDirs = new Set([dirName]);
+    if (previousDirName) keepDirs.add(previousDirName);
+    const keptVersions = new Set();
+    for (const entry of allEntries) {
+      if (!keptVersions.has(entry.version) && keptVersions.size < maxRetained) {
+        keptVersions.add(entry.version);
+        keepDirs.add(entry.dirName);
+      }
+    }
+    for (const entry of allEntries) {
+      if (!keepDirs.has(entry.dirName)) {
+        fs.rmSync(path.join(versionsDir, entry.dirName), { recursive: true, force: true });
       }
     }
 
-    const finalList = listInstalled(kindDir);
+    const finalList = summarizeInstalled(listInstalledEntries(kindDir));
     console.log(RESULT_MARKER + JSON.stringify({
       active_version: version,
       install_id: installId,
@@ -2304,7 +2336,7 @@ function safeReadJson(file) {
   try { return JSON.parse(fs.readFileSync(file, 'utf8')); } catch { return null; }
 }
 
-function listInstalled(kindDir) {
+function listInstalledEntries(kindDir) {
   const versionsDir = path.join(kindDir, 'versions');
   if (!fs.existsSync(versionsDir)) return [];
   const items = fs.readdirSync(versionsDir, { withFileTypes: true })
@@ -2312,6 +2344,7 @@ function listInstalled(kindDir) {
     .map((entry) => {
       const meta = safeReadJson(path.join(versionsDir, entry.name, '.xpressclaw-harness.json')) || {};
       return {
+        dirName: entry.name,
         version: meta.version || entry.name,
         install_id: meta.install_id || null,
         bundled_cli_version: meta.bundled_cli_version || null,
@@ -2323,27 +2356,46 @@ function listInstalled(kindDir) {
   return items;
 }
 
+function summarizeInstalled(entries) {
+  const seen = new Set();
+  const list = [];
+  for (const item of entries) {
+    if (seen.has(item.version)) continue;
+    seen.add(item.version);
+    list.push({
+      version: item.version,
+      install_id: item.install_id,
+      bundled_cli_version: item.bundled_cli_version,
+      arch: item.arch,
+      installed_at: item.installed_at,
+    });
+  }
+  return list;
+}
+
 const payload = JSON.parse(process.argv[1]);
 const { kind, version } = payload;
 const kindDir = path.join(ROOT, kind);
-const targetDir = path.join(kindDir, 'versions', version);
-if (!fs.existsSync(targetDir)) {
+const entries = listInstalledEntries(kindDir);
+const matched = entries.find((entry) => entry.version === version || entry.dirName === version);
+if (!matched) {
   console.error(`Installed version ${version} not found for ${kind}`);
   process.exit(1);
 }
+const targetDir = path.join(kindDir, 'versions', matched.dirName);
 const tmpLink = path.join(kindDir, `current.tmp-${process.pid}-${Date.now()}`);
-fs.symlinkSync(path.join('versions', version), tmpLink);
+fs.symlinkSync(path.join('versions', matched.dirName), tmpLink);
 fs.renameSync(tmpLink, path.join(kindDir, 'current'));
 
 const meta = safeReadJson(path.join(targetDir, '.xpressclaw-harness.json')) || {};
 console.log(RESULT_MARKER + JSON.stringify({
-  active_version: version,
+  active_version: matched.version,
   install_id: meta.install_id || null,
   package_fingerprint: meta.package_fingerprint || null,
   bundled_cli_version: meta.bundled_cli_version || null,
   arch: meta.arch || process.arch,
   installed_at: meta.installed_at || new Date().toISOString(),
-  installed_versions: listInstalled(kindDir),
+  installed_versions: summarizeInstalled(entries),
 }));
 "#;
 
@@ -2655,5 +2707,23 @@ model = "gpt-6.2-sol"
             install_spec_fingerprint("0.0.36", &spec_a),
             install_spec_fingerprint("0.0.36", &spec_b)
         );
+    }
+
+    #[test]
+    fn find_in_dir_prefers_windows_shims_over_extensionless_npm_launchers() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("codex"), "#!/bin/sh\n").unwrap();
+        std::fs::write(dir.path().join("codex.cmd"), "@echo off\n").unwrap();
+
+        let windows_pick = find_in_dir(dir.path(), "codex", true).unwrap();
+        assert_eq!(windows_pick.file_name().unwrap(), "codex.cmd");
+
+        let posix_pick = find_in_dir(dir.path(), "codex", false).unwrap();
+        assert_eq!(posix_pick.file_name().unwrap(), "codex");
+
+        // .exe takes priority over .cmd when both exist on Windows.
+        std::fs::write(dir.path().join("codex.exe"), b"MZ").unwrap();
+        let exe_pick = find_in_dir(dir.path(), "codex", true).unwrap();
+        assert_eq!(exe_pick.file_name().unwrap(), "codex.exe");
     }
 }
