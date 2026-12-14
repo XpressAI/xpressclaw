@@ -558,6 +558,10 @@ pub struct SystemConfig {
     pub rate_limit: RateLimitConfig,
     pub data_dir: PathBuf,
     pub workspace_dir: PathBuf,
+    /// Automatically update a built-in harness runtime in the shared Docker
+    /// volume when a newer host CLI version is detected for an Agent using
+    /// host subscription auth/config. Never deletes or rebuilds containers.
+    pub auto_update_harnesses: bool,
 }
 
 /// Instance-local listener and browser authentication settings.
@@ -598,6 +602,7 @@ impl Default for SystemConfig {
             rate_limit: RateLimitConfig::default(),
             data_dir: home.join(".xpressclaw"),
             workspace_dir: std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
+            auto_update_harnesses: true,
         }
     }
 }

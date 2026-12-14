@@ -168,19 +168,32 @@
 		try {
 			const result = await agents.updateRunnerImage(id);
 			if (id !== agentId) return;
-			image = result.image;
+			if (!result.live_update && result.image) image = result.image;
 			void refreshRunnerReadiness(id);
 			const version = result.version ? ` ${result.version}` : '';
-			runnerImageUpdate = {
-				message: result.changed
-					? `Downloaded the latest published harness${version}. Your existing environment is preserved. Rebuild it explicitly to apply the image update.`
-					: `The latest published harness${version} is selected. Existing environments keep their installed image until rebuilt.`,
-				error: false
-			};
+			const cliNote = result.bundled_cli_version ? ` (CLI ${result.bundled_cli_version})` : '';
+			if (result.live_update) {
+				const busyNote = result.busy_agents && result.busy_agents.length > 0
+					? ` Active turns will switch automatically on their next turn.`
+					: '';
+				runnerImageUpdate = {
+					message: result.changed
+						? `Updated ${result.kind ?? kind} harness to${version}${cliNote}. Your container and installed tools were preserved—no rebuild needed.${busyNote}`
+						: `The latest ${result.kind ?? kind} harness${version}${cliNote} is already active. Your container and installed tools are preserved.${busyNote}`,
+					error: false
+				};
+			} else {
+				runnerImageUpdate = {
+					message: result.changed
+						? `Downloaded the latest published harness${version}. Your existing environment is preserved. Rebuild it explicitly to apply the image update.`
+						: `The latest published harness${version} is selected. Existing environments keep their installed image until rebuilt.`,
+					error: false
+				};
+			}
 		} catch (cause) {
 			if (id !== agentId) return;
 			runnerImageUpdate = {
-				message: cause instanceof Error ? cause.message : 'Could not update the harness image.',
+				message: cause instanceof Error ? cause.message : 'Could not update the harness.',
 				error: true
 			};
 		} finally {
@@ -522,7 +535,30 @@
 		</div>
 
 		<div class="mt-4">
-			<label for="runner-image" class="mb-1 block text-xs font-medium text-muted-foreground">Image for new environments</label>
+			<label for="runner-image" class="mb-1 block text-xs font-medium text-muted-foreground">Base environment image &amp; live harness runtime</label>
+			{#if runnerReadiness?.harness_runtime}
+				{@const rt = runnerReadiness.harness_runtime}
+				<div class="mb-3 rounded-md border {rt.host_mismatch ? 'border-amber-500/40 bg-amber-500/5' : 'border-border bg-secondary/20'} px-3 py-2 text-xs space-y-1">
+					<div class="flex flex-wrap items-center gap-x-3 gap-y-1 text-muted-foreground">
+						<span>
+							Active harness: <code class="text-foreground">{rt.effective_version ?? rt.manifest_version}</code>
+							{#if rt.active_version}
+								<span class="text-[11px] text-emerald-600 dark:text-emerald-400">(live volume)</span>
+							{/if}
+						</span>
+						{#if rt.bundled_cli_version}
+							<span>Bundled CLI: <code class="text-foreground">{rt.bundled_cli_version}</code></span>
+						{/if}
+						{#if rt.host_version}
+							<span>Host CLI: <code class="text-foreground">{rt.host_version}</code></span>
+						{/if}
+						<a href="/settings/harnesses" class="ml-auto underline underline-offset-2 hover:text-foreground">Manage all harnesses</a>
+					</div>
+					{#if rt.host_mismatch && rt.mismatch_reason}
+						<p class="text-amber-700 dark:text-amber-300">{rt.mismatch_reason} Update the harness below to keep it in sync without rebuilding your container.</p>
+					{/if}
+				</div>
+			{/if}
 			{#if runnerReadiness?.runner_update}
 				<p data-runner-upgrade-details class="mb-3 text-xs text-muted-foreground">
 					Harness update available: current environment {runnerReadiness.runner_update.current_version}; downloaded {runnerReadiness.runner_update.available_version}.
@@ -533,11 +569,17 @@
 				<input id="runner-image" bind:value={image} class="min-w-0 flex-1 rounded-md border border-input bg-background px-3 py-2 font-mono text-sm outline-none focus:ring-1 focus:ring-ring" />
 				{#if canUpdateRunnerImage}
 					<button type="button" onclick={updateRunnerImage} disabled={updatingRunnerImage} class="shrink-0 rounded-md border border-border px-3 py-2 text-xs hover:bg-accent disabled:opacity-50">
-						{updatingRunnerImage ? 'Downloading…' : 'Download harness update'}
+						{updatingRunnerImage ? 'Updating…' : runnerReadiness?.harness_runtime?.supports_live_update ? 'Update harness' : 'Download harness update'}
 					</button>
 				{/if}
 			</div>
-			<p class="mt-1 text-[11px] text-muted-foreground">The Agent keeps its container, installed tools, and files across turns and image updates. Downloading an image selects it for the next explicit rebuild. Custom images must start an ACP server over stdio.</p>
+			<p class="mt-1 text-[11px] text-muted-foreground">
+				{#if runnerReadiness?.harness_runtime?.supports_live_update}
+					Updating installs the latest upstream harness into the shared runtime volume and applies it across agents without rebuilding containers or losing installed tools.
+				{:else}
+					The Agent keeps its container, installed tools, and files across turns and image updates. Downloading an image selects it for the next explicit rebuild. Custom images must start an ACP server over stdio.
+				{/if}
+			</p>
 			{#if runnerImageUpdate}
 				<div role={runnerImageUpdate.error ? 'alert' : 'status'} class="mt-2 flex items-start justify-between gap-2 rounded-md border px-3 py-2 text-xs {runnerImageUpdate.error ? 'border-destructive/30 bg-destructive/5 text-destructive' : 'border-emerald-500/25 bg-emerald-500/10 text-emerald-600'}">
 					<span>{runnerImageUpdate.message}</span>
@@ -545,7 +587,7 @@
 				</div>
 			{/if}
 			<div class="mt-4 border-t border-border pt-3">
-				<p class="text-xs text-muted-foreground">Saved settings are applied automatically on the next turn, preserving installed tools and files. Rebuild only to start fresh or apply a downloaded image. Finish active work before rebuilding; queued work can remain.</p>
+				<p class="text-xs text-muted-foreground">Saved settings are applied automatically on the next turn, preserving installed tools and files. Rebuild only to start a fresh base OS container (live harness updates do not require rebuilding). Finish active work before rebuilding; queued work can remain.</p>
 				{#if confirmingRebuild}
 					<div role="alert" class="mt-2 rounded-md border border-destructive/30 p-3 text-xs">
 						<p>Rebuilding permanently deletes installed tools and files outside mounted folders. Workspace folders and mounted volumes are retained. Stopped helper containers and the old environment they depend on are preserved separately. Running helpers must be stopped first.</p>

@@ -10,6 +10,7 @@ pub(crate) mod auth;
 mod conversations;
 mod dashboard;
 mod environment;
+mod harnesses;
 mod health;
 mod memory;
 mod open_url;
@@ -69,6 +70,7 @@ fn protected_api_routes(state: &AppState) -> Router<AppState> {
         .nest("/conversations", conversations::routes())
         .nest("/dashboard", dashboard::routes())
         .nest("/environments", environment::routes())
+        .nest("/harnesses", harnesses::routes())
         .nest("/memory", memory::routes())
         .nest("/projects", projects::routes())
         .nest("/tasks", tasks::routes())

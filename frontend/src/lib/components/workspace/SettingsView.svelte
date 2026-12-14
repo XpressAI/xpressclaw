@@ -3,6 +3,7 @@
 	import type { WorkspaceTabKind } from '$lib/workspace';
 
 	const loaders = {
+		'settings-harnesses': () => import('../../../routes/settings/harnesses/+page.svelte'),
 		'settings-server': () => import('../../../routes/settings/server/+page.svelte'),
 		'settings-connect': () => import('../../../routes/settings/connect/+page.svelte'),
 		'settings-mobile': () => import('../../../routes/settings/mobile/+page.svelte'),

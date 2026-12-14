@@ -1,7 +1,7 @@
 <script lang="ts">
 	import { onMount, onDestroy } from 'svelte';
 	import { goto } from '$app/navigation';
-	import { sessions, tasks } from '$lib/api';
+	import { harnesses, sessions, tasks } from '$lib/api';
 	import type { ImageAttachmentUpload, SessionOverview, RunnerReadiness, Task } from '$lib/api';
 	import { isTransientRefreshError, subscribeLiveUpdates, subscribeLiveUpdatesVisibility, usePaneActive, useReportPaneRetainState } from '$lib/liveUpdates';
 	import ImageAttachmentPreviews from '$lib/components/ImageAttachmentPreviews.svelte';
@@ -21,6 +21,8 @@
 	let readinessError = $state<string | null>(null);
 	let prepareError = $state<string | null>(null);
 	let prepareNotice = $state<string | null>(null);
+	let updatingHarness = $state(false);
+	let harnessUpdateNotice = $state<{ message: string; error: boolean } | null>(null);
 	let message = $state('');
 	let messageDraftReady = $state(false);
 	let sending = $state(false);
@@ -174,6 +176,29 @@
 		}
 	}
 
+	async function updateLiveHarness() {
+		const kind = readiness?.kind;
+		if (!kind || updatingHarness) return;
+		updatingHarness = true;
+		harnessUpdateNotice = null;
+		try {
+			const result = await harnesses.update(kind);
+			const cliNote = result.bundled_cli_version ? ` (CLI ${result.bundled_cli_version})` : '';
+			harnessUpdateNotice = {
+				message: `Updated ${kind} harness to ${result.version}${cliNote}. Your environment and installed tools were preserved.`,
+				error: false,
+			};
+			await loadReadiness();
+		} catch (e) {
+			harnessUpdateNotice = {
+				message: e instanceof Error ? e.message : String(e),
+				error: true,
+			};
+		} finally {
+			updatingHarness = false;
+		}
+	}
+
 	async function send() {
 		const content = message.trim();
 		if ((!content && imageAttachments.length === 0) || sending) return;
@@ -279,11 +304,40 @@
 		<p role="status" class="text-sm text-emerald-600">{prepareNotice}</p>
 	{/if}
 
-	{#if readiness?.runner_update}
+	{#if readiness?.harness_runtime?.host_mismatch}
+		{@const rt = readiness.harness_runtime}
+		<div data-harness-mismatch class="rounded-xl border border-amber-500/40 bg-amber-500/10 px-4 py-3 text-xs flex flex-wrap items-center justify-between gap-3">
+			<div class="space-y-0.5">
+				<p class="font-medium text-amber-700 dark:text-amber-300">Host CLI version mismatch</p>
+				<p class="text-muted-foreground">{rt.mismatch_reason} Updating the harness preserves your container and installed tools.</p>
+			</div>
+			{#if rt.supports_live_update}
+				<button type="button" onclick={updateLiveHarness} disabled={updatingHarness} class="shrink-0 rounded-lg bg-primary px-3 py-1.5 text-xs font-medium text-primary-foreground disabled:opacity-50">
+					{updatingHarness ? 'Updating harness…' : 'Update harness now'}
+				</button>
+			{/if}
+		</div>
+	{:else if readiness?.harness_runtime?.update_available && readiness.harness_runtime.latest_version}
+		{@const rt = readiness.harness_runtime}
+		<p data-runner-upgrade class="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-muted-foreground">
+			<span class="inline-flex items-center gap-1.5"><span class="h-1.5 w-1.5 rounded-full bg-primary/60" aria-hidden="true"></span>Harness update available</span>
+			<span>{rt.effective_version ?? rt.manifest_version} → {rt.latest_version} (no rebuild required)</span>
+			{#if rt.supports_live_update}
+				<button type="button" onclick={updateLiveHarness} disabled={updatingHarness} class="underline underline-offset-2 hover:text-foreground disabled:opacity-50">
+					{updatingHarness ? 'Updating…' : 'Update now'}
+				</button>
+			{/if}
+		</p>
+	{:else if readiness?.runner_update}
 		<p data-runner-upgrade class="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-muted-foreground">
 			<span class="inline-flex items-center gap-1.5"><span class="h-1.5 w-1.5 rounded-full bg-primary/60" aria-hidden="true"></span>Harness update available</span>
 			<span>{readiness.runner_update.current_version} → {readiness.runner_update.available_version} downloaded</span>
 			<a href={projectPath(agentId, 'runner')} class="underline underline-offset-2 hover:text-foreground">Review update</a>
+		</p>
+	{/if}
+	{#if harnessUpdateNotice}
+		<p role={harnessUpdateNotice.error ? 'alert' : 'status'} class="text-xs {harnessUpdateNotice.error ? 'text-destructive' : 'text-emerald-600 dark:text-emerald-400'}">
+			{harnessUpdateNotice.message}
 		</p>
 	{/if}
 

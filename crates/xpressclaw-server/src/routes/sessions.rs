@@ -220,11 +220,35 @@ async fn readiness(
     };
     let can_prepare = docker_available && runtime_image.is_none() && retained_issue.is_none();
     let image_present = runtime_image.is_some();
-    let runner_update = match (docker.as_ref(), runtime_image.as_deref()) {
-        (Some(docker), Some(current)) if using_retained => {
-            downloaded_runner_update(docker, current, &image, &kind).await
+    let runtime_image_version = match (docker.as_ref(), runtime_image.as_deref()) {
+        (Some(docker), Some(current)) => {
+            docker
+                .image_label(current, "io.xpressclaw.runner.version")
+                .await
         }
         _ => None,
+    };
+    let harness_runtime =
+        if xpressclaw_core::harness_runtime::uses_live_harness_overlay(&image, &kind) {
+            state
+                .harness_runtime
+                .status_for(&kind, runtime_image_version.as_deref(), false, false)
+                .await
+        } else {
+            None
+        };
+    let has_live_overlay = harness_runtime
+        .as_ref()
+        .is_some_and(|status| status.active_version.is_some());
+    let runner_update = if has_live_overlay {
+        None
+    } else {
+        match (docker.as_ref(), runtime_image.as_deref()) {
+            (Some(docker), Some(current)) if using_retained => {
+                downloaded_runner_update(docker, current, &image, &kind).await
+            }
+            _ => None,
+        }
     };
     let presentation_supported = kind == "codex";
     let presentation_available = match (docker.as_ref(), runtime_image.as_deref()) {
@@ -280,6 +304,7 @@ async fn readiness(
         "using_retained": using_retained,
         "can_prepare": can_prepare,
         "runner_update": runner_update,
+        "harness_runtime": harness_runtime,
         "workspace": workspace.display().to_string(),
         "workspace_present": workspace_present,
         "model": agent.runner.model,

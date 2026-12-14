@@ -40,6 +40,9 @@ pub struct AppState {
         Arc<std::sync::Mutex<xpressclaw_core::system::resources::ResourceMonitor>>,
     /// Shared, cached harness quota & rate-limit service.
     pub usage_service: Arc<xpressclaw_core::usage::UsageService>,
+    /// Shared, non-destructive live harness runtime manager (volume overlays,
+    /// upstream version checks, and host CLI mismatch detection).
+    pub harness_runtime: Arc<xpressclaw_core::harness_runtime::HarnessRuntimeManager>,
     /// Shared Docker connection (reused across all requests).
     pub docker: Arc<RwLock<Option<Arc<DockerManager>>>>,
     /// Live ACP forms waiting for a response from the task UI.
@@ -144,6 +147,8 @@ impl AppState {
         auth: Arc<InstanceAuth>,
     ) -> Self {
         let rate_limiter = Arc::new(RateLimiter::new(config.clone()));
+        let harness_runtime =
+            Arc::new(xpressclaw_core::harness_runtime::HarnessRuntimeManager::new(db.clone()));
         Self {
             config: Arc::new(RwLock::new(config)),
             db,
@@ -155,6 +160,7 @@ impl AppState {
             event_bus: Arc::new(ConversationEventBus::new()),
             resource_monitor: Arc::new(std::sync::Mutex::new(Default::default())),
             usage_service: Arc::new(xpressclaw_core::usage::UsageService::new()),
+            harness_runtime,
             docker: Arc::new(RwLock::new(None)),
             elicitations: Arc::new(AcpElicitationBroker::new()),
             turn_controls: Arc::new(AcpTurnControlBroker::new()),
