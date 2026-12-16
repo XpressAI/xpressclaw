@@ -6,6 +6,8 @@ mod downloads;
 #[cfg(target_os = "linux")]
 mod microphone;
 mod profiles;
+#[cfg(target_os = "linux")]
+mod titlebar;
 mod tray;
 
 use std::sync::Mutex;
@@ -144,7 +146,7 @@ fn main() {
         );
         builder = builder.on_page_load(|webview, payload| {
             if matches!(payload.event(), tauri::webview::PageLoadEvent::Started) {
-                let _ = webview.window().set_decorations(true);
+                titlebar::restore_native(&webview.window());
             }
         });
     }
@@ -207,6 +209,10 @@ fn main() {
             let main_window = app
                 .get_webview_window("main")
                 .ok_or_else(|| anyhow::anyhow!("Main Desktop window is unavailable"))?;
+            #[cfg(target_os = "linux")]
+            if let Err(error) = titlebar::install(&main_window) {
+                warn!(%error, "could not install Linux CSD titlebar on main window");
+            }
             profiles::clear_browser_session_cookies(&main_window).map_err(anyhow::Error::msg)?;
 
             // Build the custom macOS app menu with our own Quit item

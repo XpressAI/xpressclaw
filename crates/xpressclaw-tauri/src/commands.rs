@@ -97,8 +97,17 @@ pub async fn desktop_window_action(
 ) -> Result<bool, String> {
     crate::profiles::verify_active_profile_origin(&state, &webview)?;
     match action {
-        WindowAction::EnableTitlebar if !cfg!(target_os = "linux") => return Ok(false),
-        WindowAction::EnableTitlebar => webview.set_decorations(false),
+        WindowAction::EnableTitlebar => {
+            #[cfg(target_os = "linux")]
+            {
+                crate::titlebar::enable_custom(&webview).await?;
+                return Ok(true);
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                return Ok(false);
+            }
+        }
         WindowAction::Drag => webview.start_dragging(),
         WindowAction::Minimize => webview.minimize(),
         WindowAction::ToggleMaximize => {
