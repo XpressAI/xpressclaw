@@ -38,6 +38,7 @@ tauri-plugin-fs = "2.4.5"
 libc = "0.2"
 
 [target.'cfg(target_os = "linux")'.dependencies]
+gtk = "0.18"
 webkit2gtk = { version = "2", features = ["v2_40"] }
 keyring = { version = "3.6.3", default-features = false, features = ["sync-secret-service", "crypto-rust"] }
 

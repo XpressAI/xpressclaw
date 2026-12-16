@@ -8266,6 +8266,7 @@ dependencies = [
  "base64 0.22.1",
  "dirs",
  "futures-util",
+ "gtk",
  "keyring",
  "libc",
  "open",

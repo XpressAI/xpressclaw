@@ -30,12 +30,21 @@ pub async fn open_workspace_window(
     config.label = label;
     config.url = tauri::WebviewUrl::External(url);
     config.title = format!("{title} — xpressclaw");
-    config.visible = true;
+    config.visible = !cfg!(target_os = "linux");
     config.focus = true;
-    tauri::WebviewWindowBuilder::from_config(&app, &config)
+    let window = tauri::WebviewWindowBuilder::from_config(&app, &config)
         .and_then(|builder| builder.build())
-        .map(|_| ())
-        .map_err(|error| error.to_string())
+        .map_err(|error| error.to_string())?;
+    #[cfg(target_os = "linux")]
+    {
+        if let Err(error) = crate::titlebar::install_async(&window).await {
+            tracing::warn!(%error, "could not install Linux CSD titlebar on workspace window");
+        }
+        window.show().map_err(|error| error.to_string())?;
+        let _ = window.set_focus();
+    }
+    let _ = window;
+    Ok(())
 }
 
 fn workspace_window_url(origin: &str, target: &str, label: &str) -> Result<reqwest::Url, String> {
