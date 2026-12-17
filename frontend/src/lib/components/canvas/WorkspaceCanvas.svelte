@@ -34,6 +34,7 @@
 		computeCenterOnNodeCamera,
 		computeFitCamera,
 		computeProjectZones,
+		computeWheelZoomFactor,
 		createCanvasNode,
 		deriveCanvasEdges,
 		extractActiveWorkspaceRoots,
@@ -41,6 +42,7 @@
 		isImageFilePath,
 		nodeVisualHeight,
 		normalizePersistedCanvasState,
+		normalizeWheelDelta,
 		resolveWorkspaceRelativePath,
 		seedCanvasNodes,
 		snapCoordinate,
@@ -458,20 +460,58 @@
 			if (event.code === 'Space') spacePressed = false;
 		};
 		const handleBeforeUnload = () => flushPersist();
+		const handleWindowBlur = () => {
+			activeGestureScale = null;
+		};
+		const handleGestureStart = (rawEvent: Event) => {
+			const event = rawEvent as SafariGestureEvent;
+			event.preventDefault();
+			linkPopover = null;
+			activeGestureScale = Number.isFinite(event.scale) && event.scale > 0 ? event.scale : 1;
+		};
+		const handleGestureChange = (rawEvent: Event) => {
+			const event = rawEvent as SafariGestureEvent;
+			event.preventDefault();
+			if (!Number.isFinite(event.scale) || event.scale <= 0) return;
+			if (activeGestureScale === null) {
+				activeGestureScale = event.scale;
+				return;
+			}
+			const factor = event.scale / activeGestureScale;
+			activeGestureScale = event.scale;
+			if (factor === 1 || !Number.isFinite(factor)) return;
+			const clientX = typeof event.clientX === 'number' ? event.clientX : undefined;
+			const clientY = typeof event.clientY === 'number' ? event.clientY : undefined;
+			zoomBy(factor, clientX, clientY, false);
+		};
+		const handleGestureEnd = (rawEvent: Event) => {
+			rawEvent.preventDefault();
+			activeGestureScale = null;
+			schedulePersist();
+		};
 		window.addEventListener('keydown', handleKeyDown);
 		window.addEventListener('keyup', handleKeyUp);
+		window.addEventListener('blur', handleWindowBlur);
 		window.addEventListener('beforeunload', handleBeforeUnload);
 		window.addEventListener('pagehide', handleBeforeUnload);
 		const el = viewportEl;
 		el?.addEventListener('click', handleCanvasClick);
+		el?.addEventListener('gesturestart', handleGestureStart, { passive: false });
+		el?.addEventListener('gesturechange', handleGestureChange, { passive: false });
+		el?.addEventListener('gestureend', handleGestureEnd, { passive: false });
 
 		return () => {
 			observer.disconnect();
+			activeGestureScale = null;
 			window.removeEventListener('keydown', handleKeyDown);
 			window.removeEventListener('keyup', handleKeyUp);
+			window.removeEventListener('blur', handleWindowBlur);
 			window.removeEventListener('beforeunload', handleBeforeUnload);
 			window.removeEventListener('pagehide', handleBeforeUnload);
 			el?.removeEventListener('click', handleCanvasClick);
+			el?.removeEventListener('gesturestart', handleGestureStart);
+			el?.removeEventListener('gesturechange', handleGestureChange);
+			el?.removeEventListener('gestureend', handleGestureEnd);
 		};
 	});
 
@@ -615,6 +655,14 @@
 		persist();
 	}
 
+	interface SafariGestureEvent extends UIEvent {
+		scale: number;
+		clientX?: number;
+		clientY?: number;
+	}
+
+	let activeGestureScale: number | null = null;
+
 	function zoomBy(factor: number, clientX?: number, clientY?: number, immediatePersist = true) {
 		const nextZoom = clampZoom(camera.zoom * factor);
 		if (nextZoom === camera.zoom) return;
@@ -625,8 +673,8 @@
 		const worldY = (py - camera.y) / camera.zoom;
 		camera = {
 			zoom: nextZoom,
-			x: Math.round(px - worldX * nextZoom),
-			y: Math.round(py - worldY * nextZoom),
+			x: px - worldX * nextZoom,
+			y: py - worldY * nextZoom,
 		};
 		if (immediatePersist) persist();
 		else schedulePersist();
@@ -773,8 +821,9 @@
 		event.preventDefault();
 		event.stopPropagation();
 		linkPopover = null;
-		if (event.deltaY === 0) return;
-		const factor = event.deltaY < 0 ? 1.1 : 1 / 1.1;
+		if (activeGestureScale !== null) return;
+		const factor = computeWheelZoomFactor(event, viewportHeight);
+		if (factor === 1) return;
 		zoomBy(factor, undefined, undefined, false);
 	}
 
@@ -783,7 +832,10 @@
 		if (event.ctrlKey || event.metaKey) {
 			event.preventDefault();
 			linkPopover = null;
-			const factor = event.deltaY < 0 ? 1.1 : 1 / 1.1;
+			// Avoid double-zooming when WebKit/Safari is already streaming native gesturechange events.
+			if (activeGestureScale !== null) return;
+			const factor = computeWheelZoomFactor(event, viewportHeight);
+			if (factor === 1) return;
 			zoomBy(factor, event.clientX, event.clientY, false);
 			return;
 		}
@@ -793,10 +845,13 @@
 		if (target?.closest('[data-canvas-node], [data-canvas-hud]')) return;
 		event.preventDefault();
 		linkPopover = null;
+		const dx = normalizeWheelDelta(event.deltaX, event.deltaMode, viewportWidth);
+		const dy = normalizeWheelDelta(event.deltaY, event.deltaMode, viewportHeight);
+		if (dx === 0 && dy === 0) return;
 		camera = {
 			...camera,
-			x: Math.round(camera.x - event.deltaX),
-			y: Math.round(camera.y - event.deltaY),
+			x: camera.x - dx,
+			y: camera.y - dy,
 		};
 		schedulePersist();
 	}
@@ -1577,7 +1632,7 @@
 	onpointerdowncapture={handleCapturePointerDown}
 	onpointerdown={handleBackgroundPointerDown}
 	onwheel={handleWheel}
-	class="relative flex h-full w-full flex-1 select-none overflow-hidden bg-[hsl(var(--canvas))] {panning || spacePressed ? 'cursor-grabbing' : 'cursor-grab'}"
+	class="relative flex h-full w-full flex-1 select-none overflow-hidden overscroll-none bg-[hsl(var(--canvas))] {panning || spacePressed ? 'cursor-grabbing' : 'cursor-grab'}"
 	style="background-image: radial-gradient(circle, hsl(var(--border-strong) / 0.85) 1px, transparent 1px); background-size: {gridPixelSize}px {gridPixelSize}px; background-position: {camera.x}px {camera.y}px;"
 >
 	<!-- Floating Top HUD -->
