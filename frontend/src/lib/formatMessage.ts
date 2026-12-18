@@ -1,6 +1,7 @@
 import { Lexer, Marked } from 'marked';
 import DOMPurify from 'dompurify';
 import { environments } from '$lib/api';
+import { createMathExtension } from '$lib/mathMarkdown';
 
 interface RenderContentOptions {
 	openLinksInNewWindow?: boolean;
@@ -54,6 +55,11 @@ function protectRawHtmlTags(value: string): { content: string; marker: string; r
 	let content = '';
 	let cursor = 0;
 	const rawTags: string[] = [];
+	const pushTag = (rawTag: string) => {
+		const index = rawTags.length;
+		rawTags.push(rawTag);
+		return `${marker}${index}${marker}`;
+	};
 	while (cursor < value.length) {
 		const tagStart = value.indexOf('<', cursor);
 		if (tagStart < 0) {
@@ -67,8 +73,7 @@ function protectRawHtmlTags(value: string): { content: string; marker: string; r
 			? rawInlineHtml.exec(remainder)
 			: null;
 		if (inlineMatch?.index === 0) {
-			content += marker;
-			rawTags.push(inlineMatch[0]);
+			content += pushTag(inlineMatch[0]);
 			cursor = tagStart + inlineMatch[0].length;
 			continue;
 		}
@@ -77,8 +82,7 @@ function protectRawHtmlTags(value: string): { content: string; marker: string; r
 		// rule. Neutralizing their opener prevents it from swallowing adjacent
 		// Markdown; the HTML renderer below remains a defense-in-depth fallback.
 		if (!isBackslashEscaped(value, tagStart) && rawBlockHtml.test(remainder)) {
-			content += marker;
-			rawTags.push('<');
+			content += pushTag('<');
 		} else {
 			content += '<';
 		}
@@ -86,6 +90,18 @@ function protectRawHtmlTags(value: string): { content: string; marker: string; r
 	}
 	return { content, marker, rawTags };
 }
+
+function restoreProtectedRawTags(value: string, marker: string, rawTags: string[], escape: boolean): string {
+	if (rawTags.length === 0) return value;
+	const pattern = new RegExp(`${marker}(\\d+)${marker}`, 'g');
+	return value.replace(pattern, (match, indexText: string) => {
+		const rawTag = rawTags[Number(indexText)];
+		if (rawTag === undefined) return match;
+		return escape ? escapeHtml(rawTag) : rawTag;
+	});
+}
+
+let activeTexPreprocessor: ((tex: string) => string) | null = null;
 
 // The pre-parser pass below handles raw HTML one tag at a time. This
 // renderer remains a safe fallback if Marked recognizes a construct its exposed
@@ -108,33 +124,41 @@ const markdown = new Marked({
 		},
 	},
 });
+markdown.use(createMathExtension({
+	preprocessTex: (tex) => activeTexPreprocessor ? activeTexPreprocessor(tex) : tex,
+}));
 
 function renderMarkdown(content: string, allowDetails = false, downloadAgentId?: string | null): string {
 	// Protect individual HTML tags before block tokenization. Escaping a completed
 	// HTML block token would also capture adjacent Markdown through the next blank
 	// line, while protecting only "<" would let URLs in attributes become links.
 	const protectedHtml = protectRawHtmlTags(content);
-	const html = markdown.parse(protectedHtml.content, {
-		walkTokens(token) {
-			if (downloadAgentId && token.type === 'link') {
-				token.href = fileDownloadUrl(token.href, downloadAgentId) ?? token.href;
-			}
-		},
-	}) as string;
+	let html: string;
+	activeTexPreprocessor = protectedHtml.rawTags.length > 0
+		? (tex) => restoreProtectedRawTags(tex, protectedHtml.marker, protectedHtml.rawTags, false)
+		: null;
+	try {
+		html = markdown.parse(protectedHtml.content, {
+			walkTokens(token) {
+				if (downloadAgentId && token.type === 'link') {
+					token.href = fileDownloadUrl(token.href, downloadAgentId) ?? token.href;
+				}
+			},
+		}) as string;
+	} finally {
+		activeTexPreprocessor = null;
+	}
 	const sanitized = DOMPurify.sanitize(html, allowDetails ? {
 		ADD_TAGS: ['details', 'summary'],
 		ADD_ATTR: ['open'],
 	} : undefined);
-	let result = sanitized.trimEnd();
-	for (const rawTag of protectedHtml.rawTags) {
-		result = result.replace(protectedHtml.marker, escapeHtml(rawTag));
-	}
-	return result;
+	return restoreProtectedRawTags(sanitized.trimEnd(), protectedHtml.marker, protectedHtml.rawTags, true);
 }
 
 // File previews use ordinary GFM paragraphs and entities. Raw HTML in a file
 // stays visible as source, and generated Markdown is sanitized before display.
 const documentMarkdown = new Marked({ renderer: { html: ({ text }) => escapeHtml(text) } });
+documentMarkdown.use(createMathExtension());
 
 export function renderMarkdownDocument(content: string, resolveUrl: (href: string, kind: 'link' | 'image') => string): string {
 	const html = documentMarkdown.parse(content, {

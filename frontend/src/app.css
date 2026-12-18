@@ -337,6 +337,24 @@
 .prose-chat .not-prose {
 	font-style: normal;
 }
+/* KaTeX draws fraction bars, radicals, and rules via CSS borders using currentColor;
+   reset Tailwind's global border-border utility inside rendered math. */
+.katex * {
+	border-color: currentColor;
+}
+.prose-chat .katex {
+	font-size: 1.08em;
+}
+.prose-chat .katex-display {
+	margin: 0.75em 0;
+	padding: 0.125em 0;
+	max-width: 100%;
+	overflow-x: auto;
+	overflow-y: hidden;
+}
+.prose-chat .katex-display > .katex {
+	white-space: nowrap;
+}
 
 .prose-chat details.ai-inline-trace,
 .prose-chat details.ai-inline-tool,

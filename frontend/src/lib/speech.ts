@@ -41,7 +41,7 @@ export function speechChunks(markdown: string): string[] {
 	// replies, so Markdown cannot turn any part of their contents into prose.
 	const prose = content.replace(/<think>[\s\S]*?(?:<\/think>|$)|<tool_call(?=[\s>]|$)[\s\S]*?(?:<\/tool_call>|$)/g, ' ');
 	const document = new DOMParser().parseFromString(renderContent(prose, { renderStructuredAgentMarkup: true }), 'text/html');
-	document.querySelectorAll('.ai-inline-trace, .ai-inline-tool, pre, script, style, iframe, svg').forEach((node) => node.remove());
+	document.querySelectorAll('.ai-inline-trace, .ai-inline-tool, .katex-mathml, pre, script, style, iframe, svg').forEach((node) => node.remove());
 	document.querySelectorAll('p, li, h1, h2, h3, h4, h5, h6, br, tr').forEach((node) => node.append(' '));
 	let text = (document.body.textContent ?? '').replace(/\s+/g, ' ').trim();
 	const chunks: string[] = [];
