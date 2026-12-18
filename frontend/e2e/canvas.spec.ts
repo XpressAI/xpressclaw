@@ -1,6 +1,7 @@
 import { expect, test, type Page } from '@playwright/test';
 import {
 	bezierEdgePath,
+	CANVAS_WHEEL_LATCH_MS,
 	clampZoom,
 	classifyAppUrl,
 	classifyCanvasLink,
@@ -15,6 +16,7 @@ import {
 	isImageFilePath,
 	normalizePersistedCanvasState,
 	normalizeWheelDelta,
+	resolveCanvasWheelTarget,
 	resolveWorkspaceRelativePath,
 	seedCanvasNodes,
 	tidyCanvasLayout,
@@ -1573,6 +1575,81 @@ test.describe('Spatial Canvas workspace', () => {
 		const trackpadMinimapScroll = computeWheelZoomFactor({ deltaY: -4, deltaMode: 0, ctrlKey: false });
 		expect(trackpadMinimapScroll).toBeGreaterThan(1.003);
 		expect(trackpadMinimapScroll).toBeLessThan(1.02);
+
+		// Click-to-focus scrolling & gesture-latching decision helper:
+		const unfocusedNodeWheel = resolveCanvasWheelTarget({
+			latch: null,
+			now: 1000,
+			targetNodeId: 'node-b',
+			inNodeHeader: false,
+			inHud: false,
+			focusedNodeId: 'node-a',
+		});
+		expect(unfocusedNodeWheel.action).toBe('canvas');
+		expect(unfocusedNodeWheel.nextLatch?.mode).toBe('canvas');
+
+		// Sliding over the focused node while canvas pan is latched keeps panning the canvas.
+		const latchedOverFocused = resolveCanvasWheelTarget({
+			latch: unfocusedNodeWheel.nextLatch,
+			now: 1000 + 40,
+			targetNodeId: 'node-a',
+			inNodeHeader: false,
+			inHud: false,
+			focusedNodeId: 'node-a',
+		});
+		expect(latchedOverFocused.action).toBe('canvas');
+
+		// Once the gesture latch expires, scrolling inside the focused node scrolls the node.
+		const focusedAfterIdle = resolveCanvasWheelTarget({
+			latch: latchedOverFocused.nextLatch,
+			now: 1040 + CANVAS_WHEEL_LATCH_MS + 10,
+			targetNodeId: 'node-a',
+			inNodeHeader: false,
+			inHud: false,
+			focusedNodeId: 'node-a',
+		});
+		expect(focusedAfterIdle.action).toBe('node');
+		expect(focusedAfterIdle.nextLatch?.nodeId).toBe('node-a');
+
+		// Moving pointer outside the focused node breaks the node latch immediately so panning starts without delay.
+		const movedOutOfFocused = resolveCanvasWheelTarget({
+			latch: focusedAfterIdle.nextLatch,
+			now: 1040 + CANVAS_WHEEL_LATCH_MS + 20,
+			targetNodeId: null,
+			inNodeHeader: false,
+			inHud: false,
+			focusedNodeId: 'node-a',
+		});
+		expect(movedOutOfFocused.action).toBe('canvas');
+
+		// Scrolling on the focused node's header still pans the canvas.
+		const focusedHeaderWheel = resolveCanvasWheelTarget({
+			latch: null,
+			now: 2000,
+			targetNodeId: 'node-a',
+			inNodeHeader: true,
+			inHud: false,
+			focusedNodeId: 'node-a',
+		});
+		expect(focusedHeaderWheel.action).toBe('canvas');
+
+		// HUD / minimap wheel events are ignored unless a canvas pan is already latched.
+		expect(resolveCanvasWheelTarget({
+			latch: null,
+			now: 3000,
+			targetNodeId: null,
+			inNodeHeader: false,
+			inHud: true,
+			focusedNodeId: null,
+		}).action).toBe('ignore');
+		expect(resolveCanvasWheelTarget({
+			latch: { mode: 'canvas', nodeId: null, lastEventAt: 3000 },
+			now: 3050,
+			targetNodeId: null,
+			inNodeHeader: false,
+			inHud: true,
+			focusedNodeId: null,
+		}).action).toBe('canvas');
 	});
 
 	test('handles smooth trackpad pinch zoom, Safari gesture events, and sub-pixel wheel panning', async ({ page }) => {
@@ -1631,5 +1708,74 @@ test.describe('Spatial Canvas workspace', () => {
 		});
 		const bgAfter = await canvas.evaluate((el) => (el as HTMLElement).style.backgroundPosition);
 		expect(bgAfter).not.toBe(bgBefore);
+	});
+
+	test('click-to-focus scrolling lets unfocused cards pan the canvas and latches active pans over focused cards', async ({ page }) => {
+		await mockCanvasApi(page);
+		await page.setViewportSize({ width: 1440, height: 900 });
+		await openWorkspace(page, '/canvas');
+		const canvas = page.locator('[data-workspace-canvas]');
+		await expect(canvas).toBeVisible();
+
+		const alphaNode = page.locator('[data-canvas-node]', { has: page.locator('[data-canvas-project-card="proj-alpha"]') });
+		const betaNode = page.locator('[data-canvas-node]', { has: page.locator('[data-canvas-project-card="proj-beta"]') });
+		await expect(alphaNode).toBeVisible();
+		await expect(betaNode).toBeVisible();
+
+		// Focus Alpha card by clicking inside it.
+		await alphaNode.locator('[data-canvas-project-card="proj-alpha"]').click({ position: { x: 20, y: 20 } });
+		await expect(alphaNode).toHaveAttribute('data-canvas-node-focused', 'true');
+		await expect(betaNode).not.toHaveAttribute('data-canvas-node-focused', 'true');
+
+		const bgPos = () => canvas.evaluate((el) => (el as HTMLElement).style.backgroundPosition);
+
+		// 1. Scrolling inside the FOCUSED card body should NOT pan the canvas (allows native card scrolling).
+		const beforeFocusedScroll = await bgPos();
+		const focusedPrevented = await alphaNode.locator('[data-canvas-project-card="proj-alpha"]').evaluate((el) => {
+			const ev = new WheelEvent('wheel', { deltaY: 40, bubbles: true, cancelable: true });
+			el.dispatchEvent(ev);
+			return ev.defaultPrevented;
+		});
+		expect(focusedPrevented).toBe(false);
+		expect(await bgPos()).toBe(beforeFocusedScroll);
+
+		// 2. Scrolling over an UNFOCUSED card body should pan the canvas and prevent scrolling the unfocused card.
+		const beforeUnfocusedScroll = await bgPos();
+		const unfocusedPrevented = await betaNode.locator('[data-canvas-project-card="proj-beta"]').evaluate((el) => {
+			const ev = new WheelEvent('wheel', { deltaX: 30, deltaY: 25, bubbles: true, cancelable: true });
+			el.dispatchEvent(ev);
+			return ev.defaultPrevented;
+		});
+		expect(unfocusedPrevented).toBe(true);
+		const afterUnfocusedScroll = await bgPos();
+		expect(afterUnfocusedScroll).not.toBe(beforeUnfocusedScroll);
+
+		// 3. While the canvas pan is latched (< 220ms), sliding over the FOCUSED card still pans the canvas!
+		const latchedPrevented = await alphaNode.locator('[data-canvas-project-card="proj-alpha"]').evaluate((el) => {
+			const ev = new WheelEvent('wheel', { deltaX: 25, deltaY: 25, bubbles: true, cancelable: true });
+			el.dispatchEvent(ev);
+			return ev.defaultPrevented;
+		});
+		expect(latchedPrevented).toBe(true);
+		expect(await bgPos()).not.toBe(afterUnfocusedScroll);
+
+		// 4. Clicking empty canvas background unfocuses the card so scrolling over Alpha now pans the canvas too.
+		await canvas.click({ position: { x: 10, y: 860 } });
+		await expect(alphaNode).not.toHaveAttribute('data-canvas-node-focused', 'true');
+		const beforeAfterBlur = await bgPos();
+		const blurredPrevented = await alphaNode.locator('[data-canvas-project-card="proj-alpha"]').evaluate((el) => {
+			const ev = new WheelEvent('wheel', { deltaY: 35, bubbles: true, cancelable: true });
+			el.dispatchEvent(ev);
+			return ev.defaultPrevented;
+		});
+		expect(blurredPrevented).toBe(true);
+		expect(await bgPos()).not.toBe(beforeAfterBlur);
+
+		// 5. Pressing Escape also unfocuses a focused card.
+		await page.locator('[data-canvas-fit]').click();
+		await alphaNode.locator('[data-canvas-project-card="proj-alpha"]').click({ position: { x: 20, y: 20 } });
+		await expect(alphaNode).toHaveAttribute('data-canvas-node-focused', 'true');
+		await page.keyboard.press('Escape');
+		await expect(alphaNode).not.toHaveAttribute('data-canvas-node-focused', 'true');
 	});
 });

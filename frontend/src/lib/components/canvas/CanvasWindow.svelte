@@ -30,6 +30,7 @@
 		dragOffset?: { x: number; y: number } | null;
 		zoom: number;
 		canvasInteracting: boolean;
+		wheelPanning?: boolean;
 		status?: string | null;
 		contextLabel?: string | null;
 		delegatedCount?: number;
@@ -57,6 +58,7 @@
 		dragOffset = null,
 		zoom,
 		canvasInteracting,
+		wheelPanning = false,
 		status = null,
 		contextLabel = null,
 		delegatedCount = 0,
@@ -89,7 +91,8 @@
 		onRetainChange?.(false);
 	});
 
-	let shieldActive = $derived(dragging || resizing || canvasInteracting || dragOffset !== null);
+	let pointerShieldActive = $derived(dragging || resizing || canvasInteracting || dragOffset !== null);
+	let shieldActive = $derived(pointerShieldActive || wheelPanning);
 	let limits = $derived(CANVAS_DEFAULT_SIZE[node.kind]);
 
 	function kindMeta(kind: CanvasNodeKind): { label: string; accent: string; badge: string } {
@@ -238,10 +241,13 @@
 	data-canvas-node-hidden={hidden || undefined}
 	style={windowStyle}
 	class="canvas-window absolute flex flex-col overflow-hidden rounded-xl border bg-card transition-shadow {focused ? 'border-primary/60 shadow-[0_12px_36px_rgb(0_0_0/18%)] ring-1 ring-primary/35 dark:shadow-[0_14px_42px_rgb(0_0_0/48%)]' : 'border-border/90 shadow-[var(--shadow-overlay)] hover:border-border'}"
+	onpointerdowncapture={(event) => {
+		if (event.button === 1 || canvasInteracting) return;
+		onFocus();
+	}}
 	onpointerdown={(event) => {
 		if (event.button === 1 || canvasInteracting) return;
 		event.stopPropagation();
-		onFocus();
 	}}
 >
 	<div class="h-0.5 w-full shrink-0 {meta.accent}"></div>
@@ -379,7 +385,7 @@
 	>
 		{@render children()}
 		{#if shieldActive}
-			<div class="absolute inset-0 z-40 cursor-grabbing bg-transparent" aria-hidden="true"></div>
+			<div class="absolute inset-0 z-40 bg-transparent {pointerShieldActive ? 'cursor-grabbing' : ''}" aria-hidden="true"></div>
 		{/if}
 	</div>
 
