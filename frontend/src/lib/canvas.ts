@@ -151,9 +151,40 @@ export function createCanvasNodeId(kind: CanvasNodeKind): string {
 	return `canvas-${kind}-${Date.now().toString(36)}-${canvasIdCounter.toString(36)}`;
 }
 
+const WHEEL_LINE_HEIGHT_PX = 33;
+const PINCH_ZOOM_SENSITIVITY = 0.01;
+const PINCH_MAX_DELTA_PX = 40;
+const WHEEL_ZOOM_SENSITIVITY = 0.0015;
+const WHEEL_MAX_DELTA_PX = 120;
+
 export function clampZoom(zoom: number): number {
 	if (!Number.isFinite(zoom)) return 1;
-	return Math.min(CANVAS_MAX_ZOOM, Math.max(CANVAS_MIN_ZOOM, Math.round(zoom * 100) / 100));
+	const clamped = Math.min(CANVAS_MAX_ZOOM, Math.max(CANVAS_MIN_ZOOM, zoom));
+	return Math.round(clamped * 10000) / 10000;
+}
+
+export function normalizeWheelDelta(delta: number, deltaMode = 0, pageSize = 800): number {
+	if (!Number.isFinite(delta) || delta === 0) return 0;
+	if (deltaMode === 1) return delta * WHEEL_LINE_HEIGHT_PX;
+	if (deltaMode === 2) return delta * pageSize;
+	return delta;
+}
+
+export function computeWheelZoomFactor(
+	event: { deltaY: number; deltaMode?: number; ctrlKey?: boolean; metaKey?: boolean },
+	viewportHeight = 800
+): number {
+	const deltaMode = event.deltaMode ?? 0;
+	const normalized = normalizeWheelDelta(event.deltaY, deltaMode, viewportHeight);
+	if (normalized === 0) return 1;
+
+	// Trackpad pinch gestures synthesize ctrl+wheel events with small pixel deltas;
+	// discrete mouse wheels emit larger pixel deltas (~100-120px) or line deltas.
+	const isTrackpadPinch = Boolean(event.ctrlKey && !event.metaKey && deltaMode === 0 && Math.abs(event.deltaY) < 50);
+	const sensitivity = isTrackpadPinch ? PINCH_ZOOM_SENSITIVITY : WHEEL_ZOOM_SENSITIVITY;
+	const maxDelta = isTrackpadPinch ? PINCH_MAX_DELTA_PX : WHEEL_MAX_DELTA_PX;
+	const clamped = Math.max(-maxDelta, Math.min(maxDelta, normalized));
+	return Math.exp(-clamped * sensitivity);
 }
 
 export function snapCoordinate(value: number, enabled: boolean): number {

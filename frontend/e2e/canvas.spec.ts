@@ -1,10 +1,12 @@
 import { expect, test, type Page } from '@playwright/test';
 import {
 	bezierEdgePath,
+	clampZoom,
 	classifyAppUrl,
 	classifyCanvasLink,
 	computeFitCamera,
 	computeProjectZones,
+	computeWheelZoomFactor,
 	createCanvasNode,
 	deriveCanvasEdges,
 	extractActiveWorkspaceRoots,
@@ -12,6 +14,7 @@ import {
 	isHtmlFilePath,
 	isImageFilePath,
 	normalizePersistedCanvasState,
+	normalizeWheelDelta,
 	resolveWorkspaceRelativePath,
 	seedCanvasNodes,
 	tidyCanvasLayout,
@@ -1541,5 +1544,92 @@ test.describe('Spatial Canvas workspace', () => {
 		expect(isAllowedHtmlPreviewEndpoint('/api/environments/agent-1/download?path=%2Ftmp%2Findex.html', origin)).toBe(true);
 		expect(isAllowedHtmlPreviewEndpoint('/api/environments/agent-1/download?path=%2Ftmp%2Fsecret.env', origin)).toBe(false);
 		expect(isAllowedHtmlPreviewEndpoint('/api/auth/bootstrap', origin)).toBe(false);
+
+		// Trackpad & wheel zoom math: fine zoom precision, proportional pinch scaling, and deltaMode normalization.
+		expect(clampZoom(1.005)).toBe(1.005);
+		expect(clampZoom(0.05)).toBe(0.25);
+		expect(clampZoom(5)).toBe(1.6);
+		expect(clampZoom(Number.NaN)).toBe(1);
+
+		expect(normalizeWheelDelta(0, 0)).toBe(0);
+		expect(normalizeWheelDelta(4.5, 0)).toBe(4.5);
+		expect(normalizeWheelDelta(3, 1)).toBe(99);
+		expect(normalizeWheelDelta(1, 2, 900)).toBe(900);
+
+		expect(computeWheelZoomFactor({ deltaY: 0, ctrlKey: true })).toBe(1);
+		const finePinchIn = computeWheelZoomFactor({ deltaY: -2, deltaMode: 0, ctrlKey: true });
+		expect(finePinchIn).toBeGreaterThan(1.015);
+		expect(finePinchIn).toBeLessThan(1.03);
+		const finePinchOut = computeWheelZoomFactor({ deltaY: 2, deltaMode: 0, ctrlKey: true });
+		expect(finePinchOut).toBeLessThan(0.985);
+		expect(finePinchOut).toBeGreaterThan(0.97);
+		expect(finePinchIn * finePinchOut).toBeCloseTo(1, 6);
+
+		const mouseWheelIn = computeWheelZoomFactor({ deltaY: -120, deltaMode: 0, ctrlKey: true });
+		expect(mouseWheelIn).toBeGreaterThan(1.15);
+		expect(mouseWheelIn).toBeLessThan(1.25);
+		const hugeWheelClamped = computeWheelZoomFactor({ deltaY: -1000, deltaMode: 0, ctrlKey: true });
+		expect(hugeWheelClamped).toBeCloseTo(mouseWheelIn, 6);
+		const trackpadMinimapScroll = computeWheelZoomFactor({ deltaY: -4, deltaMode: 0, ctrlKey: false });
+		expect(trackpadMinimapScroll).toBeGreaterThan(1.003);
+		expect(trackpadMinimapScroll).toBeLessThan(1.02);
+	});
+
+	test('handles smooth trackpad pinch zoom, Safari gesture events, and sub-pixel wheel panning', async ({ page }) => {
+		await mockCanvasApi(page);
+		await page.setViewportSize({ width: 1440, height: 900 });
+		await openWorkspace(page, '/canvas');
+		const canvas = page.locator('[data-workspace-canvas]');
+		await expect(canvas).toBeVisible();
+
+		// Reset zoom to 100% for predictable assertions.
+		await page.getByTitle('Reset zoom to 100%').click();
+		await expect.poll(async () => Number(await canvas.getAttribute('data-canvas-zoom'))).toBeCloseTo(1, 3);
+
+		// 1. A small fractional trackpad pinch (ctrl+wheel) should zoom proportionally (~2%), not jump 10%.
+		await canvas.evaluate((el) => {
+			el.dispatchEvent(new WheelEvent('wheel', { deltaY: -2, ctrlKey: true, clientX: 720, clientY: 450, bubbles: true, cancelable: true }));
+		});
+		const afterPinch = Number(await canvas.getAttribute('data-canvas-zoom'));
+		expect(afterPinch).toBeGreaterThan(1.01);
+		expect(afterPinch).toBeLessThan(1.03);
+
+		// A zero deltaY ctrl+wheel event must never zoom out.
+		await canvas.evaluate((el) => {
+			el.dispatchEvent(new WheelEvent('wheel', { deltaY: 0, ctrlKey: true, clientX: 720, clientY: 450, bubbles: true, cancelable: true }));
+		});
+		expect(Number(await canvas.getAttribute('data-canvas-zoom'))).toBe(afterPinch);
+
+		// 2. Native WebKit gesturestart/gesturechange/gestureend scales proportionally and suppresses concurrent ctrl+wheel.
+		await canvas.evaluate((el) => {
+			const makeGesture = (type: string, scale: number) => {
+				const ev = new Event(type, { bubbles: true, cancelable: true }) as Event & {
+					scale: number;
+					clientX: number;
+					clientY: number;
+				};
+				ev.scale = scale;
+				ev.clientX = 720;
+				ev.clientY = 450;
+				return ev;
+			};
+			el.dispatchEvent(makeGesture('gesturestart', 1));
+			// Concurrent ctrl+wheel while a native gesture is active must be ignored.
+			el.dispatchEvent(new WheelEvent('wheel', { deltaY: -30, ctrlKey: true, clientX: 720, clientY: 450, bubbles: true, cancelable: true }));
+			el.dispatchEvent(makeGesture('gesturechange', 1.05));
+			el.dispatchEvent(makeGesture('gestureend', 1.05));
+		});
+		const afterGesture = Number(await canvas.getAttribute('data-canvas-zoom'));
+		expect(afterGesture).toBeCloseTo(afterPinch * 1.05, 3);
+
+		// 3. Repeated sub-pixel two-finger trackpad pans on empty canvas background must accumulate rather than round to 0.
+		const bgBefore = await canvas.evaluate((el) => (el as HTMLElement).style.backgroundPosition);
+		await canvas.evaluate((el) => {
+			for (let i = 0; i < 10; i += 1) {
+				el.dispatchEvent(new WheelEvent('wheel', { deltaX: 0.4, deltaY: 0.4, bubbles: true, cancelable: true }));
+			}
+		});
+		const bgAfter = await canvas.evaluate((el) => (el as HTMLElement).style.backgroundPosition);
+		expect(bgAfter).not.toBe(bgBefore);
 	});
 });
