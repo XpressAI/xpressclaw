@@ -151,22 +151,65 @@ function matchInlineMath(src: string, tokens?: Token[] | TokensList): MathToken 
 	return undefined;
 }
 
+interface MathMaskCacheEntry {
+	coveredFrom: number;
+	masked: string;
+}
+
+const MAX_MASK_CACHE_ENTRIES = 64;
+
+function findNextMathStarter(src: string, fromIndex: number): number {
+	const dollarIdx = src.indexOf('$', fromIndex);
+	const slashIdx = src.indexOf('\\', fromIndex);
+	if (dollarIdx < 0) return slashIdx;
+	if (slashIdx < 0) return dollarIdx;
+	return dollarIdx < slashIdx ? dollarIdx : slashIdx;
+}
+
 /**
  * Mask dollar- and backslash-delimited math spans with equal-length placeholders
  * in Marked's `maskedSrc` before `emStrong` and `del` scan for closing delimiters.
  * Marked converts `\(` and `\[` to `++` before `hooks.emStrongMask` runs, so we
  * inspect the unmasked `src` aligned against `maskedSrc` to skip code spans and
- * escaped backslashes accurately.
+ * escaped backslashes accurately, caching the result per `maskedSrc` so long
+ * paragraphs stay O(n).
  */
-function maskMathInMaskedSrc(src: string, maskedSrc: string): string {
+function maskMathInMaskedSrc(
+	cache: Map<string, MathMaskCacheEntry>,
+	src: string,
+	maskedSrc: string
+): string {
 	const offset = maskedSrc.length - src.length;
 	if (offset < 0) return maskedSrc;
 
+	const cached = cache.get(maskedSrc);
+	if (cached && offset >= cached.coveredFrom) {
+		return cached.masked;
+	}
+
+	const store = (masked: string): string => {
+		if (!cache.has(maskedSrc) && cache.size >= MAX_MASK_CACHE_ENTRIES) {
+			const oldestKey = cache.keys().next().value;
+			if (oldestKey !== undefined) cache.delete(oldestKey);
+		}
+		cache.set(maskedSrc, { coveredFrom: offset, masked });
+		return masked;
+	};
+
+	if (!src.includes('$') && !src.includes('\\(') && !src.includes('\\[')) {
+		return store(maskedSrc);
+	}
+
 	const tail = maskedSrc.slice(offset);
-	let maskedTail = '';
+	const chunks: string[] = [];
+	let lastFlush = 0;
 	let cursor = 0;
 
 	while (cursor < src.length) {
+		const nextIdx = findNextMathStarter(src, cursor);
+		if (nextIdx < 0) break;
+		cursor = nextIdx;
+
 		const ch = src[cursor];
 		let token: MathToken | undefined;
 
@@ -210,15 +253,19 @@ function maskMathInMaskedSrc(src: string, maskedSrc: string): string {
 		}
 
 		if (token && token.raw.length >= 2) {
-			maskedTail += `[${'a'.repeat(token.raw.length - 2)}]`;
+			if (cursor > lastFlush) chunks.push(tail.slice(lastFlush, cursor));
+			chunks.push(`[${'a'.repeat(token.raw.length - 2)}]`);
 			cursor += token.raw.length;
+			lastFlush = cursor;
 		} else {
-			maskedTail += tail[cursor];
 			cursor += 1;
 		}
 	}
 
-	return maskedSrc.slice(0, offset) + maskedTail;
+	const masked = chunks.length === 0
+		? maskedSrc
+		: maskedSrc.slice(0, offset) + chunks.join('') + tail.slice(lastFlush);
+	return store(masked);
 }
 
 function renderKatex(tex: string, displayMode: boolean, preprocessTex?: (tex: string) => string): string {
@@ -238,13 +285,28 @@ function renderKatex(tex: string, displayMode: boolean, preprocessTex?: (tex: st
 }
 
 export function createMathExtension(options: MathMarkdownOptions = {}): MarkedExtension {
+	const maskCache = new Map<string, MathMaskCacheEntry>();
 	return {
+		hooks: {
+			emStrongMask(src: string) {
+				// Invalidate any prior paragraph's cached mask if a new inline run
+				// happens to produce an identical maskedSrc string.
+				maskCache.delete(src);
+				return src;
+			},
+			postprocess(html: string) {
+				maskCache.clear();
+				return html;
+			},
+		},
 		tokenizer: {
 			emStrong(src, maskedSrc, prevChar) {
-				return Tokenizer.prototype.emStrong.call(this, src, maskMathInMaskedSrc(src, maskedSrc), prevChar);
+				if (src[0] !== '*' && src[0] !== '_') return undefined;
+				return Tokenizer.prototype.emStrong.call(this, src, maskMathInMaskedSrc(maskCache, src, maskedSrc), prevChar);
 			},
 			del(src, maskedSrc, prevChar) {
-				return Tokenizer.prototype.del.call(this, src, maskMathInMaskedSrc(src, maskedSrc), prevChar);
+				if (src[0] !== '~') return undefined;
+				return Tokenizer.prototype.del.call(this, src, maskMathInMaskedSrc(maskCache, src, maskedSrc), prevChar);
 			},
 		},
 		extensions: [

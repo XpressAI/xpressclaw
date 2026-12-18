@@ -224,13 +224,19 @@ test('Emphasis and strikethrough wrap backslash- and dollar-delimited math clean
 		'~~Strike \\(a~~b\\) here~~',
 		'',
 		'*Code `\\(a*b\\)` stays raw*',
+		'',
+		// These two paragraphs produce identical Marked maskedSrc ("*foo ++a*b++ bar*");
+		// the cache must not reuse the non-math mask from the first paragraph.
+		'*foo \\*a*b\\* bar*',
+		'',
+		'*foo \\(a*b\\) bar*',
 	].join('\n');
 
 	await mockApi(page, { messages: [message(content)] });
 	await page.goto('/conversations/math-chat');
 
 	const assistant = page.locator('[data-message-role="assistant"]');
-	await expect(assistant.locator('.katex')).toHaveCount(5);
+	await expect(assistant.locator('.katex')).toHaveCount(6);
 
 	// Outer emphasis and strikethrough stay intact instead of splitting on inner `*`, `_`, or `~~`.
 	await expect(assistant.locator('em').nth(0).locator('.katex')).toHaveCount(1);
@@ -245,4 +251,7 @@ test('Emphasis and strikethrough wrap backslash- and dollar-delimited math clean
 	await expect(assistant.locator('del')).toContainText('here');
 	await expect(assistant.locator('em').nth(2).locator('code')).toHaveText('\\(a*b\\)');
 	await expect(assistant.locator('em').nth(2).locator('.katex')).toHaveCount(0);
+	await expect(assistant.locator('em').last().locator('.katex')).toHaveCount(1);
+	await expect(assistant.locator('em').last()).toContainText('foo');
+	await expect(assistant.locator('em').last()).toContainText('bar');
 });
