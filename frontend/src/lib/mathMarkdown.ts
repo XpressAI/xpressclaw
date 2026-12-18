@@ -1,5 +1,5 @@
 import katex from 'katex';
-import type { MarkedExtension, Token, TokensList } from 'marked';
+import { Tokenizer, type MarkedExtension, type Token, type TokensList } from 'marked';
 
 export interface MathToken {
 	type: 'mathBlock' | 'mathInline';
@@ -23,12 +23,17 @@ function isBackslashEscaped(value: string, index: number): boolean {
 	return backslashes % 2 === 1;
 }
 
-function findUnescaped(value: string, needle: string, fromIndex: number): number {
+function findUnescaped(
+	value: string,
+	needle: string,
+	fromIndex: number,
+	predicate?: (index: number) => boolean
+): number {
 	let cursor = fromIndex;
 	while (cursor < value.length) {
 		const idx = value.indexOf(needle, cursor);
 		if (idx < 0) return -1;
-		if (!isBackslashEscaped(value, idx)) return idx;
+		if (!isBackslashEscaped(value, idx) && (!predicate || predicate(idx))) return idx;
 		cursor = idx + 1;
 	}
 	return -1;
@@ -59,7 +64,11 @@ function matchBlockMath(src: string): MathToken | undefined {
 	};
 }
 
-function matchInlineDollar(src: string, prevChar: string): MathToken | undefined {
+function matchInlineDollar(
+	src: string,
+	prevChar: string,
+	isCandidateClose?: (index: number) => boolean
+): MathToken | undefined {
 	if (!src.startsWith('$') || src.startsWith('$$')) return undefined;
 	if (prevChar && /[A-Za-z0-9\\$]/.test(prevChar)) return undefined;
 	if (src.length < 3 || /[\s$]/.test(src[1])) return undefined;
@@ -70,6 +79,7 @@ function matchInlineDollar(src: string, prevChar: string): MathToken | undefined
 	for (let idx = 1; idx < limit; idx += 1) {
 		if (src[idx] !== '$') continue;
 		if (isBackslashEscaped(src, idx)) continue;
+		if (isCandidateClose && !isCandidateClose(idx)) continue;
 
 		// The first unescaped `$` on the line is the only valid closing candidate;
 		// literal dollar signs inside math must be escaped as `\$`.
@@ -91,12 +101,19 @@ function matchInlineDollar(src: string, prevChar: string): MathToken | undefined
 	return undefined;
 }
 
-function matchInlineDelimited(src: string, opener: string, closer: string, displayMode: boolean, prevChar: string): MathToken | undefined {
+function matchInlineDelimited(
+	src: string,
+	opener: string,
+	closer: string,
+	displayMode: boolean,
+	prevChar: string,
+	isCandidateClose?: (index: number) => boolean
+): MathToken | undefined {
 	if (!src.startsWith(opener)) return undefined;
 	if (opener.startsWith('\\') && prevChar === '\\') return undefined;
 	if (opener === '$$' && prevChar === '$') return undefined;
 
-	const closeIdx = findUnescaped(src, closer, opener.length);
+	const closeIdx = findUnescaped(src, closer, opener.length, isCandidateClose);
 	if (closeIdx < 0) return undefined;
 
 	const body = src.slice(opener.length, closeIdx);
@@ -135,37 +152,73 @@ function matchInlineMath(src: string, tokens?: Token[] | TokensList): MathToken 
 }
 
 /**
- * Mask `$...$` and `$$...$$` spans with equal-length placeholders so Marked's
- * emphasis scanner never pairs `*` or `_` inside math with outer delimiters.
+ * Mask dollar- and backslash-delimited math spans with equal-length placeholders
+ * in Marked's `maskedSrc` before `emStrong` and `del` scan for closing delimiters.
+ * Marked converts `\(` and `\[` to `++` before `hooks.emStrongMask` runs, so we
+ * inspect the unmasked `src` aligned against `maskedSrc` to skip code spans and
+ * escaped backslashes accurately.
  */
-function maskDollarMathForEmStrong(src: string): string {
-	let result = '';
+function maskMathInMaskedSrc(src: string, maskedSrc: string): string {
+	const offset = maskedSrc.length - src.length;
+	if (offset < 0) return maskedSrc;
+
+	const tail = maskedSrc.slice(offset);
+	let maskedTail = '';
 	let cursor = 0;
 
 	while (cursor < src.length) {
-		const nextDollar = src.indexOf('$', cursor);
-		if (nextDollar < 0) {
-			result += src.slice(cursor);
-			break;
+		const ch = src[cursor];
+		let token: MathToken | undefined;
+
+		if (ch === '$' && tail[cursor] === '$') {
+			const rawPrev = cursor > 0 ? src[cursor - 1] : '';
+			const prevChar = rawPrev === '\\' && !isBackslashEscaped(src, cursor) ? '' : rawPrev;
+			const slice = src.slice(cursor);
+			if (slice.startsWith('$$') && tail.startsWith('$$', cursor)) {
+				token = matchInlineDelimited(
+					slice,
+					'$$',
+					'$$',
+					true,
+					prevChar,
+					(relIdx) => tail.startsWith('$$', cursor + relIdx)
+				);
+			} else {
+				token = matchInlineDollar(slice, prevChar, (relIdx) => tail[cursor + relIdx] === '$');
+			}
+		} else if (ch === '\\' && !isBackslashEscaped(src, cursor) && tail.startsWith('++', cursor)) {
+			const slice = src.slice(cursor);
+			if (slice.startsWith('\\(')) {
+				token = matchInlineDelimited(
+					slice,
+					'\\(',
+					'\\)',
+					false,
+					'',
+					(relIdx) => tail.startsWith('++', cursor + relIdx)
+				);
+			} else if (slice.startsWith('\\[')) {
+				token = matchInlineDelimited(
+					slice,
+					'\\[',
+					'\\]',
+					true,
+					'',
+					(relIdx) => tail.startsWith('++', cursor + relIdx)
+				);
+			}
 		}
 
-		result += src.slice(cursor, nextDollar);
-		const prevChar = nextDollar > 0 ? src[nextDollar - 1] : '';
-		const slice = src.slice(nextDollar);
-		const token = slice.startsWith('$$')
-			? matchInlineDelimited(slice, '$$', '$$', true, prevChar)
-			: matchInlineDollar(slice, prevChar);
-
 		if (token && token.raw.length >= 2) {
-			result += `[${'a'.repeat(token.raw.length - 2)}]`;
-			cursor = nextDollar + token.raw.length;
+			maskedTail += `[${'a'.repeat(token.raw.length - 2)}]`;
+			cursor += token.raw.length;
 		} else {
-			result += '$';
-			cursor = nextDollar + 1;
+			maskedTail += tail[cursor];
+			cursor += 1;
 		}
 	}
 
-	return result;
+	return maskedSrc.slice(0, offset) + maskedTail;
 }
 
 function renderKatex(tex: string, displayMode: boolean, preprocessTex?: (tex: string) => string): string {
@@ -186,9 +239,12 @@ function renderKatex(tex: string, displayMode: boolean, preprocessTex?: (tex: st
 
 export function createMathExtension(options: MathMarkdownOptions = {}): MarkedExtension {
 	return {
-		hooks: {
-			emStrongMask(src: string) {
-				return maskDollarMathForEmStrong(src);
+		tokenizer: {
+			emStrong(src, maskedSrc, prevChar) {
+				return Tokenizer.prototype.emStrong.call(this, src, maskMathInMaskedSrc(src, maskedSrc), prevChar);
+			},
+			del(src, maskedSrc, prevChar) {
+				return Tokenizer.prototype.del.call(this, src, maskMathInMaskedSrc(src, maskedSrc), prevChar);
 			},
 		},
 		extensions: [

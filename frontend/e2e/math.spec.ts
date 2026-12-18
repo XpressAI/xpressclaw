@@ -212,3 +212,37 @@ test('Speech synthesis reads rendered math once without raw LaTeX annotations', 
 	// Should appear once (not duplicated by MathML + HTML).
 	expect(speechInputs[0].split('capacity').length - 1).toBe(1);
 });
+
+test('Emphasis and strikethrough wrap backslash- and dollar-delimited math cleanly', async ({ page }) => {
+	const content = [
+		'*Evaluate \\(a*b\\) now*',
+		'',
+		'**Compute \\[a*b\\] now**',
+		'',
+		'_Compare \\(a_1 + a_2\\) and $b_1 * b_2$ here_',
+		'',
+		'~~Strike \\(a~~b\\) here~~',
+		'',
+		'*Code `\\(a*b\\)` stays raw*',
+	].join('\n');
+
+	await mockApi(page, { messages: [message(content)] });
+	await page.goto('/conversations/math-chat');
+
+	const assistant = page.locator('[data-message-role="assistant"]');
+	await expect(assistant.locator('.katex')).toHaveCount(5);
+
+	// Outer emphasis and strikethrough stay intact instead of splitting on inner `*`, `_`, or `~~`.
+	await expect(assistant.locator('em').nth(0).locator('.katex')).toHaveCount(1);
+	await expect(assistant.locator('em').nth(0)).toContainText('Evaluate');
+	await expect(assistant.locator('em').nth(0)).toContainText('now');
+	await expect(assistant.locator('strong .katex')).toHaveCount(1);
+	await expect(assistant.locator('strong')).toContainText('Compute');
+	await expect(assistant.locator('strong')).toContainText('now');
+	await expect(assistant.locator('em').nth(1).locator('.katex')).toHaveCount(2);
+	await expect(assistant.locator('em').nth(1)).toContainText('here');
+	await expect(assistant.locator('del .katex')).toHaveCount(1);
+	await expect(assistant.locator('del')).toContainText('here');
+	await expect(assistant.locator('em').nth(2).locator('code')).toHaveText('\\(a*b\\)');
+	await expect(assistant.locator('em').nth(2).locator('.katex')).toHaveCount(0);
+});
