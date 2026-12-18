@@ -29,6 +29,7 @@
 	import {
 		bezierEdgePath,
 		CANVAS_GRID_SIZE,
+		CANVAS_WHEEL_LATCH_MS,
 		clampZoom,
 		classifyCanvasLink,
 		computeCenterOnNodeCamera,
@@ -43,6 +44,7 @@
 		nodeVisualHeight,
 		normalizePersistedCanvasState,
 		normalizeWheelDelta,
+		resolveCanvasWheelTarget,
 		resolveWorkspaceRelativePath,
 		seedCanvasNodes,
 		snapCoordinate,
@@ -53,6 +55,7 @@
 		type CanvasNode,
 		type CanvasNodeKind,
 		type CanvasState,
+		type CanvasWheelLatch,
 	} from '$lib/canvas';
 	import { containerFileTarget, containerFileUrl, createWorkspaceTab, describeWorkspacePath, type WorkspaceTab } from '$lib/workspace';
 	import WorkspaceContent from '$lib/components/workspace/WorkspaceContent.svelte';
@@ -452,8 +455,14 @@
 				spacePressed = true;
 			}
 			if (event.key === 'Escape') {
-				if (linkPopover) linkPopover = null;
-				if (addMenuOpen) addMenuOpen = false;
+				if (linkPopover) {
+					linkPopover = null;
+				} else if (addMenuOpen) {
+					addMenuOpen = false;
+				} else if (!typing && focusedNodeId !== null) {
+					focusedNodeId = null;
+					schedulePersist();
+				}
 			}
 		};
 		const handleKeyUp = (event: KeyboardEvent) => {
@@ -462,11 +471,13 @@
 		const handleBeforeUnload = () => flushPersist();
 		const handleWindowBlur = () => {
 			activeGestureScale = null;
+			clearWheelLatch();
 		};
 		const handleGestureStart = (rawEvent: Event) => {
 			const event = rawEvent as SafariGestureEvent;
 			event.preventDefault();
 			linkPopover = null;
+			clearWheelLatch();
 			activeGestureScale = Number.isFinite(event.scale) && event.scale > 0 ? event.scale : 1;
 		};
 		const handleGestureChange = (rawEvent: Event) => {
@@ -503,6 +514,7 @@
 		return () => {
 			observer.disconnect();
 			activeGestureScale = null;
+			clearWheelLatch();
 			window.removeEventListener('keydown', handleKeyDown);
 			window.removeEventListener('keyup', handleKeyUp);
 			window.removeEventListener('blur', handleWindowBlur);
@@ -662,6 +674,27 @@
 	}
 
 	let activeGestureScale: number | null = null;
+	let wheelLatch: CanvasWheelLatch | null = null;
+	let wheelLatchTimer: ReturnType<typeof setTimeout> | null = null;
+	let wheelPanning = $state(false);
+
+	function clearWheelLatch() {
+		wheelLatch = null;
+		wheelPanning = false;
+		if (wheelLatchTimer) {
+			clearTimeout(wheelLatchTimer);
+			wheelLatchTimer = null;
+		}
+	}
+
+	function scheduleWheelLatchReset() {
+		if (wheelLatchTimer) clearTimeout(wheelLatchTimer);
+		wheelLatchTimer = setTimeout(() => {
+			wheelLatch = null;
+			wheelPanning = false;
+			wheelLatchTimer = null;
+		}, CANVAS_WHEEL_LATCH_MS);
+	}
 
 	function zoomBy(factor: number, clientX?: number, clientY?: number, immediatePersist = true) {
 		const nextZoom = clampZoom(camera.zoom * factor);
@@ -798,6 +831,7 @@
 	}
 
 	function handleCapturePointerDown(event: PointerEvent) {
+		clearWheelLatch();
 		const target = event.target as HTMLElement | null;
 		if (linkPopover && !target?.closest('[data-canvas-link-popover]')) {
 			linkPopover = null;
@@ -814,6 +848,10 @@
 		const isMiddle = event.button === 1;
 		const isLeftOnBackground = event.button === 0 && (spacePressed || event.target === event.currentTarget || (event.target as HTMLElement)?.hasAttribute('data-canvas-pan-surface'));
 		if (!isMiddle && !isLeftOnBackground) return;
+		if (isLeftOnBackground && !spacePressed && focusedNodeId !== null) {
+			focusedNodeId = null;
+			schedulePersist();
+		}
 		startPan(event);
 	}
 
@@ -827,11 +865,22 @@
 		zoomBy(factor, undefined, undefined, false);
 	}
 
-	function handleWheel(event: WheelEvent) {
+	function handleWheelCapture(event: WheelEvent) {
+		const now = performance.now();
+		const target = event.target instanceof Element ? event.target : (event.target as Node | null)?.parentElement ?? null;
+		const activeCanvasPan = wheelLatch?.mode === 'canvas' && now - wheelLatch.lastEventAt <= CANVAS_WHEEL_LATCH_MS;
+
+		// Let the minimap handle its own scroll-to-zoom when not mid-canvas-pan.
+		if (!activeCanvasPan && target?.closest('[data-canvas-minimap]')) {
+			return;
+		}
+
 		// Zoom on Ctrl/Cmd+wheel (and trackpad pinch) anywhere over the canvas.
 		if (event.ctrlKey || event.metaKey) {
 			event.preventDefault();
+			event.stopPropagation();
 			linkPopover = null;
+			clearWheelLatch();
 			// Avoid double-zooming when WebKit/Safari is already streaming native gesturechange events.
 			if (activeGestureScale !== null) return;
 			const factor = computeWheelZoomFactor(event, viewportHeight);
@@ -839,12 +888,39 @@
 			zoomBy(factor, event.clientX, event.clientY, false);
 			return;
 		}
-		// Only pan with wheel when hovering the empty canvas background so scrolling
-		// inside task chats, Monaco editors, and terminals works naturally!
-		const target = event.target as HTMLElement | null;
-		if (target?.closest('[data-canvas-node], [data-canvas-hud]')) return;
+
+		const nodeEl = target?.closest<HTMLElement>('[data-canvas-node]') ?? null;
+		const targetNodeId = nodeEl?.getAttribute('data-canvas-node') ?? null;
+		const inNodeHeader = Boolean(target?.closest('[data-canvas-drag-handle]'));
+		const inHud = Boolean(target?.closest('[data-canvas-hud], [data-canvas-link-popover]'));
+
+		const decision = resolveCanvasWheelTarget({
+			latch: wheelLatch,
+			now,
+			targetNodeId,
+			inNodeHeader,
+			inHud,
+			focusedNodeId,
+		});
+
+		if (decision.action === 'ignore') {
+			return;
+		}
+
+		wheelLatch = decision.nextLatch;
+		scheduleWheelLatchReset();
+
+		if (decision.action === 'node') {
+			wheelPanning = false;
+			return;
+		}
+
+		// Capture and pan the canvas so unfocused windows, headers, and windows
+		// sliding under the cursor mid-pan never hijack the scroll gesture.
 		event.preventDefault();
+		event.stopPropagation();
 		linkPopover = null;
+		wheelPanning = true;
 		const dx = normalizeWheelDelta(event.deltaX, event.deltaMode, viewportWidth);
 		const dy = normalizeWheelDelta(event.deltaY, event.deltaMode, viewportHeight);
 		if (dx === 0 && dy === 0) return;
@@ -1631,7 +1707,7 @@
 	aria-label="Spatial workspace canvas"
 	onpointerdowncapture={handleCapturePointerDown}
 	onpointerdown={handleBackgroundPointerDown}
-	onwheel={handleWheel}
+	onwheelcapture={handleWheelCapture}
 	class="relative flex h-full w-full flex-1 select-none overflow-hidden overscroll-none bg-[hsl(var(--canvas))] {panning || spacePressed ? 'cursor-grabbing' : 'cursor-grab'}"
 	style="background-image: radial-gradient(circle, hsl(var(--border-strong) / 0.85) 1px, transparent 1px); background-size: {gridPixelSize}px {gridPixelSize}px; background-position: {camera.x}px {camera.y}px;"
 >
@@ -1942,6 +2018,7 @@
 					dragOffset={nodeDragOffset}
 					zoom={camera.zoom}
 					canvasInteracting={panning || spacePressed || activeZoneDrag !== null}
+					{wheelPanning}
 					status={nodeStatus(node)}
 					contextLabel={nodeContextLabel(node)}
 					delegatedCount={delegated}
@@ -2184,7 +2261,7 @@
 		data-canvas-hud
 		class="pointer-events-none absolute bottom-3 left-3 z-30 hidden rounded-lg border border-border/80 bg-card/85 px-2.5 py-1 text-[10px] text-muted-foreground backdrop-blur md:block"
 	>
-		Drag background or Space+drag to pan · Ctrl/⌘+scroll or minimap scroll to zoom · {#if activeProjectFilter !== null}{visibleNodes.length} of {nodes.length} windows{#if activeProject} ({activeProject.name}){/if}{:else}{nodes.length} window{nodes.length === 1 ? '' : 's'}{/if}
+		Scroll or drag to pan · Click window to scroll inside · Pinch/Ctrl+scroll to zoom · {#if activeProjectFilter !== null}{visibleNodes.length} of {nodes.length} windows{#if activeProject} ({activeProject.name}){/if}{:else}{nodes.length} window{nodes.length === 1 ? '' : 's'}{/if}
 	</div>
 
 	<!-- Interactive Minimap -->
@@ -2215,6 +2292,9 @@
 </div>
 
 <style>
+	:global([data-canvas-node]:not([data-canvas-node-focused]) iframe) {
+		pointer-events: none;
+	}
 	.canvas-edge-animated {
 		animation: canvas-dash-flow 1.2s linear infinite;
 	}

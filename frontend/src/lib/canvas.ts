@@ -156,6 +156,83 @@ const PINCH_ZOOM_SENSITIVITY = 0.01;
 const PINCH_MAX_DELTA_PX = 40;
 const WHEEL_ZOOM_SENSITIVITY = 0.0015;
 const WHEEL_MAX_DELTA_PX = 120;
+export const CANVAS_WHEEL_LATCH_MS = 220;
+
+export type CanvasWheelLatchMode = 'canvas' | 'node';
+
+export interface CanvasWheelLatch {
+	mode: CanvasWheelLatchMode;
+	nodeId: string | null;
+	lastEventAt: number;
+}
+
+export interface ResolveCanvasWheelInput {
+	latch: CanvasWheelLatch | null;
+	now: number;
+	targetNodeId: string | null;
+	inNodeHeader: boolean;
+	inHud: boolean;
+	focusedNodeId: string | null;
+	latchTimeoutMs?: number;
+}
+
+export interface ResolveCanvasWheelResult {
+	action: 'canvas' | 'node' | 'ignore';
+	nextLatch: CanvasWheelLatch | null;
+}
+
+export function resolveCanvasWheelTarget(input: ResolveCanvasWheelInput): ResolveCanvasWheelResult {
+	const timeout = input.latchTimeoutMs ?? CANVAS_WHEEL_LATCH_MS;
+	const activeLatch = input.latch && input.now - input.latch.lastEventAt <= timeout ? input.latch : null;
+
+	// Once a canvas pan gesture starts, keep panning smoothly even when windows,
+	// editors, iframes, or HUD elements slide underneath the cursor.
+	if (activeLatch?.mode === 'canvas') {
+		return {
+			action: 'canvas',
+			nextLatch: { mode: 'canvas', nodeId: null, lastEventAt: input.now },
+		};
+	}
+
+	// HUD controls (toolbar, minimap, link popover) handle their own wheel events
+	// when a canvas pan gesture is not already active.
+	if (input.inHud) {
+		return { action: 'ignore', nextLatch: null };
+	}
+
+	// Keep scrolling a focused window while the pointer remains in its content area;
+	// moving the pointer outside that window breaks the latch immediately.
+	if (
+		activeLatch?.mode === 'node'
+		&& activeLatch.nodeId !== null
+		&& activeLatch.nodeId === input.focusedNodeId
+		&& activeLatch.nodeId === input.targetNodeId
+		&& !input.inNodeHeader
+	) {
+		return {
+			action: 'node',
+			nextLatch: { mode: 'node', nodeId: activeLatch.nodeId, lastEventAt: input.now },
+		};
+	}
+
+	// Only the focused window captures wheel scrolling inside its body; unfocused
+	// windows, window headers, and empty background all pan the canvas.
+	if (
+		input.focusedNodeId !== null
+		&& input.targetNodeId === input.focusedNodeId
+		&& !input.inNodeHeader
+	) {
+		return {
+			action: 'node',
+			nextLatch: { mode: 'node', nodeId: input.focusedNodeId, lastEventAt: input.now },
+		};
+	}
+
+	return {
+		action: 'canvas',
+		nextLatch: { mode: 'canvas', nodeId: null, lastEventAt: input.now },
+	};
+}
 
 export function clampZoom(zoom: number): number {
 	if (!Number.isFinite(zoom)) return 1;
