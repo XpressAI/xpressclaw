@@ -531,6 +531,58 @@ impl SessionManager {
         })
     }
 
+    /// Resolve the latest saved local native ACP session ID for `task_id` on
+    /// `agent_id`/`runner` that a forked task can branch from at dispatch time.
+    pub fn task_fork_source_session(
+        &self,
+        task_id: &str,
+        agent_id: &str,
+        runner: &str,
+    ) -> Result<Option<String>> {
+        self.db.with_conn(|conn| {
+            conn.query_row(
+                "SELECT native_session_id FROM work_attempts
+                 WHERE task_id = ?1 AND session_id = ?2 AND runner = ?3
+                   AND NOT EXISTS(SELECT 1 FROM connect_commands c WHERE c.attempt_id = work_attempts.id)
+                   AND native_session_id IS NOT NULL AND TRIM(native_session_id) != ''
+                   AND status IN ('completed', 'interrupted')
+                 ORDER BY COALESCE(completed_at, created_at) DESC, rowid DESC LIMIT 1",
+                rusqlite::params![task_id, agent_id, runner],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(Error::from)
+        })
+    }
+
+    /// Whether `task_id` has a saved local native ACP session for `agent_id`
+    /// (and optional `runner`) that can be forked into a new task.
+    /// Includes active attempts that already persisted a native session ID so a
+    /// fork can be queued while the current turn is still running.
+    pub fn has_forkable_session(
+        &self,
+        task_id: &str,
+        agent_id: &str,
+        runner: Option<&str>,
+    ) -> Result<bool> {
+        self.db.with_conn(|conn| {
+            conn.query_row(
+                "SELECT 1 FROM work_attempts
+                 WHERE task_id = ?1 AND session_id = ?2
+                   AND (?3 IS NULL OR runner = ?3)
+                   AND NOT EXISTS(SELECT 1 FROM connect_commands c WHERE c.attempt_id = work_attempts.id)
+                   AND native_session_id IS NOT NULL AND TRIM(native_session_id) != ''
+                   AND status IN ('completed', 'interrupted', 'running', 'waiting_for_input', 'review')
+                 LIMIT 1",
+                rusqlite::params![task_id, agent_id, runner],
+                |_| Ok(()),
+            )
+            .optional()
+            .map(|row| row.is_some())
+            .map_err(Error::from)
+        })
+    }
+
     /// Durable schemas are observations of one native conversation, never task
     /// preferences. A failed fork is excluded; a later update on the same
     /// reusable native session remains useful even if that turn failed.
@@ -1636,6 +1688,21 @@ mod tests {
             .unwrap();
         assert_eq!(active.id, "opening");
         assert!(active.native_session_id.is_none());
+
+        assert_eq!(
+            sessions
+                .task_fork_source_session("task", "a", "pi")
+                .unwrap()
+                .as_deref(),
+            Some("pi-last")
+        );
+        assert!(sessions
+            .has_forkable_session("task", "a", Some("pi"))
+            .unwrap());
+        assert!(!sessions
+            .has_forkable_session("task", "a", Some("claude"))
+            .unwrap());
+        assert!(!sessions.has_forkable_session("missing", "a", None).unwrap());
     }
 
     #[test]
