@@ -4,7 +4,7 @@
 	import DictationButton from '$lib/components/DictationButton.svelte';
 	import ReadAloud from '$lib/components/ReadAloud.svelte';
 	import { onMount, onDestroy } from 'svelte';
-	import { Check, PanelRightClose, PanelRightOpen, Play, Settings, Square, X } from '@lucide/svelte';
+	import { Check, GitFork, PanelRightClose, PanelRightOpen, Play, Settings, Square, X } from '@lucide/svelte';
 	import ContextMenu from '$lib/components/ContextMenu.svelte';
 	import TaskPlanningActions from '$lib/components/planning/TaskActions.svelte';
 	import { dateLabel, planningViewport } from '$lib/taskPlanning';
@@ -42,6 +42,13 @@
 	let editDialog = $state<HTMLDialogElement>();
 	let editSaving = $state(false);
 	let editError = $state('');
+	let forkDialog = $state<HTMLDialogElement>();
+	let forkPromptEl = $state<HTMLTextAreaElement>();
+	let forkDialogOpen = $state(false);
+	let forkTitle = $state('');
+	let forkPrompt = $state('');
+	let forkSaving = $state(false);
+	let forkError = $state('');
 	let statusUpdating = $state(false);
 	let actionError = $state('');
 	let signInAgentId = $state<string | null>(null);
@@ -470,6 +477,26 @@
 	)));
 	$effect(() => subscribeTaskErrorDismissal(taskId, (attemptIds) => dismissedAttemptIds = attemptIds));
 	let platformManaged = $derived(task?.provenance === 'xpress_ai_connect');
+	const FORKABLE_ATTEMPT_STATUSES = new Set(['completed', 'interrupted', 'running', 'waiting_for_input', 'review']);
+	let canForkSession = $derived(Boolean(
+		task && !platformManaged && task.agent_id
+		&& attempts.some((attempt) =>
+			attempt.session_id === task?.agent_id
+			&& Boolean(attempt.native_session_id?.trim())
+			&& FORKABLE_ATTEMPT_STATUSES.has(attempt.status)
+		)
+	));
+	let forkSourceTask = $derived.by(() => {
+		const context = task?.context;
+		if (!context || typeof context !== 'object') return null;
+		const record = context as Record<string, unknown>;
+		const id = typeof record.fork_source_task_id === 'string' ? record.fork_source_task_id.trim() : '';
+		if (!id) return null;
+		const title = typeof record.fork_source_task_title === 'string' && record.fork_source_task_title.trim()
+			? record.fork_source_task_title.trim()
+			: id;
+		return { id, title };
+	});
 	let blockingDelegates = $derived(delegatedWork.filter(item => item.blocks_parent));
 	let failedDelegates = $derived(blockingDelegates.filter(item => ['blocked', 'failed', 'cancelled', 'interrupted', 'waiting_for_input'].includes(item.activity_status)));
 	let waitingForDelegation = $derived(
@@ -1068,11 +1095,18 @@
 	function chooseSetting(action: string) {
 		settingsMenu = null;
 		if (action === 'edit') startEditing();
+		else if (action === 'fork') openForkDialog();
 		else void openPlanning();
 	}
 
 	$effect(() => {
 		if (editing && editDialog && !editDialog.open) editDialog.showModal();
+	});
+	$effect(() => {
+		if (forkDialogOpen && forkDialog && !forkDialog.open) {
+			forkDialog.showModal();
+			forkPromptEl?.focus();
+		}
 	});
 	$effect(() => {
 		if (detailsSheetOpen && detailsDialog && !detailsDialog.open) detailsDialog.showModal();
@@ -1929,6 +1963,52 @@
 		}
 	}
 
+	function openForkDialog() {
+		if (!task || !canForkSession) return;
+		forkError = '';
+		forkTitle = task.title.startsWith('Fork: ') ? task.title : `Fork: ${task.title}`;
+		forkPrompt = '';
+		forkDialogOpen = true;
+	}
+
+	async function submitFork() {
+		if (!task || !canForkSession || forkSaving) return;
+		const prompt = forkPrompt.trim();
+		if (!prompt) {
+			forkError = 'Enter a prompt for the forked session.';
+			return;
+		}
+		forkSaving = true;
+		forkError = '';
+		try {
+			const forked = await tasks.fork(task.id, {
+				title: forkTitle.trim() || undefined,
+				prompt,
+			});
+			forkDialog?.close();
+			const targetPath = `/tasks/${forked.id}`;
+			if (taskViewEl?.closest('[data-canvas-node]')) {
+				taskViewEl.dispatchEvent(new CustomEvent<WorkspaceOpenSplitDetail>(WORKSPACE_OPEN_SPLIT_EVENT, {
+					bubbles: true,
+					detail: { path: targetPath },
+				}));
+			} else {
+				await goto(targetPath);
+			}
+		} catch (e) {
+			forkError = e instanceof Error ? e.message : String(e);
+		} finally {
+			forkSaving = false;
+		}
+	}
+
+	function handleForkPromptKeydown(event: KeyboardEvent) {
+		if ((event.metaKey || event.ctrlKey) && event.key === 'Enter') {
+			event.preventDefault();
+			void submitFork();
+		}
+	}
+
 	function startEditing() {
 		if (!task || platformManaged) return;
 		void ensureAllTasksLoaded();
@@ -2259,6 +2339,13 @@
 					</div>
 				{/if}
 
+				{#if forkSourceTask}
+					<div class="space-y-2">
+						<h3 class="text-xs font-medium uppercase tracking-wide text-muted-foreground">Forked from</h3>
+						<a href="/tasks/{forkSourceTask.id}" class="text-sm underline hover:text-foreground">{forkSourceTask.title}</a>
+					</div>
+				{/if}
+
 				{#if current.agent_id}
 					<div class="space-y-2">
 						<h3 class="text-xs font-medium text-muted-foreground uppercase tracking-wide">Agent</h3>
@@ -2279,6 +2366,7 @@
 			items={[
 				{ id: 'edit', label: 'Edit details', disabled: !task || ['completed', 'cancelled'].includes(task.status) },
 				{ id: 'plan', label: 'Plan / schedule' },
+				{ id: 'fork', label: 'Fork session', disabled: !canForkSession, separatorBefore: true },
 			]}
 			onselect={chooseSetting} onclose={() => settingsMenu = null} />
 	</div>
@@ -2358,6 +2446,9 @@
 				</div>
 				<div class="flex shrink-0 items-center gap-1" data-task-header-actions>
 					{#if !platformManaged}
+						<button type="button" class="task-action" data-fork-session aria-label="Fork session" title={canForkSession ? 'Fork session into a new task' : 'Available once this task has a saved agent session'} aria-busy={forkSaving || undefined} disabled={!canForkSession || forkSaving} onclick={openForkDialog}>
+							<GitFork size={17} aria-hidden="true" />
+						</button>
 						<button bind:this={settingsButton} type="button" class="task-action" aria-label="Task settings" title="Edit task and schedule" aria-haspopup="menu" aria-expanded={!!settingsMenu} disabled={planningLoading || statusUpdating} onclick={openSettings}>
 							<Settings size={17} aria-hidden="true" />
 						</button>
@@ -2379,6 +2470,37 @@
 		{/if}
 		{#if planningError || actionError}<p role="alert" class="mt-2 text-sm text-destructive">{planningError || actionError}</p>{/if}
 	</div>
+
+	{#if forkDialogOpen && task}
+		<dialog bind:this={forkDialog} use:planningViewport class="task-sheet" data-fork-session-dialog aria-label="Fork session" onclose={() => forkDialogOpen = false} oncancel={(event) => { if (forkSaving) event.preventDefault(); }}>
+			<header class="task-sheet-header">
+				<h2>Fork session</h2>
+				<button type="button" class="task-action" aria-label="Close fork session dialog" title="Close fork session dialog" disabled={forkSaving} onclick={() => forkDialog?.close()}><X size={18} aria-hidden="true" /></button>
+			</header>
+			<form class="task-sheet-content" onsubmit={(event) => { event.preventDefault(); void submitFork(); }}>
+				<p class="mb-3 text-xs text-muted-foreground">Create a new independent task branched from this task's latest saved agent session.</p>
+				{#if forkError}<p role="alert" class="mb-3 text-sm text-destructive">{forkError}</p>{/if}
+				<fieldset disabled={forkSaving} class="min-w-0 space-y-3">
+					<label class="block text-xs text-muted-foreground" for={viewId + '-fork-title'}>Title</label>
+					<input id={viewId + '-fork-title'} type="text" bind:value={forkTitle} placeholder="Forked task title..."
+						class="w-full rounded-md border border-input bg-background px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-ring" />
+					<label class="block text-xs text-muted-foreground" for={viewId + '-fork-prompt'}>Prompt</label>
+					<textarea bind:this={forkPromptEl} id={viewId + '-fork-prompt'} bind:value={forkPrompt} onkeydown={handleForkPromptKeydown} placeholder="What should the forked session explore next?" rows="4" required
+						class="w-full rounded-md border border-input bg-background px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-ring resize-y"></textarea>
+					<div class="flex gap-2">
+						<button type="submit"
+							class="rounded-md bg-primary px-3 py-1.5 text-xs font-medium text-primary-foreground hover:bg-primary/90">
+							{forkSaving ? 'Forking…' : 'Fork session'}
+						</button>
+						<button type="button" onclick={() => forkDialog?.close()}
+							class="rounded-md border border-border px-3 py-1.5 text-xs font-medium hover:bg-accent">
+							Cancel
+						</button>
+					</div>
+				</fieldset>
+			</form>
+		</dialog>
+	{/if}
 
 	{#if editing && task}
 		<dialog bind:this={editDialog} use:planningViewport class="task-sheet" aria-label="Edit task details" onclose={() => editing = false} oncancel={(event) => { if (editSaving) event.preventDefault(); }}>
@@ -2478,7 +2600,8 @@
 						</div>
 					{/if}
 					<div class="flex flex-wrap items-center gap-2 text-[11px] text-muted-foreground">
-						<span class="rounded-full border border-border bg-secondary/40 px-2 py-1">{startsFreshConversation() ? 'Fresh Agent session' : 'Continues Agent session'}</span>
+						<span class="rounded-full border border-border bg-secondary/40 px-2 py-1">{forkSourceTask ? 'Forked Agent session' : startsFreshConversation() ? 'Fresh Agent session' : 'Continues Agent session'}</span>
+						{#if forkSourceTask}<a href="/tasks/{forkSourceTask.id}" data-fork-source-link class="rounded-full border border-primary/30 bg-primary/5 px-2 py-1 text-primary hover:bg-primary/10">Forked from {forkSourceTask.title}</a>{/if}
 						{#if task.conversation_id}<a href="/conversations/{task.conversation_id}" class="rounded-full border border-primary/30 bg-primary/5 px-2 py-1 text-primary hover:bg-primary/10">Linked conversation</a>{/if}
 						{#if task.depends_on && task.depends_on.length > 0}<span>Continues its dependency</span>{/if}
 					</div>
@@ -3074,6 +3197,7 @@
 	.task-action:hover { background: hsl(var(--accent)); }
 	.task-action:focus-visible { outline: 2px solid hsl(var(--ring)); outline-offset: 2px; }
 	.task-action:disabled { opacity: .45; cursor: wait; }
+	.task-action[data-fork-session]:disabled:not([aria-busy='true']) { cursor: not-allowed; }
 	.task-settings-menu :global([role='menuitem']) { min-height: 40px; }
 	.task-sheet {
 		width: min(560px, calc(100vw - 24px));

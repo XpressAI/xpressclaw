@@ -69,6 +69,13 @@ pub struct StatusUpdate {
 }
 
 #[derive(Deserialize)]
+pub struct ForkTaskRequest {
+    pub title: Option<String>,
+    pub prompt: Option<String>,
+    pub priority: Option<i32>,
+}
+
+#[derive(Deserialize)]
 pub struct MessageInput {
     pub role: String,
     pub content: String,
@@ -135,6 +142,7 @@ pub fn routes() -> Router<AppState> {
             get(get_task).patch(update_task).delete(delete_task),
         )
         .route("/{id}/status", patch(update_task_status))
+        .route("/{id}/fork", post(fork_task))
         .route("/{id}/messages", get(get_messages).post(add_message))
         .route(
             "/{id}/messages/{message_id}/attachments/{attachment_id}",
@@ -487,6 +495,117 @@ async fn create_task(
 
     // Enqueueing updates session fields and advances the planning revision.
     let task = board.get(&task.id).map_err(internal_error)?;
+    Ok((StatusCode::CREATED, Json(json!(task))))
+}
+
+async fn fork_task(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(req): Json<ForkTaskRequest>,
+) -> Result<(StatusCode, Json<Value>), (StatusCode, Json<Value>)> {
+    let board = TaskBoard::new(state.db.clone());
+    let source = board.get(&id).map_err(|e| match &e {
+        xpressclaw_core::error::Error::TaskNotFound { .. } => (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": e.to_string() })),
+        ),
+        _ => internal_error(e),
+    })?;
+    board
+        .ensure_locally_managed(&id)
+        .map_err(task_write_error)?;
+
+    let agent_id = source
+        .agent_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| {
+            (
+                StatusCode::CONFLICT,
+                Json(json!({
+                    "error": "Assign this task to an Agent before forking its session."
+                })),
+            )
+        })?
+        .to_string();
+
+    let runner = state
+        .config()
+        .agents
+        .iter()
+        .find(|agent| agent.name == agent_id)
+        .and_then(|agent| native::resolve_runner_kind(agent).ok());
+    let has_forkable = SessionManager::new(state.db.clone())
+        .has_forkable_session(&source.id, &agent_id, runner.as_deref())
+        .map_err(internal_error)?;
+    if !has_forkable {
+        return Err((
+            StatusCode::CONFLICT,
+            Json(json!({
+                "error": "This task does not have a saved agent session to fork yet."
+            })),
+        ));
+    }
+
+    let prompt = req
+        .prompt
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| bad_request("Enter a prompt for the forked session."))?
+        .to_string();
+
+    let title = req
+        .title
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(ToString::to_string)
+        .unwrap_or_else(|| {
+            if source.title.starts_with("Fork: ") {
+                source.title.clone()
+            } else {
+                format!("Fork: {}", source.title)
+            }
+        });
+
+    let mut context = serde_json::Map::new();
+    context.insert("origin".into(), json!("task_fork"));
+    context.insert("fork_source_task_id".into(), json!(source.id));
+    context.insert("fork_source_task_title".into(), json!(source.title));
+    if let Some(session_config) = source
+        .context
+        .as_ref()
+        .and_then(|value| value.get("session_config"))
+        .filter(|value| value.is_object())
+    {
+        context.insert("session_config".into(), session_config.clone());
+    }
+
+    let created = board
+        .create(&CreateTask {
+            backlog: false,
+            start_after: None,
+            title,
+            description: Some(prompt.clone()),
+            agent_id: Some(agent_id.clone()),
+            parent_task_id: None,
+            sop_id: None,
+            conversation_id: None,
+            priority: req.priority.or(Some(source.priority)),
+            context: Some(Value::Object(context)),
+        })
+        .map_err(task_write_error)?;
+
+    TaskConversation::new(state.db.clone())
+        .add_message(&created.id, "user", &prompt)
+        .map_err(internal_error)?;
+    TaskQueue::new(state.db.clone())
+        .enqueue(&created.id, &agent_id)
+        .map_err(internal_error)?;
+
+    let task = board.get(&created.id).map_err(internal_error)?;
     Ok((StatusCode::CREATED, Json(json!(task))))
 }
 
@@ -4165,5 +4284,172 @@ flows:
         let raw_output = tool_event["payload"]["rawOutput"].as_str().unwrap();
         assert!(raw_output.contains("[truncated,"));
         assert!(raw_output.len() < 18_000);
+    }
+
+    #[tokio::test]
+    async fn fork_task_creates_independent_task_targeting_source_session() {
+        let (app, db) = test_app_with_db();
+        let board = TaskBoard::new(db.clone());
+        let sessions = SessionManager::new(db.clone());
+        sessions.ensure("atlas", Some("Atlas")).unwrap();
+
+        let source = board
+            .create(&CreateTask {
+                title: "Investigate caching".to_string(),
+                agent_id: Some("atlas".to_string()),
+                priority: Some(2),
+                context: Some(json!({
+                    "session_config": { "model": "gpt-5.4" },
+                })),
+                ..Default::default()
+            })
+            .unwrap();
+        let queue = TaskQueue::new(db.clone());
+        let item = queue.enqueue(&source.id, "atlas").unwrap();
+        let attempt_id = item.attempt_id.as_deref().unwrap();
+        db.with_conn(|conn| {
+            conn.execute(
+                "UPDATE work_attempts SET runner = 'codex', status = 'completed' WHERE id = ?1",
+                [attempt_id],
+            )
+        })
+        .unwrap();
+        sessions
+            .set_native_session(attempt_id, "native-session-1")
+            .unwrap();
+
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::post(format!("/tasks/{}/fork", source.id))
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "prompt": "Try an alternate caching strategy",
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::CREATED);
+        let body = body_json(resp.into_body()).await;
+        let forked_id = body["id"].as_str().unwrap().to_string();
+        assert_ne!(forked_id, source.id);
+        assert_eq!(body["title"], "Fork: Investigate caching");
+        assert_eq!(body["agent_id"], "atlas");
+        assert_eq!(body["priority"], 2);
+        assert!(body["parent_task_id"].is_null());
+        assert_eq!(body["context"]["origin"], "task_fork");
+        assert_eq!(body["context"]["fork_source_task_id"], source.id);
+        assert_eq!(
+            body["context"]["fork_source_task_title"],
+            "Investigate caching"
+        );
+        assert_eq!(body["context"]["session_config"]["model"], "gpt-5.4");
+
+        let messages = TaskConversation::new(db.clone())
+            .get_messages(&forked_id)
+            .unwrap();
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0].role, "user");
+        assert_eq!(messages[0].content, "Try an alternate caching strategy");
+
+        let queued_count: i64 = db
+            .with_conn(|conn| {
+                conn.query_row(
+                    "SELECT COUNT(*) FROM task_queue WHERE task_id = ?1",
+                    [&forked_id],
+                    |row| row.get(0),
+                )
+            })
+            .unwrap();
+        assert_eq!(queued_count, 1);
+    }
+
+    #[tokio::test]
+    async fn fork_task_rejects_missing_unassigned_unsaved_and_empty_prompt() {
+        let (app, db) = test_app_with_db();
+        let board = TaskBoard::new(db.clone());
+        let sessions = SessionManager::new(db.clone());
+        sessions.ensure("atlas", Some("Atlas")).unwrap();
+
+        // Unknown task -> 404
+        let missing = app
+            .clone()
+            .oneshot(
+                Request::post("/tasks/does-not-exist/fork")
+                    .header("content-type", "application/json")
+                    .body(Body::from(json!({ "prompt": "Fork it" }).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+
+        // Unassigned task -> 409
+        let unassigned = board
+            .create(&CreateTask {
+                title: "Unassigned".to_string(),
+                ..Default::default()
+            })
+            .unwrap();
+        let unassigned_resp = app
+            .clone()
+            .oneshot(
+                Request::post(format!("/tasks/{}/fork", unassigned.id))
+                    .header("content-type", "application/json")
+                    .body(Body::from(json!({ "prompt": "Fork it" }).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(unassigned_resp.status(), StatusCode::CONFLICT);
+
+        // Assigned task without saved native session -> 409
+        let no_session = board
+            .create(&CreateTask {
+                title: "No session yet".to_string(),
+                agent_id: Some("atlas".to_string()),
+                ..Default::default()
+            })
+            .unwrap();
+        let no_session_resp = app
+            .clone()
+            .oneshot(
+                Request::post(format!("/tasks/{}/fork", no_session.id))
+                    .header("content-type", "application/json")
+                    .body(Body::from(json!({ "prompt": "Fork it" }).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(no_session_resp.status(), StatusCode::CONFLICT);
+
+        // Task with saved session but empty prompt -> 400
+        let queue = TaskQueue::new(db.clone());
+        let item = queue.enqueue(&no_session.id, "atlas").unwrap();
+        let attempt_id = item.attempt_id.as_deref().unwrap();
+        db.with_conn(|conn| {
+            conn.execute(
+                "UPDATE work_attempts SET runner = 'codex', status = 'completed' WHERE id = ?1",
+                [attempt_id],
+            )
+        })
+        .unwrap();
+        sessions
+            .set_native_session(attempt_id, "native-session-2")
+            .unwrap();
+        let empty_prompt = app
+            .oneshot(
+                Request::post(format!("/tasks/{}/fork", no_session.id))
+                    .header("content-type", "application/json")
+                    .body(Body::from(json!({ "prompt": "   " }).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(empty_prompt.status(), StatusCode::BAD_REQUEST);
     }
 }

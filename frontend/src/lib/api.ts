@@ -1203,6 +1203,8 @@ export const tasks = {
 	get: (id: string) => request<Task>(`/api/tasks/${id}`),
 	create: (data: { backlog?: boolean; start_after?: string; title: string; description?: string; agent_id?: string; priority?: number; context?: Record<string, unknown> }) =>
 		request<Task>('/api/tasks', { method: 'POST', body: JSON.stringify(data) }),
+	fork: (id: string, data: { title?: string; prompt: string; priority?: number }) =>
+		request<Task>(`/api/tasks/${id}/fork`, { method: 'POST', body: JSON.stringify(data) }),
 	update: (id: string, data: { title?: string; description?: string; agent_id?: string; priority?: number }) =>
 		request<Task>(`/api/tasks/${id}`, {
 			method: 'PATCH',

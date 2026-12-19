@@ -2765,12 +2765,13 @@ fn build_prompt(db: &Arc<Database>, item: &QueueItem, attempt_id: &str) -> Resul
         .as_deref()
         .map(str::trim)
         .filter(|description| !description.is_empty());
-    let from_project_composer = task
-        .context
-        .as_ref()
-        .and_then(|context| context.get("origin"))
-        .and_then(Value::as_str)
-        == Some("session_message");
+    let from_project_composer = matches!(
+        task.context
+            .as_ref()
+            .and_then(|context| context.get("origin"))
+            .and_then(Value::as_str),
+        Some("session_message" | "task_fork")
+    );
     let content = match (description, from_project_composer) {
         (Some(description), true) => description.to_string(),
         (Some(description), false) => format!("{}\n\n{}", task.title, description),
@@ -2819,6 +2820,22 @@ fn session_start(db: &Arc<Database>, item: &QueueItem, runner: &str) -> Result<A
         } else {
             Ok(AcpSessionStart::Resume(task_session_id))
         };
+    }
+
+    if let Some(fork_source_task_id) = task
+        .context
+        .as_ref()
+        .and_then(|context| context.get("fork_source_task_id"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+    {
+        let source_session = SessionManager::new(db.clone()).task_fork_source_session(
+            fork_source_task_id,
+            &item.agent_id,
+            runner,
+        )?;
+        return Ok(source_session.map_or(AcpSessionStart::New, AcpSessionStart::Fork));
     }
 
     let dependency_session: Option<String> = db.with_conn(|conn| {
@@ -9332,6 +9349,125 @@ flows:
                 AcpSessionStart::New
             );
         }
+    }
+
+    #[test]
+    fn explicit_task_fork_targets_source_session_and_respects_invalidation() {
+        use crate::tasks::board::CreateTask;
+
+        let db = Arc::new(Database::open_memory().unwrap());
+        add_test_agent(&db, "atlas");
+        let board = TaskBoard::new(db.clone());
+        let sessions = SessionManager::new(db.clone());
+        sessions.ensure("atlas", Some("atlas")).unwrap();
+        let queue = TaskQueue::new(db.clone());
+
+        let source = board
+            .create(&CreateTask {
+                title: "Source task".into(),
+                agent_id: Some("atlas".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        let source_item = queue.enqueue(&source.id, "atlas").unwrap();
+        let source_attempt = source_item.attempt_id.as_deref().unwrap();
+        db.with_conn(|conn| {
+            conn.execute(
+                "UPDATE work_attempts SET runner = 'codex', status = 'completed',
+                    completed_at = '2026-01-01 00:00:01' WHERE id = ?1",
+                [source_attempt],
+            )
+        })
+        .unwrap();
+        sessions
+            .set_native_session(source_attempt, "source-thread")
+            .unwrap();
+
+        // A newer unrelated task becomes the project's active session.
+        let newer = board
+            .create(&CreateTask {
+                title: "Newer unrelated task".into(),
+                agent_id: Some("atlas".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        let newer_item = queue.enqueue(&newer.id, "atlas").unwrap();
+        let newer_attempt = newer_item.attempt_id.as_deref().unwrap();
+        db.with_conn(|conn| {
+            conn.execute(
+                "UPDATE work_attempts SET runner = 'codex', status = 'completed',
+                    completed_at = '2026-01-01 00:00:02' WHERE id = ?1",
+                [newer_attempt],
+            )
+        })
+        .unwrap();
+        sessions
+            .set_native_session(newer_attempt, "newer-thread")
+            .unwrap();
+
+        let forked = board
+            .create(&CreateTask {
+                title: "Fork: Source task".into(),
+                description: Some("Explore option B".into()),
+                agent_id: Some("atlas".into()),
+                context: Some(json!({
+                    "origin": "task_fork",
+                    "fork_source_task_id": source.id,
+                    "fork_source_task_title": source.title,
+                })),
+                ..Default::default()
+            })
+            .unwrap();
+        let fork_turn_1 = queue.enqueue(&forked.id, "atlas").unwrap();
+        assert_eq!(
+            session_start(&db, &fork_turn_1, "codex").unwrap(),
+            AcpSessionStart::Fork("source-thread".into())
+        );
+        // Runner mismatch must not fall through to an unrelated project session.
+        assert_eq!(
+            session_start(&db, &fork_turn_1, "claude").unwrap(),
+            AcpSessionStart::New
+        );
+
+        // Once the forked task completes its first turn, follow-ups resume its own session.
+        let fork_attempt = fork_turn_1.attempt_id.as_deref().unwrap();
+        db.with_conn(|conn| {
+            conn.execute(
+                "UPDATE work_attempts SET runner = 'codex', status = 'completed',
+                    completed_at = '2026-01-01 00:00:03' WHERE id = ?1",
+                [fork_attempt],
+            )
+        })
+        .unwrap();
+        sessions
+            .set_native_session(fork_attempt, "forked-thread")
+            .unwrap();
+        let fork_turn_2 = queue.enqueue(&forked.id, "atlas").unwrap();
+        assert_eq!(
+            session_start(&db, &fork_turn_2, "codex").unwrap(),
+            AcpSessionStart::Resume("forked-thread".into())
+        );
+
+        // After container rebuild / invalidation, a fresh fork from source starts New
+        // rather than leaking a stale session ID or unrelated project session.
+        sessions.invalidate_native_sessions("atlas").unwrap();
+        let forked_after_rebuild = board
+            .create(&CreateTask {
+                title: "Fork after rebuild".into(),
+                agent_id: Some("atlas".into()),
+                context: Some(json!({
+                    "origin": "task_fork",
+                    "fork_source_task_id": source.id,
+                    "fork_source_task_title": source.title,
+                })),
+                ..Default::default()
+            })
+            .unwrap();
+        let after_rebuild_item = queue.enqueue(&forked_after_rebuild.id, "atlas").unwrap();
+        assert_eq!(
+            session_start(&db, &after_rebuild_item, "codex").unwrap(),
+            AcpSessionStart::New
+        );
     }
 
     #[test]
