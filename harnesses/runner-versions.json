@@ -4,7 +4,7 @@
   "runners": {
     "codex": {
       "auto_update": true,
-      "version": "2.14.1",
+      "version": "2.16.1",
       "acp_command": [
         "codex-acp"
       ],
@@ -18,12 +18,12 @@
         }
       ],
       "build_args": {
-        "CODEX_ACP_VERSION": "2.14.1"
+        "CODEX_ACP_VERSION": "2.16.1"
       }
     },
     "claude": {
       "auto_update": true,
-      "version": "0.117.1",
+      "version": "0.118.1",
       "acp_command": [
         "claude-agent-acp"
       ],
@@ -37,12 +37,12 @@
         }
       ],
       "build_args": {
-        "CLAUDE_ACP_VERSION": "0.117.1"
+        "CLAUDE_ACP_VERSION": "0.118.1"
       }
     },
     "antigravity": {
       "auto_update": true,
-      "version": "1.5.30",
+      "version": "1.6.1",
       "acp_command": [
         "agy",
         "acp",
@@ -64,10 +64,10 @@
         "AGENT_KIND": "antigravity",
         "AGENT_BINARY": "agy",
         "AGENT_PATH": "antigravity",
-        "AGENT_ARCHIVE_AMD64": "https://github.com/google-antigravity/antigravity-cli/releases/download/1.5.30/agy_cli_linux_x64.tar.gz",
-        "AGENT_ARCHIVE_ARM64": "https://github.com/google-antigravity/antigravity-cli/releases/download/1.5.30/agy_cli_linux_arm64.tar.gz",
-        "AGENT_SHA256_AMD64": "716f4af3c71492cb6b42a71bce39cce7f861c301f6919ba5348c295adb036060",
-        "AGENT_SHA256_ARM64": "7e03cd5ba796e4ee2c961e3085a1fe6561e7bb554e5f27f4c7535171c33ed192"
+        "AGENT_ARCHIVE_AMD64": "https://github.com/google-antigravity/antigravity-cli/releases/download/1.6.1/agy_cli_linux_x64.tar.gz",
+        "AGENT_ARCHIVE_ARM64": "https://github.com/google-antigravity/antigravity-cli/releases/download/1.6.1/agy_cli_linux_arm64.tar.gz",
+        "AGENT_SHA256_AMD64": "773d7e6bdcd48d5d522e09ffa100b56d3247a95d570f41ad72fe4ce4dd2f963b",
+        "AGENT_SHA256_ARM64": "ca5075ade756035c111c4e7a94387e28aa51d07e2eba7f3cdebd44a01ae895aa"
       }
     },
     "deepseek-harness": {
@@ -99,7 +99,7 @@
     },
     "github-copilot": {
       "auto_update": true,
-      "version": "1.0.125",
+      "version": "1.0.129",
       "acp_command": [
         "copilot",
         "--acp"
@@ -115,13 +115,13 @@
       ],
       "build_args": {
         "AGENT_KIND": "github-copilot",
-        "AGENT_PACKAGE": "@github/copilot@1.0.125",
+        "AGENT_PACKAGE": "@github/copilot@1.0.129",
         "AGENT_BINARY": "copilot"
       }
     },
     "junie": {
       "auto_update": true,
-      "version": "4289.3.0",
+      "version": "4327.8.0",
       "acp_command": [
         "junie",
         "--acp=true"
@@ -138,8 +138,8 @@
         "AGENT_KIND": "junie",
         "AGENT_BINARY": "junie",
         "AGENT_PATH": "junie-app/bin/junie",
-        "AGENT_ARCHIVE_AMD64": "https://github.com/JetBrains/junie-acp-release/releases/download/4289.3/junie-release-4289.3-linux-amd64.zip",
-        "AGENT_ARCHIVE_ARM64": "https://github.com/JetBrains/junie-acp-release/releases/download/4289.3/junie-release-4289.3-linux-aarch64.zip",
+        "AGENT_ARCHIVE_AMD64": "https://github.com/JetBrains/junie-acp-release/releases/download/4327.8/junie-release-4327.8-linux-amd64.zip",
+        "AGENT_ARCHIVE_ARM64": "https://github.com/JetBrains/junie-acp-release/releases/download/4327.8/junie-release-4327.8-linux-aarch64.zip",
         "AGENT_SHA256_AMD64": "",
         "AGENT_SHA256_ARM64": ""
       }
@@ -171,7 +171,7 @@
     },
     "opencode": {
       "auto_update": true,
-      "version": "2.5.1",
+      "version": "2.6.4",
       "acp_command": [
         "opencode",
         "acp"
@@ -188,15 +188,15 @@
         "AGENT_KIND": "opencode",
         "AGENT_BINARY": "opencode",
         "AGENT_PATH": "opencode",
-        "AGENT_ARCHIVE_AMD64": "https://github.com/anomalyco/opencode/releases/download/v2.5.1/opencode-linux-x64.tar.gz",
-        "AGENT_ARCHIVE_ARM64": "https://github.com/anomalyco/opencode/releases/download/v2.5.1/opencode-linux-arm64.tar.gz",
-        "AGENT_SHA256_AMD64": "44fb9fb3de611c98ea42a1f5b5fc016952044f69afafd392b86f867b64291def",
-        "AGENT_SHA256_ARM64": "6afc1b953127381518082622e338aec53d4f11f4840d99c3123e3b8845f23372"
+        "AGENT_ARCHIVE_AMD64": "https://github.com/anomalyco/opencode/releases/download/v2.6.4/opencode-linux-x64.tar.gz",
+        "AGENT_ARCHIVE_ARM64": "https://github.com/anomalyco/opencode/releases/download/v2.6.4/opencode-linux-arm64.tar.gz",
+        "AGENT_SHA256_AMD64": "df2551f1e95cb7f2a2582643303693faf09d0cda16689d5f9f7b1ff380bdd170",
+        "AGENT_SHA256_ARM64": "14416c34a8b777a9f4f1631eb17b6c4d075c0c7b9a715d45eb7782217437af19"
       }
     },
     "jouzu": {
       "auto_update": true,
-      "version": "0.2.8",
+      "version": "0.3.0",
       "acp_command": [
         "jouzu",
         "acp"
@@ -212,7 +212,7 @@
       ],
       "build_args": {
         "AGENT_KIND": "jouzu",
-        "AGENT_PACKAGE": "jouzu@0.2.8",
+        "AGENT_PACKAGE": "jouzu@0.3.0",
         "AGENT_BINARY": "jouzu"
       }
     },
@@ -280,7 +280,7 @@
     },
     "cline": {
       "auto_update": true,
-      "version": "3.0.76",
+      "version": "3.0.77",
       "acp_command": [
         "cline",
         "--acp"
@@ -296,13 +296,13 @@
       ],
       "build_args": {
         "AGENT_KIND": "cline",
-        "AGENT_PACKAGE": "cline@3.0.76",
+        "AGENT_PACKAGE": "cline@3.0.77",
         "AGENT_BINARY": "cline"
       }
     },
     "cursor": {
       "auto_update": true,
-      "version": "2026.12.10",
+      "version": "2026.12.15",
       "acp_command": [
         "cursor-agent",
         "acp"
@@ -319,8 +319,8 @@
         "AGENT_KIND": "cursor",
         "AGENT_BINARY": "cursor-agent",
         "AGENT_PATH": "dist-package/cursor-agent",
-        "AGENT_ARCHIVE_AMD64": "https://downloads.cursor.com/lab/2026.12.10-bbb5732/linux/x64/agent-cli-package.tar.gz",
-        "AGENT_ARCHIVE_ARM64": "https://downloads.cursor.com/lab/2026.12.10-bbb5732/linux/arm64/agent-cli-package.tar.gz",
+        "AGENT_ARCHIVE_AMD64": "https://downloads.cursor.com/lab/2026.12.15-99da7c2/linux/x64/agent-cli-package.tar.gz",
+        "AGENT_ARCHIVE_ARM64": "https://downloads.cursor.com/lab/2026.12.15-99da7c2/linux/arm64/agent-cli-package.tar.gz",
         "AGENT_SHA256_AMD64": "",
         "AGENT_SHA256_ARM64": ""
       }
@@ -348,7 +348,7 @@
     },
     "grok": {
       "auto_update": true,
-      "version": "1.0.112",
+      "version": "1.0.117",
       "acp_command": [
         "grok",
         "agent",
@@ -365,7 +365,7 @@
       ],
       "build_args": {
         "AGENT_KIND": "grok",
-        "AGENT_PACKAGE": "@xai-official/grok@1.0.112",
+        "AGENT_PACKAGE": "@xai-official/grok@1.0.117",
         "AGENT_BINARY": "grok"
       }
     },
@@ -393,7 +393,7 @@
     },
     "mistral-vibe": {
       "auto_update": true,
-      "version": "3.2.1",
+      "version": "3.2.4",
       "acp_command": [
         "vibe-acp"
       ],
@@ -409,10 +409,10 @@
         "AGENT_KIND": "mistral-vibe",
         "AGENT_BINARY": "vibe-acp",
         "AGENT_PATH": "vibe-acp",
-        "AGENT_ARCHIVE_AMD64": "https://github.com/mistralai/mistral-vibe/releases/download/v3.2.1/vibe-acp-linux-x86_64-3.2.1.tar.gz",
-        "AGENT_ARCHIVE_ARM64": "https://github.com/mistralai/mistral-vibe/releases/download/v3.2.1/vibe-acp-linux-aarch64-3.2.1.tar.gz",
-        "AGENT_SHA256_AMD64": "fceedafb68d3ada5825ff87641ec633237914c6374a2282a594d2b6af29823a1",
-        "AGENT_SHA256_ARM64": "b5568283e688df7f08a29e40d467a0203e49d61217ea4b74a7941f745f1cca1c"
+        "AGENT_ARCHIVE_AMD64": "https://github.com/mistralai/mistral-vibe/releases/download/v3.2.4/vibe-acp-linux-x86_64-3.2.4.tar.gz",
+        "AGENT_ARCHIVE_ARM64": "https://github.com/mistralai/mistral-vibe/releases/download/v3.2.4/vibe-acp-linux-aarch64-3.2.4.tar.gz",
+        "AGENT_SHA256_AMD64": "55c4ce4d6f233ab371f0bd087366db82727b1db699b85b3b7a4cd47ddb59b00f",
+        "AGENT_SHA256_ARM64": "f924a15250dcfce2bb9b2d73da97ba4fa59e8e840847103f2561bf64ae526a75"
       }
     }
   }
