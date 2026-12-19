@@ -2365,8 +2365,8 @@
 		<ContextMenu x={settingsMenu.x} y={settingsMenu.y} anchor={settingsButton} label="Task settings"
 			items={[
 				{ id: 'edit', label: 'Edit details', disabled: !task || ['completed', 'cancelled'].includes(task.status) },
-				{ id: 'fork', label: 'Fork session', disabled: !canForkSession },
 				{ id: 'plan', label: 'Plan / schedule' },
+				{ id: 'fork', label: 'Fork session', disabled: !canForkSession, separatorBefore: true },
 			]}
 			onselect={chooseSetting} onclose={() => settingsMenu = null} />
 	</div>
