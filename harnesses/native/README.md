@@ -21,6 +21,7 @@ XpressClaw publishes one product-specific image for each supported ACP agent:
 | `grok` | Grok Build |
 | `kilo` | Kilo Code |
 | `mistral-vibe` | Mistral Vibe |
+| `muse` | Muse Code (Meta) |
 
 `codex` and `claude` retain dedicated Dockerfiles. OpenCode ships only
 platform binaries from 2.0 onward, so it uses the `binary` template. The `npm` and

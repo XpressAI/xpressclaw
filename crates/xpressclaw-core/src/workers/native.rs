@@ -4158,6 +4158,7 @@ fn build_spec(
     }
     apply_codex_mode_default(kind, &agent.runner, &mut environment);
     apply_jouzu_defaults(kind, &agent.runner, &mut environment);
+    apply_muse_defaults(kind, &agent.runner, &mut environment);
     let mut runner_environment = agent.runner.environment.iter().collect::<Vec<_>>();
     runner_environment.sort_by(|left, right| left.0.cmp(right.0));
     for (name, value) in runner_environment {
@@ -4233,6 +4234,14 @@ fn apply_jouzu_defaults(kind: &str, runner: &NativeRunnerConfig, environment: &m
     }
     if !runner.environment.contains_key("JOUZU_NO_PI_IMPORT") {
         environment.push("JOUZU_NO_PI_IMPORT=1".to_string());
+    }
+}
+
+/// Muse Code's ACP server is experimental; set the ACP registry's
+/// `MUSE_EXPERIMENTAL_ACP=on` unless the operator overrides it explicitly.
+fn apply_muse_defaults(kind: &str, runner: &NativeRunnerConfig, environment: &mut Vec<String>) {
+    if kind == "muse" && !runner.environment.contains_key("MUSE_EXPERIMENTAL_ACP") {
+        environment.push("MUSE_EXPERIMENTAL_ACP=on".to_string());
     }
 }
 
@@ -8299,6 +8308,29 @@ flows:
             acp_command_for(&config, "deepseek-harness", "/workspace").unwrap(),
             vec!["dsh-acp"]
         );
+        assert_eq!(
+            acp_command_for(&config, "muse", "/workspace").unwrap(),
+            vec!["muse", "acp"]
+        );
+    }
+
+    #[test]
+    fn muse_defaults_enable_experimental_acp_unless_overridden() {
+        let mut environment = Vec::new();
+        apply_muse_defaults("muse", &NativeRunnerConfig::default(), &mut environment);
+        assert_eq!(environment, vec!["MUSE_EXPERIMENTAL_ACP=on".to_string()]);
+
+        let mut environment = Vec::new();
+        let mut runner = NativeRunnerConfig::default();
+        runner
+            .environment
+            .insert("MUSE_EXPERIMENTAL_ACP".to_string(), "off".to_string());
+        apply_muse_defaults("muse", &runner, &mut environment);
+        assert!(environment.is_empty());
+
+        let mut environment = Vec::new();
+        apply_muse_defaults("codex", &NativeRunnerConfig::default(), &mut environment);
+        assert!(environment.is_empty());
     }
 
     #[test]

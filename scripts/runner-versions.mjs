@@ -25,6 +25,7 @@ export const expectedRunnerIds = [
   'grok',
   'kilo',
   'mistral-vibe',
+  'muse',
 ];
 
 function fail(message) {

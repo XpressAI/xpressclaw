@@ -33,6 +33,7 @@ const expectedAcpCommands = {
   grok: ['grok', 'agent', 'stdio'],
   kilo: ['kilo', 'acp'],
   'mistral-vibe': ['vibe-acp'],
+  muse: ['muse', 'acp'],
 };
 
 async function manifest() {

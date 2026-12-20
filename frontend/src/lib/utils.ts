@@ -68,6 +68,7 @@ export function harnessMark(backend: string): string {
 	if (normalized.includes('kilo')) return 'KI';
 	if (normalized.includes('kimi')) return 'K';
 	if (normalized.includes('mistral')) return 'M';
+	if (normalized.includes('muse')) return 'MU';
 	if (normalized.includes('qwen')) return 'Q';
 	if (normalized === 'pi' || normalized.includes('pi-acp')) return 'π';
 	if (normalized.includes('custom')) return '+';
@@ -82,6 +83,7 @@ export function canonicalHarnessKind(backend: string): string {
 	if (normalized === 'copilot') return 'github-copilot';
 	if (normalized === 'jz') return 'jouzu';
 	if (normalized === 'pi-acp') return 'pi';
+	if (normalized === 'muse-code') return 'muse';
 	return normalized;
 }
 
@@ -120,6 +122,8 @@ export function harnessName(backend: string): string {
 		grok: 'Grok Build',
 		kilo: 'Kilo Code',
 		'mistral-vibe': 'Mistral Vibe',
+		muse: 'Muse Code',
+		'muse-code': 'Muse Code',
 		custom: 'Custom ACP',
 	};
 	if (names[normalized]) return names[normalized];

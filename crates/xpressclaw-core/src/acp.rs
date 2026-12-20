@@ -226,6 +226,12 @@ const VIBE_AUTH: &[AcpAuthMount] = &[AcpAuthMount {
     read_only: false,
 }];
 
+const MUSE_AUTH: &[AcpAuthMount] = &[AcpAuthMount {
+    source: ".config/muse",
+    target: "/home/node/.config/muse",
+    read_only: false,
+}];
+
 macro_rules! agent {
     (
         $kind:literal, $name:literal, $mark:literal, $description:literal,
@@ -448,6 +454,17 @@ pub const ACP_AGENTS: &[AcpAgentDefinition] = &[
         "https://docs.mistral.ai/mistral-vibe/introduction",
         VIBE_AUTH
     ),
+    agent!(
+        "muse",
+        "Muse Code",
+        "MU",
+        "Meta's Muse Code agent through its experimental ACP server.",
+        &["muse", "acp"],
+        &["muse"],
+        "muse login",
+        "https://dev.meta.ai/docs/muse-code",
+        MUSE_AUTH
+    ),
 ];
 
 pub fn agent_definition(kind: &str) -> Option<&'static AcpAgentDefinition> {
@@ -473,6 +490,7 @@ pub fn canonical_agent_kind(value: &str) -> Option<&'static str> {
         | "deepseek-harness-acp"
         | "@openma/deepseek-harness-acp" => Some("deepseek-harness"),
         "pi-acp" => Some("pi"),
+        "muse-code" => Some("muse"),
         _ => None,
     }
 }
@@ -731,6 +749,39 @@ mod tests {
             Some(dsh.local_minimal_image)
         );
         assert!(is_host_runner_image(dsh.local_host_image));
+    }
+
+    #[test]
+    fn muse_catalog_contract_is_stable() {
+        let muse = agent_definition("muse").unwrap();
+        assert_eq!(muse.name, "Muse Code");
+        assert_eq!(muse.mark, "MU");
+        assert_eq!(muse.command, ["muse", "acp"]);
+        assert_eq!(muse.host_executables, ["muse"]);
+        assert_eq!(muse.login_command, "muse login");
+        assert_eq!(muse.install_url, "https://dev.meta.ai/docs/muse-code");
+        assert_eq!(muse.auth_mounts, MUSE_AUTH);
+        assert!(muse.auth_mounts.iter().all(|mount| !mount.read_only));
+        assert_eq!(canonical_agent_kind("muse"), Some("muse"));
+        assert_eq!(canonical_agent_kind("muse-code"), Some("muse"));
+        assert_eq!(canonical_agent_kind("my-muse-runner"), None);
+        assert_eq!(
+            infer_agent_kind_from_backend("legacy-muse-runner"),
+            Some("muse")
+        );
+        assert_eq!(
+            default_runner_image("muse", ContainerEngineAccess::None),
+            Some(muse.minimal_image)
+        );
+        assert_eq!(
+            default_runner_image("muse", ContainerEngineAccess::Host),
+            Some(muse.host_image)
+        );
+        assert_eq!(
+            local_runner_image_for_tag(muse.minimal_image, "latest"),
+            Some(muse.local_minimal_image)
+        );
+        assert!(is_host_runner_image(muse.local_host_image));
     }
 
     #[test]

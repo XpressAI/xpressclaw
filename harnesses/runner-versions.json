@@ -414,6 +414,31 @@
         "AGENT_SHA256_AMD64": "fceedafb68d3ada5825ff87641ec633237914c6374a2282a594d2b6af29823a1",
         "AGENT_SHA256_ARM64": "b5568283e688df7f08a29e40d467a0203e49d61217ea4b74a7941f745f1cca1c"
       }
+    },
+    "muse": {
+      "auto_update": true,
+      "version": "1.5.1",
+      "acp_command": [
+        "muse",
+        "acp"
+      ],
+      "dockerfile": "binary",
+      "sources": [
+        {
+          "kind": "acp-registry",
+          "id": "muse-code",
+          "target": "binary"
+        }
+      ],
+      "build_args": {
+        "AGENT_KIND": "muse",
+        "AGENT_BINARY": "muse",
+        "AGENT_PATH": "muse",
+        "AGENT_ARCHIVE_AMD64": "https://lookaside.facebook.com/lookaside/muse/download/?channel=muse&version=1.5.1-R11278.1&file=muse-x86-linux",
+        "AGENT_ARCHIVE_ARM64": "https://lookaside.facebook.com/lookaside/muse/download/?channel=muse&version=1.5.1-R11278.1&file=muse-aarch64-linux",
+        "AGENT_SHA256_AMD64": "2b1058e2aff3ed9e5d80c07a9e293ba90f27409efae0b1d9dff728c32197fbec",
+        "AGENT_SHA256_ARM64": "132420aa4fc4fc53adfea24443274bc62fe5648a44987854096803fc47e9f0de"
+      }
     }
   }
 }

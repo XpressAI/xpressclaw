@@ -31,10 +31,14 @@ RUN test -n "${AGENT_KIND}" \
     && test -n "${archive}" \
     && curl --fail --location --retry 3 --output /tmp/agent-archive "${archive}" \
     && if [ -n "${checksum}" ]; then echo "${checksum}  /tmp/agent-archive" | sha256sum --check -; fi \
-    && case "${archive}" in \
+    && download_name="${archive%%\?*}"; download_name="${download_name%%#*}"; download_name="${download_name##*/}" \
+       && case "${download_name}" in ''|download) download_name="${archive##*file=}"; download_name="${download_name%%&*}"; download_name="${download_name%%\?*}"; download_name="${download_name%%#*}" ;; esac \
+       && case "${download_name}" in \
          *.zip) unzip -q /tmp/agent-archive -d /opt/agent ;; \
          *.tar.gz|*.tgz) tar -xzf /tmp/agent-archive -C /opt/agent ;; \
-         *) echo "unsupported agent archive: ${archive}" >&2; exit 2 ;; \
+         *.*) echo "unsupported agent archive: ${archive}" >&2; exit 2 ;; \
+         # Extensionless downloads (e.g. Muse Code) are the binary itself.
+         *) install -m 0755 /tmp/agent-archive "/opt/agent/${AGENT_PATH}" ;; \
        esac \
     && rm /tmp/agent-archive \
     && test -f "/opt/agent/${AGENT_PATH}" \
@@ -54,9 +58,11 @@ RUN /opt/xpressclaw/libexec/gh --version \
 
 USER node
 ARG ACP_SMOKE_COMMAND_B64
+# Only Muse Code reads MUSE_EXPERIMENTAL_ACP; its ACP server requires it.
 ENV HOME=/home/node \
     CI=1 \
-    NO_COLOR=1
+    NO_COLOR=1 \
+    MUSE_EXPERIMENTAL_ACP=on
 RUN node /opt/xpressclaw/verify-acp-initialize.mjs "${ACP_SMOKE_COMMAND_B64}"
 RUN if [ "${AGENT_KIND}" = "antigravity" ]; then node /opt/xpressclaw/verify-antigravity.mjs; fi
 WORKDIR /workspace

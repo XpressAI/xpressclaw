@@ -1766,6 +1766,7 @@ pub fn compute_host_mismatch(
             | "grok"
             | "kilo"
             | "mistral-vibe"
+            | "muse"
             | "jouzu"
             | "qwen"
     ) {
