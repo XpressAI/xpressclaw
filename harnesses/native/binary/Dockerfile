@@ -6,6 +6,7 @@ ARG TARGETARCH
 ARG AGENT_KIND
 ARG AGENT_BINARY
 ARG AGENT_PATH
+ARG AGENT_FORMAT=archive
 ARG AGENT_ARCHIVE_AMD64
 ARG AGENT_ARCHIVE_ARM64
 ARG AGENT_SHA256_AMD64
@@ -29,11 +30,13 @@ RUN test -n "${AGENT_KIND}" \
          *) echo "unsupported architecture: ${TARGETARCH}" >&2; exit 2 ;; \
        esac \
     && test -n "${archive}" \
+    && if [ "${AGENT_FORMAT}" = raw ]; then test -n "${checksum}"; fi \
     && curl --fail --location --retry 3 --output /tmp/agent-archive "${archive}" \
     && if [ -n "${checksum}" ]; then echo "${checksum}  /tmp/agent-archive" | sha256sum --check -; fi \
-    && case "${archive}" in \
-         *.zip) unzip -q /tmp/agent-archive -d /opt/agent ;; \
-         *.tar.gz|*.tgz) tar -xzf /tmp/agent-archive -C /opt/agent ;; \
+    && case "${AGENT_FORMAT}:${archive}" in \
+         raw:*) install -D -m 0755 /tmp/agent-archive "/opt/agent/${AGENT_PATH}" ;; \
+         archive:*.zip) unzip -q /tmp/agent-archive -d /opt/agent ;; \
+         archive:*.tar.gz|archive:*.tgz) tar -xzf /tmp/agent-archive -C /opt/agent ;; \
          *) echo "unsupported agent archive: ${archive}" >&2; exit 2 ;; \
        esac \
     && rm /tmp/agent-archive \
@@ -57,7 +60,8 @@ ARG ACP_SMOKE_COMMAND_B64
 ENV HOME=/home/node \
     CI=1 \
     NO_COLOR=1
-RUN node /opt/xpressclaw/verify-acp-initialize.mjs "${ACP_SMOKE_COMMAND_B64}"
+RUN if [ "${AGENT_KIND}" = muse ]; then export MUSE_EXPERIMENTAL_ACP=on; fi \
+    && node /opt/xpressclaw/verify-acp-initialize.mjs "${ACP_SMOKE_COMMAND_B64}"
 RUN if [ "${AGENT_KIND}" = "antigravity" ]; then node /opt/xpressclaw/verify-antigravity.mjs; fi
 WORKDIR /workspace
 ENTRYPOINT []

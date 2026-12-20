@@ -25,6 +25,7 @@ export const expectedRunnerIds = [
   'grok',
   'kilo',
   'mistral-vibe',
+  'muse',
 ];
 
 function fail(message) {
@@ -169,6 +170,8 @@ export function validateRunnerVersions(manifest) {
     }
 
     if (runner.dockerfile === 'binary') {
+      const format = runner.build_args.AGENT_FORMAT ?? 'archive';
+      if (!['archive', 'raw'].includes(format)) fail(`${id} has unsupported AGENT_FORMAT`);
       for (const name of [
         'AGENT_PATH',
         'AGENT_ARCHIVE_AMD64',
@@ -190,6 +193,9 @@ export function validateRunnerVersions(manifest) {
         }
       }
       for (const name of ['AGENT_SHA256_AMD64', 'AGENT_SHA256_ARM64']) {
+        if (format === 'raw' && !runner.build_args[name]) {
+          fail(`${id}.${name} is required for raw binaries`);
+        }
         if (runner.build_args[name] && !/^[0-9a-f]{64}$/.test(runner.build_args[name])) {
           fail(`${id}.${name} must be empty or a lowercase SHA-256`);
         }

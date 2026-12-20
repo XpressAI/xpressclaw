@@ -2636,6 +2636,7 @@ mod tests {
         assert_eq!(agents.len(), ACP_AGENTS.len());
         assert!(agents.iter().any(|agent| agent["kind"] == "cursor"));
         assert!(agents.iter().any(|agent| agent["kind"] == "mistral-vibe"));
+        assert!(agents.iter().any(|agent| agent["kind"] == "muse"));
         let antigravity = agents
             .iter()
             .find(|agent| agent["kind"] == "antigravity")

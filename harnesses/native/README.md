@@ -21,6 +21,7 @@ XpressClaw publishes one product-specific image for each supported ACP agent:
 | `grok` | Grok Build |
 | `kilo` | Kilo Code |
 | `mistral-vibe` | Mistral Vibe |
+| `muse` | [Muse Code](https://dev.meta.ai/docs/muse-code) (Meta) |
 
 `codex` and `claude` retain dedicated Dockerfiles. OpenCode ships only
 platform binaries from 2.0 onward, so it uses the `binary` template. The `npm` and
@@ -29,6 +30,18 @@ package or platform archive recorded in
 [`harnesses/runner-versions.json`](../runner-versions.json). Run
 `scripts/build-runner-images.sh` from the repository root to build every local
 tag from those same pins.
+
+## Muse Code
+
+Run `muse login` on the host. With **Use host login and harness configuration**
+enabled, XpressClaw mounts `~/.config/muse` read-write at
+`/home/node/.config/muse` so Muse can refresh its credentials. The runner starts
+`muse acp` with `MUSE_EXPERIMENTAL_ACP=on` unless you override that setting in
+`runner.environment`.
+
+Muse ships standalone Linux executables. The manifest sets `AGENT_FORMAT=raw`
+for both image builds and live updates. Each architecture requires a SHA-256
+digest, and the installer checks ACP initialization before switching versions.
 
 ## DeepSeek Harness
 
