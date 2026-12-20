@@ -31,8 +31,10 @@ RUN test -n "${AGENT_KIND}" \
     && test -n "${archive}" \
     && curl --fail --location --retry 3 --output /tmp/agent-archive "${archive}" \
     && if [ -n "${checksum}" ]; then echo "${checksum}  /tmp/agent-archive" | sha256sum --check -; fi \
-    && download_name="${archive%%\?*}"; download_name="${download_name%%#*}"; download_name="${download_name##*/}" \
-       && case "${download_name}" in ''|download) download_name="${archive##*file=}"; download_name="${download_name%%&*}"; download_name="${download_name%%\?*}"; download_name="${download_name%%#*}" ;; esac \
+    && download_name="${archive%%\?*}" \
+    && download_name="${download_name%%#*}" \
+    && download_name="${download_name##*/}" \
+    && case "${download_name}" in ''|download) download_name="${archive##*file=}"; download_name="${download_name%%&*}"; download_name="${download_name%%\?*}"; download_name="${download_name%%#*}" ;; esac \
        && case "${download_name}" in \
          *.zip) unzip -q /tmp/agent-archive -d /opt/agent ;; \
          *.tar.gz|*.tgz) tar -xzf /tmp/agent-archive -C /opt/agent ;; \
