@@ -2225,15 +2225,29 @@ async function main() {
       const binDir = path.join(staging, 'bin');
       fs.mkdirSync(optDir, { recursive: true });
       fs.mkdirSync(binDir, { recursive: true });
-      if (url.endsWith('.zip')) {
+      // Resolve the download filename the way the binary Dockerfile does:
+      // strip query/hash and take the basename, falling back to the `file=`
+      // query parameter when the path ends in a bare `download` segment
+      // (e.g. Muse Code's lookaside URLs carry the filename there).
+      let downloadName = url.split(/[?#]/, 1)[0];
+      downloadName = downloadName.slice(downloadName.lastIndexOf('/') + 1);
+      if (!downloadName || downloadName === 'download') {
+        const fileParam = /[?&]file=([^&?#]*)/.exec(url);
+        if (fileParam) downloadName = decodeURIComponent(fileParam[1]);
+      }
+      const extractedBin = path.join(optDir, spec.path);
+      if (downloadName.endsWith('.zip')) {
         extractZip(archivePath, optDir);
-      } else if (url.endsWith('.tar.gz') || url.endsWith('.tgz')) {
+      } else if (downloadName.endsWith('.tar.gz') || downloadName.endsWith('.tgz')) {
         execFileSync('tar', ['-xzf', archivePath, '-C', optDir], { stdio: 'inherit' });
+      } else if (!downloadName.includes('.')) {
+        // Extensionless downloads (e.g. Muse Code) are the binary itself.
+        fs.mkdirSync(path.dirname(extractedBin), { recursive: true });
+        fs.copyFileSync(archivePath, extractedBin);
       } else {
         throw new Error(`Unsupported binary archive format: ${url}`);
       }
       fs.unlinkSync(archivePath);
-      const extractedBin = path.join(optDir, spec.path);
       if (!fs.existsSync(extractedBin)) {
         throw new Error(`Archive did not contain expected binary path: ${spec.path}`);
       }
