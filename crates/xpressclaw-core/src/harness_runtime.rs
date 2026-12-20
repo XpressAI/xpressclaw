@@ -274,6 +274,8 @@ pub enum HarnessInstallSpec {
     Binary {
         binary: String,
         path: String,
+        #[serde(default)]
+        raw_binary: bool,
         archive_amd64: String,
         #[serde(default)]
         sha256_amd64: String,
@@ -1642,6 +1644,9 @@ fn build_install_spec(
             })
         }
         "binary" => Ok(HarnessInstallSpec::Binary {
+            // Only the checked-in manifest can opt in to installing a download
+            // directly. Registry URLs can be opaque and may change on update.
+            raw_binary: build_args.get("AGENT_FORMAT").is_some_and(|v| v == "raw"),
             binary: build_args
                 .get("AGENT_BINARY")
                 .cloned()
@@ -2003,6 +2008,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const crypto = require('node:crypto');
 const zlib = require('node:zlib');
+const { pipeline } = require('node:stream/promises');
 const { execFileSync, spawnSync } = require('node:child_process');
 
 const ROOT = '/opt/xpressclaw/harnesses';
@@ -2081,15 +2087,21 @@ function atomicSymlink(target, linkPath) {
 
 async function downloadFile(url, destPath, expectedSha256) {
   const response = await fetch(url, { redirect: 'follow', headers: { 'user-agent': 'xpressclaw-harness-installer' } });
-  if (!response.ok) throw new Error(`Download failed (${response.status}): ${url}`);
-  const buffer = Buffer.from(await response.arrayBuffer());
-  if (expectedSha256) {
-    const actual = crypto.createHash('sha256').update(buffer).digest('hex');
+  if (!response.ok || !response.body) throw new Error(`Download failed (${response.status}): ${url}`);
+  // Muse is hundreds of MB. Hash each chunk as it goes into the staging directory.
+  const hash = expectedSha256 ? crypto.createHash('sha256') : null;
+  await pipeline(response.body, async function* (chunks) {
+    for await (const chunk of chunks) {
+      hash?.update(chunk);
+      yield chunk;
+    }
+  }, fs.createWriteStream(destPath, { flags: 'wx' }));
+  if (hash) {
+    const actual = hash.digest('hex');
     if (actual !== expectedSha256.toLowerCase()) {
       throw new Error(`SHA-256 mismatch for ${url}: expected ${expectedSha256}, got ${actual}`);
     }
   }
-  fs.writeFileSync(destPath, buffer);
 }
 
 function extractZipWithNode(archivePath, destDir) {
@@ -2219,35 +2231,25 @@ async function main() {
       if (!arch) throw new Error(`Unsupported Linux container architecture: ${process.arch}`);
       const url = arch === 'arm64' ? spec.archive_arm64 : spec.archive_amd64;
       const sha256 = arch === 'arm64' ? spec.sha256_arm64 : spec.sha256_amd64;
-      const archivePath = path.join('/tmp', `harness-archive-${process.pid}-${Date.now()}`);
+      if (spec.raw_binary && !sha256) throw new Error(`Missing SHA-256 for ${kind} ${arch}`);
+      const archivePath = path.join(staging, '.download');
       await downloadFile(url, archivePath, sha256);
       const optDir = path.join(staging, 'opt');
       const binDir = path.join(staging, 'bin');
       fs.mkdirSync(optDir, { recursive: true });
       fs.mkdirSync(binDir, { recursive: true });
-      // Resolve the download filename the way the binary Dockerfile does:
-      // strip query/hash and take the basename, falling back to the `file=`
-      // query parameter when the path ends in a bare `download` segment
-      // (e.g. Muse Code's lookaside URLs carry the filename there).
-      let downloadName = url.split(/[?#]/, 1)[0];
-      downloadName = downloadName.slice(downloadName.lastIndexOf('/') + 1);
-      if (!downloadName || downloadName === 'download') {
-        const fileParam = /[?&]file=([^&?#]*)/.exec(url);
-        if (fileParam) downloadName = decodeURIComponent(fileParam[1]);
-      }
       const extractedBin = path.join(optDir, spec.path);
-      if (downloadName.endsWith('.zip')) {
-        extractZip(archivePath, optDir);
-      } else if (downloadName.endsWith('.tar.gz') || downloadName.endsWith('.tgz')) {
-        execFileSync('tar', ['-xzf', archivePath, '-C', optDir], { stdio: 'inherit' });
-      } else if (!downloadName.includes('.')) {
-        // Extensionless downloads (e.g. Muse Code) are the binary itself.
+      if (spec.raw_binary) {
         fs.mkdirSync(path.dirname(extractedBin), { recursive: true });
-        fs.copyFileSync(archivePath, extractedBin);
+        fs.renameSync(archivePath, extractedBin);
+      } else if (url.endsWith('.zip')) {
+        extractZip(archivePath, optDir);
+      } else if (url.endsWith('.tar.gz') || url.endsWith('.tgz')) {
+        execFileSync('tar', ['-xzf', archivePath, '-C', optDir], { stdio: 'inherit' });
       } else {
         throw new Error(`Unsupported binary archive format: ${url}`);
       }
-      fs.unlinkSync(archivePath);
+      if (!spec.raw_binary) fs.unlinkSync(archivePath);
       if (!fs.existsSync(extractedBin)) {
         throw new Error(`Archive did not contain expected binary path: ${spec.path}`);
       }
@@ -2260,7 +2262,11 @@ async function main() {
     execFileSync('chmod', ['-R', 'a+rX', staging], { stdio: 'inherit' });
 
     const smokeScript = '/opt/xpressclaw/verify-acp-initialize.mjs';
-    if (fs.existsSync(smokeScript) && Array.isArray(spec.acp_command) && spec.acp_command.length > 0) {
+    const canSmoke = fs.existsSync(smokeScript) && Array.isArray(spec.acp_command) && spec.acp_command.length > 0;
+    if (spec.raw_binary && !canSmoke) {
+      throw new Error(`Installer image cannot smoke-test the ${kind} binary`);
+    }
+    if (canSmoke) {
       const smokeHome = `/tmp/xpressclaw-smoke-${process.pid}-${Date.now()}`;
       fs.mkdirSync(smokeHome, { recursive: true });
       const encoded = Buffer.from(JSON.stringify(spec.acp_command)).toString('base64');
@@ -2268,6 +2274,8 @@ async function main() {
         stdio: 'inherit',
         env: {
           ...process.env,
+          // The installer may be a different runner image (e.g. Codex).
+          ...(kind === 'muse' ? { MUSE_EXPERIMENTAL_ACP: 'on' } : {}),
           HOME: smokeHome,
           PATH: `${path.join(staging, 'bin')}:${process.env.PATH || '/usr/local/bin:/usr/bin:/bin'}`,
         },
@@ -2428,6 +2436,7 @@ mod tests {
         assert!(supports_live_update("codex"));
         assert!(supports_live_update("claude"));
         assert!(supports_live_update("antigravity"));
+        assert!(supports_live_update("muse"));
         assert!(!supports_live_update("custom"));
         assert!(!supports_live_update("deepseek-harness"));
     }
@@ -2471,6 +2480,16 @@ mod tests {
             Some("2.1.290")
         );
         assert_eq!(extract_semver_from_range("no-version"), None);
+    }
+
+    #[test]
+    fn muse_host_mismatch_uses_the_release_version_from_the_cli_banner() {
+        let host = HostCliInfo {
+            version: extract_semver_from_range("Muse Code 1.5.1 (1.5.1-R11278.1)"),
+            ..Default::default()
+        };
+        assert!(compute_host_mismatch("muse", Some("1.5.0"), None, &host).0);
+        assert!(!compute_host_mismatch("muse", Some("1.5.1"), None, &host).0);
     }
 
     #[test]
@@ -2601,11 +2620,96 @@ model = "gpt-6.2-sol"
             .contains("not supported for ACP Registry binary"));
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn muse_live_install_smokes_the_verified_binary_before_activation() {
+        use sha2::{Digest, Sha256};
+        use std::fs;
+
+        // Use the real installer and ACP probe in a temporary volume. The fake
+        // download refuses to start without Muse's registry environment.
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(
+            dir.path().join("verify-acp-initialize.mjs"),
+            include_str!("../../../harnesses/native/common/verify-acp-initialize.mjs"),
+        )
+        .unwrap();
+        let installer = format!(
+            "globalThis.fetch = async () => new Response(process.env.TEST_DOWNLOAD);\n{}",
+            INSTALLER_JS.replace("/opt/xpressclaw/", "./")
+        );
+        let runner = &runner_versions_manifest().runners["muse"];
+        let install = |download: &str, checksum: &str| {
+            let mut args = runner.build_args.clone();
+            for arch in ["AMD64", "ARM64"] {
+                args.insert(format!("AGENT_SHA256_{arch}"), checksum.into());
+            }
+            let spec = build_install_spec("muse", runner, &args, &runner.version).unwrap();
+            let payload = json!({"kind": "muse", "version": runner.version, "spec": spec});
+            std::process::Command::new("node")
+                .current_dir(dir.path())
+                .env_remove("MUSE_EXPERIMENTAL_ACP")
+                .env("TEST_DOWNLOAD", download)
+                .args(["-e", &installer, &payload.to_string()])
+                .output()
+                .unwrap()
+        };
+        let binary = r#"#!/bin/sh
+test "$1" = acp && test "$MUSE_EXPERIMENTAL_ACP" = on || exit 1
+read -r request
+echo '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}'
+"#;
+        let sha = format!("{:x}", Sha256::digest(binary));
+        let installed = install(binary, &sha);
+        assert!(
+            installed.status.success(),
+            "{}",
+            String::from_utf8_lossy(&installed.stderr)
+        );
+        assert!(String::from_utf8_lossy(&installed.stderr).contains("initialize succeeded"));
+        let current = dir.path().join("harnesses/muse/current");
+        let active = fs::read_link(&current).unwrap();
+        assert_eq!(
+            fs::read_to_string(current.join("bin/muse")).unwrap(),
+            binary
+        );
+
+        let broken = "#!/bin/sh\nexit 1\n";
+        let broken_sha = format!("{:x}", Sha256::digest(broken));
+        for (data, digest, expected) in [
+            (binary, "", "Missing SHA-256"),
+            (binary, broken_sha.as_str(), "SHA-256 mismatch"),
+            (
+                broken,
+                broken_sha.as_str(),
+                "ACP initialize smoke test failed",
+            ),
+        ] {
+            let failed = install(data, digest);
+            assert!(!failed.status.success());
+            let stderr = String::from_utf8_lossy(&failed.stderr);
+            assert!(stderr.contains(expected), "{stderr}");
+            assert_eq!(fs::read_link(&current).unwrap(), active);
+        }
+        fs::remove_file(dir.path().join("verify-acp-initialize.mjs")).unwrap();
+        let missing_probe = install(binary, &sha);
+        assert!(!missing_probe.status.success());
+        assert!(String::from_utf8_lossy(&missing_probe.stderr).contains("cannot smoke-test"));
+        assert_eq!(fs::read_link(&current).unwrap(), active);
+        assert_eq!(
+            fs::read_dir(dir.path().join("harnesses/muse/versions"))
+                .unwrap()
+                .count(),
+            1
+        );
+    }
+
     #[test]
     fn installer_image_candidates_prioritize_native_unzip_images_for_zip_harnesses() {
         let zip_spec = HarnessInstallSpec::Binary {
             binary: "junie".into(),
             path: "junie".into(),
+            raw_binary: false,
             archive_amd64: "https://example.invalid/junie-amd64.zip".into(),
             sha256_amd64: String::new(),
             archive_arm64: "https://example.invalid/junie-arm64.zip".into(),
@@ -2617,6 +2721,7 @@ model = "gpt-6.2-sol"
         let tgz_spec = HarnessInstallSpec::Binary {
             binary: "opencode".into(),
             path: "opencode".into(),
+            raw_binary: false,
             archive_amd64: "https://example.invalid/opencode-amd64.tar.gz".into(),
             sha256_amd64: String::new(),
             archive_arm64: "https://example.invalid/opencode-arm64.tar.gz".into(),

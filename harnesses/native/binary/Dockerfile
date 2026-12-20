@@ -6,6 +6,7 @@ ARG TARGETARCH
 ARG AGENT_KIND
 ARG AGENT_BINARY
 ARG AGENT_PATH
+ARG AGENT_FORMAT=archive
 ARG AGENT_ARCHIVE_AMD64
 ARG AGENT_ARCHIVE_ARM64
 ARG AGENT_SHA256_AMD64
@@ -29,18 +30,14 @@ RUN test -n "${AGENT_KIND}" \
          *) echo "unsupported architecture: ${TARGETARCH}" >&2; exit 2 ;; \
        esac \
     && test -n "${archive}" \
+    && if [ "${AGENT_FORMAT}" = raw ]; then test -n "${checksum}"; fi \
     && curl --fail --location --retry 3 --output /tmp/agent-archive "${archive}" \
     && if [ -n "${checksum}" ]; then echo "${checksum}  /tmp/agent-archive" | sha256sum --check -; fi \
-    && download_name="${archive%%\?*}" \
-    && download_name="${download_name%%#*}" \
-    && download_name="${download_name##*/}" \
-    && case "${download_name}" in ''|download) download_name="${archive##*file=}"; download_name="${download_name%%&*}"; download_name="${download_name%%\?*}"; download_name="${download_name%%#*}" ;; esac \
-       && case "${download_name}" in \
-         *.zip) unzip -q /tmp/agent-archive -d /opt/agent ;; \
-         *.tar.gz|*.tgz) tar -xzf /tmp/agent-archive -C /opt/agent ;; \
-         *.*) echo "unsupported agent archive: ${archive}" >&2; exit 2 ;; \
-         # Extensionless downloads (e.g. Muse Code) are the binary itself.
-         *) install -m 0755 /tmp/agent-archive "/opt/agent/${AGENT_PATH}" ;; \
+    && case "${AGENT_FORMAT}:${archive}" in \
+         raw:*) install -D -m 0755 /tmp/agent-archive "/opt/agent/${AGENT_PATH}" ;; \
+         archive:*.zip) unzip -q /tmp/agent-archive -d /opt/agent ;; \
+         archive:*.tar.gz|archive:*.tgz) tar -xzf /tmp/agent-archive -C /opt/agent ;; \
+         *) echo "unsupported agent archive: ${archive}" >&2; exit 2 ;; \
        esac \
     && rm /tmp/agent-archive \
     && test -f "/opt/agent/${AGENT_PATH}" \
@@ -60,12 +57,11 @@ RUN /opt/xpressclaw/libexec/gh --version \
 
 USER node
 ARG ACP_SMOKE_COMMAND_B64
-# Only Muse Code reads MUSE_EXPERIMENTAL_ACP; its ACP server requires it.
 ENV HOME=/home/node \
     CI=1 \
-    NO_COLOR=1 \
-    MUSE_EXPERIMENTAL_ACP=on
-RUN node /opt/xpressclaw/verify-acp-initialize.mjs "${ACP_SMOKE_COMMAND_B64}"
+    NO_COLOR=1
+RUN if [ "${AGENT_KIND}" = muse ]; then export MUSE_EXPERIMENTAL_ACP=on; fi \
+    && node /opt/xpressclaw/verify-acp-initialize.mjs "${ACP_SMOKE_COMMAND_B64}"
 RUN if [ "${AGENT_KIND}" = "antigravity" ]; then node /opt/xpressclaw/verify-antigravity.mjs; fi
 WORKDIR /workspace
 ENTRYPOINT []

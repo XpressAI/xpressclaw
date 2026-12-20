@@ -507,6 +507,12 @@ pub fn infer_agent_kind_from_backend(value: &str) -> Option<&'static str> {
         ACP_AGENTS
             .iter()
             .find(|agent| {
+                // A legacy label like "museum" must not grant access to Muse credentials.
+                if agent.kind == "muse" {
+                    return normalized
+                        .split(|c: char| !c.is_ascii_alphanumeric())
+                        .any(|word| word == "muse");
+                }
                 (agent.kind.len() >= 4 && normalized.contains(agent.kind))
                     || (agent.kind == "github-copilot" && normalized.contains("copilot"))
             })
@@ -760,11 +766,19 @@ mod tests {
         assert_eq!(muse.host_executables, ["muse"]);
         assert_eq!(muse.login_command, "muse login");
         assert_eq!(muse.install_url, "https://dev.meta.ai/docs/muse-code");
-        assert_eq!(muse.auth_mounts, MUSE_AUTH);
-        assert!(muse.auth_mounts.iter().all(|mount| !mount.read_only));
+        assert_eq!(
+            muse.auth_mounts,
+            [AcpAuthMount {
+                source: ".config/muse",
+                target: "/home/node/.config/muse",
+                read_only: false,
+            }]
+        );
         assert_eq!(canonical_agent_kind("muse"), Some("muse"));
         assert_eq!(canonical_agent_kind("muse-code"), Some("muse"));
         assert_eq!(canonical_agent_kind("my-muse-runner"), None);
+        assert_eq!(infer_agent_kind_from_backend("museum"), None);
+        assert_eq!(infer_agent_kind_from_backend("amuse"), None);
         assert_eq!(
             infer_agent_kind_from_backend("legacy-muse-runner"),
             Some("muse")

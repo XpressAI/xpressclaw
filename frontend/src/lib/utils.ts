@@ -68,7 +68,7 @@ export function harnessMark(backend: string): string {
 	if (normalized.includes('kilo')) return 'KI';
 	if (normalized.includes('kimi')) return 'K';
 	if (normalized.includes('mistral')) return 'M';
-	if (normalized.includes('muse')) return 'MU';
+	if (isMuseBackend(normalized)) return 'MU';
 	if (normalized.includes('qwen')) return 'Q';
 	if (normalized === 'pi' || normalized.includes('pi-acp')) return 'π';
 	if (normalized.includes('custom')) return '+';
@@ -87,6 +87,10 @@ export function canonicalHarnessKind(backend: string): string {
 	return normalized;
 }
 
+function isMuseBackend(normalized: string): boolean {
+	return /(^|[^a-z0-9])muse($|[^a-z0-9])/.test(normalized);
+}
+
 /** Infer a built-in kind from a legacy backend label, where fuzzy matching is intentional. */
 export function inferHarnessKindFromBackend(backend: string): string {
 	const normalized = canonicalHarnessKind(backend);
@@ -96,6 +100,7 @@ export function inferHarnessKindFromBackend(backend: string): string {
 	if (normalized.includes('jouzu')) return 'jouzu';
 	if (normalized.includes('codex')) return 'codex';
 	if (normalized.includes('copilot')) return 'github-copilot';
+	if (isMuseBackend(normalized)) return 'muse';
 	return normalized;
 }
 
@@ -123,7 +128,6 @@ export function harnessName(backend: string): string {
 		kilo: 'Kilo Code',
 		'mistral-vibe': 'Mistral Vibe',
 		muse: 'Muse Code',
-		'muse-code': 'Muse Code',
 		custom: 'Custom ACP',
 	};
 	if (names[normalized]) return names[normalized];

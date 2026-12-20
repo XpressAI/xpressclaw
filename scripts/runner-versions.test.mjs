@@ -94,6 +94,17 @@ test('convenience native builds retain usable ACP smoke defaults', async () => {
   assert.doesNotMatch(dockerBake, /target "native-deepseek-harness(?:-docker)?"/);
 });
 
+test('only Muse opts into raw binaries and both downloads require a digest', async () => {
+  const input = await manifest();
+  const runners = runnerMatrix(input).filter(({ build_args }) => /^AGENT_FORMAT=raw$/m.test(build_args));
+  assert.deepEqual(runners.map(({ id }) => id), ['muse']);
+  for (const arch of ['AMD64', 'ARM64']) {
+    const invalid = structuredClone(input);
+    invalid.runners.muse.build_args[`AGENT_SHA256_${arch}`] = '';
+    assert.throws(() => validateRunnerVersions(invalid), /required for raw binaries/);
+  }
+});
+
 test('Pi and Jouzu image startup exercise their production MCP wrappers', async () => {
   const dockerfile = await readFile(new URL('npm/Dockerfile', nativeHarnessUrl), 'utf8');
   assert.match(dockerfile, /if \[ "\$\{AGENT_KIND\}" = "pi" \]; then/);
@@ -159,14 +170,17 @@ test('updates tracked registry and npm sources while leaving a pinned runner unc
       }
       if (source.target === 'binary') {
         const path = runner.build_args.AGENT_PATH;
+        const archive = (arch) => source.id === 'muse-code'
+          ? `https://example.test/download/?version=9.9.9&file=muse-${arch}-linux`
+          : `https://example.test/${source.id}-${arch}.tgz`;
         agent.distribution.binary = {
           'linux-x86_64': {
-            archive: `https://example.test/${source.id}-amd64.tgz`,
+            archive: archive('amd64'),
             cmd: `./${path}`,
             sha256: 'a'.repeat(64),
           },
           'linux-aarch64': {
-            archive: `https://example.test/${source.id}-arm64.tgz`,
+            archive: archive('arm64'),
             cmd: `./${path}`,
             sha256: 'b'.repeat(64),
           },
@@ -200,6 +214,12 @@ test('updates tracked registry and npm sources while leaving a pinned runner unc
     'https://example.test/cursor-amd64.tgz',
   );
   assert.equal(updated.runners.cursor.build_args.AGENT_SHA256_ARM64, 'b'.repeat(64));
+  assert.equal(updated.runners.muse.build_args.AGENT_FORMAT, 'raw');
+  assert.equal(
+    updated.runners.muse.build_args.AGENT_ARCHIVE_ARM64,
+    'https://example.test/download/?version=9.9.9&file=muse-arm64-linux',
+  );
+  assert.equal(updated.runners.muse.build_args.AGENT_SHA256_AMD64, 'a'.repeat(64));
   assert.equal(updated.runners.antigravity.version, '1.6.0');
   assert.equal(updated.runners.antigravity.build_args.AGENT_SHA256_ARM64, 'b'.repeat(64));
   assert.match(updated.runners.antigravity.build_args.AGENT_ARCHIVE_AMD64, /\/1\.6\.0\/agy_cli_linux_x64.tar.gz$/);
