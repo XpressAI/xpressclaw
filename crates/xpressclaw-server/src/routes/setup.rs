@@ -21,7 +21,7 @@ use xpressclaw_core::config::{
     ContainerEngineAccess, McpServerConfig, NativeRunnerConfig,
 };
 use xpressclaw_core::docker::manager::ContainerSpec;
-use xpressclaw_core::external_tools::path_for_external_tool;
+use xpressclaw_core::external_tools::{find_first_host_executable, path_for_external_tool};
 use xpressclaw_core::llm::anthropic::AnthropicProvider;
 use xpressclaw_core::llm::local::detect_ollama;
 use xpressclaw_core::llm::openai::OpenAiProvider;
@@ -244,7 +244,7 @@ async fn agent_catalog() -> Json<Value> {
         .iter()
         .enumerate()
         .map(|(index, agent)| {
-            let executable = find_first_executable(agent.host_executables);
+            let executable = find_first_host_executable(agent.host_executables);
             let installed = executable.is_some();
             let configured = subscription_auth_available(agent.kind);
             let status = if installed && configured {
@@ -285,107 +285,6 @@ async fn agent_catalog() -> Json<Value> {
             .map(|(_, _, _, agent)| agent)
             .collect::<Vec<_>>()
     }))
-}
-
-fn find_first_executable(names: &[&str]) -> Option<PathBuf> {
-    names.iter().find_map(|name| find_executable(name))
-}
-
-fn find_executable(name: &str) -> Option<PathBuf> {
-    let direct = PathBuf::from(name);
-    if direct.components().count() > 1 && executable_file(&direct) {
-        return Some(direct);
-    }
-    for directory in executable_search_directories() {
-        let candidate = directory.join(name);
-        if executable_file(&candidate) {
-            return Some(candidate);
-        }
-        #[cfg(windows)]
-        {
-            let extensions = std::env::var_os("PATHEXT")
-                .map(|value| value.to_string_lossy().into_owned())
-                .unwrap_or_else(|| ".COM;.EXE;.BAT;.CMD".to_string());
-            for extension in extensions
-                .split(';')
-                .filter(|extension| !extension.is_empty())
-            {
-                let candidate = directory.join(format!("{name}{extension}"));
-                if executable_file(&candidate) {
-                    return Some(candidate);
-                }
-            }
-        }
-    }
-    None
-}
-
-fn executable_search_directories() -> Vec<PathBuf> {
-    let mut directories = std::env::var_os("PATH")
-        .map(|path| std::env::split_paths(&path).collect::<Vec<_>>())
-        .unwrap_or_default();
-    let home = std::env::var_os("HOME")
-        .or_else(|| std::env::var_os("USERPROFILE"))
-        .map(PathBuf::from);
-    if let Some(home) = home.as_ref() {
-        directories.extend(
-            [
-                ".local/bin",
-                "bin",
-                ".npm-global/bin",
-                ".bun/bin",
-                ".cargo/bin",
-                ".volta/bin",
-                ".local/share/pnpm",
-            ]
-            .map(|path| home.join(path)),
-        );
-        let nvm_versions = home.join(".nvm/versions/node");
-        if let Ok(versions) = std::fs::read_dir(nvm_versions) {
-            directories.extend(
-                versions
-                    .filter_map(|version| version.ok())
-                    .map(|version| version.path().join("bin"))
-                    .filter(|path| path.is_dir()),
-            );
-        }
-    }
-    #[cfg(unix)]
-    directories.extend([
-        PathBuf::from("/usr/local/bin"),
-        PathBuf::from("/opt/homebrew/bin"),
-        PathBuf::from("/snap/bin"),
-    ]);
-    #[cfg(windows)]
-    {
-        if let Some(app_data) = std::env::var_os("APPDATA") {
-            directories.push(PathBuf::from(app_data).join("npm"));
-        }
-        if let Some(local_app_data) = std::env::var_os("LOCALAPPDATA") {
-            directories.push(PathBuf::from(local_app_data).join("Programs"));
-        }
-    }
-    let mut seen = std::collections::HashSet::new();
-    directories.retain(|path| seen.insert(path.clone()));
-    directories
-}
-
-fn executable_file(path: &FsPath) -> bool {
-    let Ok(metadata) = path.metadata() else {
-        return false;
-    };
-    if !metadata.is_file() {
-        return false;
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        metadata.permissions().mode() & 0o111 != 0
-    }
-    #[cfg(not(unix))]
-    {
-        true
-    }
 }
 
 #[derive(Debug, Deserialize)]
