@@ -173,7 +173,8 @@
 	let installedHarnesses = $derived(agentCatalog.filter((agent) => agent.installed));
 
 	function normalizeDir(path: string | null | undefined): string {
-		return (path ?? '').replace(/[\\/]+$/, '');
+		const trimmed = (path ?? '').replace(/\\/g, '/').replace(/\/+$/, '');
+		return /^[A-Za-z]:(?:\/|$)/.test(trimmed) ? trimmed.toLowerCase() : trimmed;
 	}
 
 	function looksLikeProjectDirectory(

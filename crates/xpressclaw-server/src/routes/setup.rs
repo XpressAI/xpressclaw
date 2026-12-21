@@ -26,7 +26,7 @@ use xpressclaw_core::llm::anthropic::AnthropicProvider;
 use xpressclaw_core::llm::local::detect_ollama;
 use xpressclaw_core::llm::openai::OpenAiProvider;
 use xpressclaw_core::llm::router::LlmRouter;
-use xpressclaw_core::projects::{CreateProject, ProjectManager};
+use xpressclaw_core::projects::{CreateProject, ProjectManager, UpdateProject};
 use xpressclaw_core::proxy::AgentProxyMode;
 use xpressclaw_core::system;
 use xpressclaw_core::workers::native::{
@@ -229,6 +229,10 @@ async fn start_docker() -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     Ok(Json(json!({ "started": true })))
 }
 
+fn display_api_path(path: &FsPath) -> String {
+    path_for_external_tool(path).display().to_string()
+}
+
 /// Detect system hardware (RAM, CPU, GPU).
 async fn system_info() -> Json<Value> {
     let info = system::detect();
@@ -237,11 +241,11 @@ async fn system_info() -> Json<Value> {
     let home = std::env::var_os("HOME")
         .or_else(|| std::env::var_os("USERPROFILE"))
         .map(PathBuf::from);
-    value["working_directory"] = json!(cwd.as_ref().map(|path| path.display().to_string()));
-    value["home_directory"] = json!(home.as_ref().map(|path| path.display().to_string()));
+    value["working_directory"] = json!(cwd.as_deref().map(display_api_path));
+    value["home_directory"] = json!(home.as_deref().map(display_api_path));
     let ssh_agent_socket = host_ssh_agent_socket();
     value["ssh_agent_available"] = json!(ssh_agent_socket.is_some());
-    value["ssh_agent_socket"] = json!(ssh_agent_socket.map(|path| path.display().to_string()));
+    value["ssh_agent_socket"] = json!(ssh_agent_socket.as_deref().map(display_api_path));
     Json(value)
 }
 
@@ -282,7 +286,7 @@ async fn agent_catalog() -> Json<Value> {
                     "installed": installed,
                     "configured": configured,
                     "status": status,
-                    "executable": executable.map(|path| path.display().to_string()),
+                    "executable": executable.as_deref().map(display_api_path),
                 }),
             )
         })
@@ -1047,43 +1051,69 @@ async fn complete_setup(
     let existing_agents = registry.list().unwrap_or_default();
     let new_agent_names: std::collections::HashSet<&str> =
         config.agents.iter().map(|a| a.name.as_str()).collect();
-    for existing in &existing_agents {
+    let mut existing_by_name = std::collections::HashMap::new();
+    for existing in existing_agents {
         if !new_agent_names.contains(existing.name.as_str()) {
             info!(name = existing.name, "removing agent not in new config");
             let _ = registry.delete(&existing.id);
             let _ = sessions.delete(&existing.id);
+        } else {
+            existing_by_name.insert(existing.name.clone(), existing);
         }
     }
 
     // If the caller supplied an explicit Project title (the streamlined
-    // onboarding flow), create that human-named Project first and attach all
-    // starter Agents directly to it instead of minting slug-named Projects.
+    // onboarding flow), reuse an existing starter Project on retry or create a
+    // human-named Project and attach newly created starter Agents directly to
+    // it instead of minting slug-named Projects.
     let explicit_project_title = req
         .project_title
         .as_deref()
         .map(str::trim)
         .filter(|name| !name.is_empty());
-    let created_project = if let Some(project_name) = explicit_project_title {
-        let description = req
-            .project_description
-            .as_deref()
-            .map(str::trim)
-            .filter(|desc| !desc.is_empty())
-            .map(str::to_owned);
-        Some(
-            projects
-                .create(&CreateProject {
-                    name: project_name.to_string(),
-                    description,
-                    icon: None,
-                })
-                .map_err(internal_error)?,
-        )
+    let explicit_project_description = req
+        .project_description
+        .as_deref()
+        .map(str::trim)
+        .filter(|desc| !desc.is_empty())
+        .map(str::to_owned);
+    let reused_project_id = config.agents.iter().find_map(|agent_config| {
+        existing_by_name
+            .get(&agent_config.name)
+            .and_then(|record| record.project_id.as_deref())
+            .filter(|project_id| projects.get(project_id).is_ok())
+            .map(str::to_owned)
+    });
+    let target_project = if let Some(project_name) = explicit_project_title {
+        if let Some(project_id) = reused_project_id {
+            Some(
+                projects
+                    .update(
+                        &project_id,
+                        &UpdateProject {
+                            name: Some(project_name.to_string()),
+                            description: explicit_project_description,
+                            icon: None,
+                        },
+                    )
+                    .map_err(internal_error)?,
+            )
+        } else {
+            Some(
+                projects
+                    .create(&CreateProject {
+                        name: project_name.to_string(),
+                        description: explicit_project_description,
+                        icon: None,
+                    })
+                    .map_err(internal_error)?,
+            )
+        }
     } else {
         None
     };
 
-    let mut primary_project_id = created_project.as_ref().map(|project| project.id.clone());
+    let mut primary_project_id = target_project.as_ref().map(|project| project.id.clone());
     for (index, agent_config) in config.agents.iter().enumerate() {
         let per_agent_title = req
             .agents
@@ -1091,45 +1121,61 @@ async fn complete_setup(
             .and_then(|item| item.project_title.as_deref())
             .map(str::trim)
             .filter(|name| !name.is_empty());
-        let record_result = if let Some(project) = created_project.as_ref() {
-            registry.create_in_project(&agent_config.name, &agent_config.backend, &project.id)
+        let record = if let Some(existing) = existing_by_name.get(&agent_config.name) {
+            if let Some(project_id) = existing.project_id.as_deref() {
+                if explicit_project_title.is_none() {
+                    if let Some(project_name) = per_agent_title {
+                        let _ = projects.update(
+                            project_id,
+                            &UpdateProject {
+                                name: Some(project_name.to_string()),
+                                description: None,
+                                icon: None,
+                            },
+                        );
+                    }
+                }
+                existing.clone()
+            } else {
+                registry
+                    .ensure(&agent_config.name, &agent_config.backend)
+                    .map_err(internal_error)?
+            }
+        } else if let Some(project) = target_project.as_ref() {
+            registry
+                .create_in_project(&agent_config.name, &agent_config.backend, &project.id)
+                .map_err(internal_error)?
         } else if let Some(project_name) = per_agent_title {
-            projects
+            let project = projects
                 .create(&CreateProject {
                     name: project_name.to_string(),
                     description: None,
                     icon: None,
                 })
-                .and_then(|project| {
-                    if primary_project_id.is_none() {
-                        primary_project_id = Some(project.id.clone());
-                    }
-                    registry.create_in_project(
-                        &agent_config.name,
-                        &agent_config.backend,
-                        &project.id,
-                    )
-                })
-        } else {
-            registry.ensure(&agent_config.name, &agent_config.backend)
-        };
-        match record_result {
-            Ok(record) => {
-                if primary_project_id.is_none() {
-                    primary_project_id = record.project_id.clone();
-                }
-                let title = agent_config.context_label();
-                if let Err(error) = sessions.ensure(&record.id, Some(&title)) {
-                    warn!(name = record.name, error = %error, "failed to sync session");
-                } else {
-                    info!(
-                        name = record.name,
-                        backend = record.backend,
-                        "synced ACP project"
-                    );
-                }
+                .map_err(internal_error)?;
+            if primary_project_id.is_none() {
+                primary_project_id = Some(project.id.clone());
             }
-            Err(e) => warn!(name = agent_config.name, error = %e, "failed to sync agent"),
+            registry
+                .create_in_project(&agent_config.name, &agent_config.backend, &project.id)
+                .map_err(internal_error)?
+        } else {
+            registry
+                .ensure(&agent_config.name, &agent_config.backend)
+                .map_err(internal_error)?
+        };
+        if primary_project_id.is_none() {
+            primary_project_id = record.project_id.clone();
+        }
+        let title = agent_config.context_label();
+        if let Err(error) = sessions.ensure(&record.id, Some(&title)) {
+            warn!(name = record.name, error = %error, "failed to sync session");
+        } else {
+            info!(
+                name = record.name,
+                backend = record.backend,
+                "synced ACP project"
+            );
         }
     }
 
@@ -3934,5 +3980,93 @@ mod tests {
         let body = body_json(resp.into_body()).await;
         assert!(body["error"].as_str().unwrap().contains("host-codex"));
         assert!(!state.config().proxy.enabled);
+    }
+
+    #[test]
+    fn display_api_path_normalizes_windows_verbatim_drive_and_unc_paths() {
+        assert_eq!(
+            display_api_path(FsPath::new(r"\\?\C:\Users\Alice")),
+            r"C:\Users\Alice"
+        );
+        assert_eq!(
+            display_api_path(FsPath::new(r"\\?\UNC\server\share\home")),
+            r"\\server\share\home"
+        );
+        assert_eq!(
+            display_api_path(FsPath::new("/Users/alice")),
+            "/Users/alice"
+        );
+    }
+
+    #[tokio::test]
+    async fn complete_setup_retry_reuses_starter_project_and_agent() {
+        let root = tempfile::tempdir().unwrap();
+        let config_path = root.path().join("xpressclaw.yaml");
+        let db = Arc::new(Database::open_memory().unwrap());
+        let state = AppState::new(
+            Arc::new(Config::default()),
+            db.clone(),
+            None,
+            config_path.clone(),
+            false,
+        );
+        let app = Router::new().nest("/setup", routes()).with_state(state);
+
+        let first = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/setup/complete")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "project_title": "iOS Client",
+                            "agents": [{
+                                "runner_kind": "opencode",
+                                "project_name": "OpenCode",
+                                "runner_workspace": "/tmp/ios-client"
+                            }]
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(first.status(), StatusCode::OK);
+        let first_body = body_json(first.into_body()).await;
+        let first_project_id = first_body["project_id"].as_str().unwrap().to_string();
+
+        let retry = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/setup/complete")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "project_title": "iOS Client v2",
+                            "agents": [{
+                                "runner_kind": "opencode",
+                                "project_name": "OpenCode",
+                                "runner_workspace": "/tmp/ios-client"
+                            }]
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(retry.status(), StatusCode::OK);
+        let retry_body = body_json(retry.into_body()).await;
+        assert_eq!(retry_body["project_id"], first_project_id);
+
+        let projects = ProjectManager::new(db).list().unwrap();
+        assert_eq!(projects.len(), 1);
+        assert_eq!(projects[0].id, first_project_id);
+        assert_eq!(projects[0].name, "iOS Client v2");
+        assert_eq!(projects[0].agent_ids, vec!["opencode"]);
     }
 }
