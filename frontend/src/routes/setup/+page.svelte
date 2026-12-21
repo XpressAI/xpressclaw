@@ -142,6 +142,8 @@
 	let skipping = $state(false);
 	let saveError = $state('');
 
+	let activeProxyEnabled = $derived(isAddSession ? loadedProxyEnabled : defaultProxyEnabled);
+
 	let effectiveDefaultAccess = $derived<AgentAccessDefaults>(
 		isAddSession
 			? loadedDefaults
@@ -283,6 +285,9 @@
 	}
 
 	$effect(() => {
+		if (activeProxyEnabled && containerEngine === 'host' && agentProxyMode === 'inherit') {
+			agentProxyMode = 'direct';
+		}
 		// Keep the access-level pill synchronized when HostSshAccess toggles bind:enabled.
 		void sshAgentForwarding;
 		syncAgentAccessAfterManualToggle();
@@ -1432,9 +1437,12 @@
 							onchange={syncAgentAccessAfterManualToggle}
 							class="w-full rounded-md border border-input bg-background px-3 py-2 text-xs focus:outline-none focus:ring-2 focus:ring-ring"
 						>
-							<option value="inherit">Use instance proxy setting</option>
+							<option value="inherit" disabled={activeProxyEnabled && containerEngine === 'host'}>Use instance proxy setting</option>
 							<option value="direct">Connect directly (bypass managed proxy)</option>
 						</select>
+						{#if activeProxyEnabled && containerEngine === 'host'}
+							<p class="mt-1 text-xs text-muted-foreground">Host Docker/Podman access requires direct networking while the managed proxy is enabled.</p>
+						{/if}
 					</div>
 
 					<div>

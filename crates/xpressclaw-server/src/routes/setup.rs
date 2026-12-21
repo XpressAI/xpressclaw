@@ -923,6 +923,23 @@ fn validate_runner(runner: &NativeRunnerConfig) -> Result<(), String> {
     Ok(())
 }
 
+fn validate_runner_for_proxy(
+    runner: &NativeRunnerConfig,
+    proxy_enabled: bool,
+) -> Result<(), String> {
+    validate_runner(runner)?;
+    if proxy_enabled
+        && runner.container_engine == ContainerEngineAccess::Host
+        && runner.proxy == AgentProxyMode::Inherit
+    {
+        return Err(
+            "host container-engine access requires this Agent's networking to be set to Connect directly, or host-engine access to be disabled"
+                .to_string(),
+        );
+    }
+    Ok(())
+}
+
 fn managed_workspace_requested(setup: &AgentSetup) -> bool {
     setup.workspace_mode.as_deref() == Some("managed")
         || (setup.workspace_mode.as_deref() != Some("existing")
@@ -1016,7 +1033,7 @@ async fn complete_setup(
         let session_id = unique_session_id(&context, &runner.kind, &id_refs);
         assign_managed_workspace(session, &mut runner, &session_id, &managed_root)
             .map_err(managed_workspace_error)?;
-        validate_runner(&runner).map_err(bad_request)?;
+        validate_runner_for_proxy(&runner, config.proxy.enabled).map_err(bad_request)?;
         used_ids.push(session_id.clone());
         agents.push(AgentConfig {
             name: session_id,
@@ -1217,7 +1234,7 @@ async fn add_session(
         &old_config.system.agent_defaults,
         old_config.proxy.enabled,
     );
-    validate_runner(&runner).map_err(bad_request)?;
+    validate_runner_for_proxy(&runner, old_config.proxy.enabled).map_err(bad_request)?;
     let title = runner_context(&runner);
     let session_id = unique_session_id(&title, &runner.kind, &existing_ids);
     assign_managed_workspace(&req, &mut runner, &session_id, &old_config.system.data_dir)
@@ -4068,5 +4085,69 @@ mod tests {
         assert_eq!(projects[0].id, first_project_id);
         assert_eq!(projects[0].name, "iOS Client v2");
         assert_eq!(projects[0].agent_ids, vec!["opencode"]);
+    }
+
+    #[tokio::test]
+    async fn setup_endpoints_reject_explicit_inherit_proxy_with_host_engine() {
+        let root = tempfile::tempdir().unwrap();
+        let config_path = root.path().join("xpressclaw.yaml");
+        let mut config = Config::default();
+        config.proxy.enabled = true;
+        let state = AppState::new(
+            Arc::new(config),
+            Arc::new(Database::open_memory().unwrap()),
+            None,
+            config_path,
+            false,
+        );
+        let app = Router::new().nest("/setup", routes()).with_state(state);
+
+        let complete_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/setup/complete")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "proxy_enabled": true,
+                            "agents": [{
+                                "runner_kind": "opencode",
+                                "project_name": "OpenCode",
+                                "runner_workspace": "/tmp/conflict",
+                                "runner_container_engine": "host",
+                                "runner_proxy": "inherit"
+                            }]
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(complete_resp.status(), StatusCode::BAD_REQUEST);
+
+        let add_resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/setup/add-session")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "runner_kind": "opencode",
+                            "project_name": "OpenCode",
+                            "runner_workspace": "/tmp/conflict",
+                            "runner_container_engine": "host",
+                            "runner_proxy": "inherit"
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(add_resp.status(), StatusCode::BAD_REQUEST);
     }
 }
