@@ -350,7 +350,7 @@ pub const ACP_AGENTS: &[AcpAgentDefinition] = &[
         "O",
         "The open source OpenCode agent's built-in ACP server.",
         &["opencode", "acp"],
-        &["opencode"],
+        &["opencode", "opencode2"],
         "opencode auth login",
         "https://opencode.ai/docs/",
         OPENCODE_AUTH
@@ -755,6 +755,14 @@ mod tests {
             Some(dsh.local_minimal_image)
         );
         assert!(is_host_runner_image(dsh.local_host_image));
+    }
+
+    #[test]
+    fn opencode_catalog_recognizes_v1_and_v2_executables() {
+        let opencode = agent_definition("opencode").unwrap();
+        assert_eq!(opencode.command, ["opencode", "acp"]);
+        assert_eq!(opencode.host_executables, ["opencode", "opencode2"]);
+        assert_eq!(opencode.auth_mounts, OPENCODE_AUTH);
     }
 
     #[test]

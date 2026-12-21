@@ -1917,8 +1917,7 @@ fn find_in_dir(
 }
 
 fn find_on_path(executable: &str) -> Option<PathBuf> {
-    let path_var = std::env::var_os("PATH")?;
-    for dir in std::env::split_paths(&path_var) {
+    for dir in crate::external_tools::host_executable_search_directories() {
         if let Some(found) = find_in_dir(&dir, executable, cfg!(windows)) {
             return Some(found);
         }
