@@ -432,7 +432,12 @@ async fn build_state(
         }
     }
 
-    let setup_complete = !config.agents.is_empty();
+    let has_projects = xpressclaw_core::projects::ProjectManager::new(db.clone())
+        .list()
+        .map(|projects| !projects.is_empty())
+        .unwrap_or(false);
+    let setup_complete =
+        config.system.onboarding_completed || !config.agents.is_empty() || has_projects;
 
     // Build LLM router
     let config = Arc::new(config);

@@ -17,8 +17,8 @@ use xpressclaw_core::acp::{
 };
 use xpressclaw_core::agents::registry::AgentRegistry;
 use xpressclaw_core::config::{
-    context_label, default_native_runner_image, unique_session_id, AgentConfig, Config,
-    ContainerEngineAccess, McpServerConfig, NativeRunnerConfig,
+    context_label, default_native_runner_image, unique_session_id, AgentAccessDefaults,
+    AgentConfig, Config, ContainerEngineAccess, McpServerConfig, NativeRunnerConfig,
 };
 use xpressclaw_core::docker::manager::ContainerSpec;
 use xpressclaw_core::external_tools::{find_first_host_executable, path_for_external_tool};
@@ -26,6 +26,8 @@ use xpressclaw_core::llm::anthropic::AnthropicProvider;
 use xpressclaw_core::llm::local::detect_ollama;
 use xpressclaw_core::llm::openai::OpenAiProvider;
 use xpressclaw_core::llm::router::LlmRouter;
+use xpressclaw_core::projects::{CreateProject, ProjectManager, UpdateProject};
+use xpressclaw_core::proxy::AgentProxyMode;
 use xpressclaw_core::system;
 use xpressclaw_core::workers::native::{
     host_ssh_agent_socket, local_runner_image_alias, resolve_runner_kind, resolved_runner_image,
@@ -46,6 +48,7 @@ pub fn routes() -> Router<AppState> {
         .route("/check-ollama", get(check_ollama))
         .route("/recommend-model", get(recommend_model))
         .route("/validate-key", post(validate_key))
+        .route("/defaults", get(get_defaults).put(put_defaults))
         .route("/complete", post(complete_setup))
         .route("/add-session", post(add_session))
         .route("/config", get(get_config))
@@ -137,11 +140,16 @@ async fn get_config(State(state): State<AppState>) -> Json<Value> {
             agent
         }).collect::<Vec<_>>(),
         "system": {
+            "onboarding_completed": config.system.onboarding_completed,
+            "agent_defaults": config.system.agent_defaults,
             "budget": {
                 "daily": config.system.budget.daily,
                 "monthly": config.system.budget.monthly,
                 "on_exceeded": config.system.budget.on_exceeded,
             },
+        },
+        "proxy": {
+            "enabled": config.proxy.enabled,
         },
         "instance": {
             "config_path": state.config_path.display().to_string(),
@@ -221,16 +229,23 @@ async fn start_docker() -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     Ok(Json(json!({ "started": true })))
 }
 
+fn display_api_path(path: &FsPath) -> String {
+    path_for_external_tool(path).display().to_string()
+}
+
 /// Detect system hardware (RAM, CPU, GPU).
 async fn system_info() -> Json<Value> {
     let info = system::detect();
     let mut value = json!(info);
-    value["working_directory"] = json!(std::env::current_dir()
-        .ok()
-        .map(|path| path.display().to_string()));
+    let cwd = std::env::current_dir().ok();
+    let home = std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(PathBuf::from);
+    value["working_directory"] = json!(cwd.as_deref().map(display_api_path));
+    value["home_directory"] = json!(home.as_deref().map(display_api_path));
     let ssh_agent_socket = host_ssh_agent_socket();
     value["ssh_agent_available"] = json!(ssh_agent_socket.is_some());
-    value["ssh_agent_socket"] = json!(ssh_agent_socket.map(|path| path.display().to_string()));
+    value["ssh_agent_socket"] = json!(ssh_agent_socket.as_deref().map(display_api_path));
     Json(value)
 }
 
@@ -271,7 +286,7 @@ async fn agent_catalog() -> Json<Value> {
                     "installed": installed,
                     "configured": configured,
                     "status": status,
-                    "executable": executable.map(|path| path.display().to_string()),
+                    "executable": executable.as_deref().map(display_api_path),
                 }),
             )
         })
@@ -673,6 +688,66 @@ async fn fetch_provider_models(
     }
 }
 
+/// Return the instance's default access settings for new Agents.
+async fn get_defaults(State(state): State<AppState>) -> Json<Value> {
+    let config = state.config();
+    Json(json!({
+        "agent_defaults": config.system.agent_defaults,
+        "proxy_enabled": config.proxy.enabled,
+    }))
+}
+
+#[derive(Deserialize)]
+struct UpdateDefaultsRequest {
+    agent_defaults: AgentAccessDefaults,
+    #[serde(default)]
+    proxy_enabled: Option<bool>,
+}
+
+/// Update the instance's default access settings for new Agents.
+async fn put_defaults(
+    State(state): State<AppState>,
+    Json(req): Json<UpdateDefaultsRequest>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let _config_guard = state.config_write_lock.lock().await;
+    let current = state.config();
+    let mut next = (*current).clone();
+    next.system.agent_defaults = req.agent_defaults;
+    if let Some(proxy_enabled) = req.proxy_enabled {
+        next.proxy.enabled = proxy_enabled;
+    }
+    if next.proxy.enabled && !current.proxy.enabled {
+        let conflicts = current
+            .agents
+            .iter()
+            .filter(|agent| {
+                next.proxy.applies_to(agent.runner.proxy)
+                    && agent.runner.container_engine == ContainerEngineAccess::Host
+            })
+            .map(|agent| agent.name.as_str())
+            .collect::<Vec<_>>();
+        if !conflicts.is_empty() {
+            return Err(bad_request(format!(
+                "Set these Agents to Connect directly or disable their host container-engine access before enabling the proxy: {}",
+                conflicts.join(", ")
+            )));
+        }
+    }
+    if next.proxy.enabled
+        && next.system.agent_defaults.container_engine == ContainerEngineAccess::Host
+        && next.system.agent_defaults.proxy == AgentProxyMode::Inherit
+    {
+        next.system.agent_defaults.proxy = AgentProxyMode::Direct;
+    }
+    next.save(&state.config_path).map_err(internal_error)?;
+    let response = json!({
+        "agent_defaults": next.system.agent_defaults,
+        "proxy_enabled": next.proxy.enabled,
+    });
+    state.apply_config(Arc::new(next), state.llm_router());
+    Ok(Json(response))
+}
+
 #[derive(Deserialize)]
 struct CompleteSetupRequest {
     #[serde(default)]
@@ -682,6 +757,18 @@ struct CompleteSetupRequest {
     /// Isolation mode. ACP workers currently require "docker".
     #[serde(default = "default_isolation")]
     isolation: String,
+    /// Optional human-readable name for the first Project created during setup.
+    #[serde(default)]
+    project_title: Option<String>,
+    /// Optional description for the first Project created during setup.
+    #[serde(default)]
+    project_description: Option<String>,
+    /// Optional default access settings for newly created Agents on this instance.
+    #[serde(default)]
+    agent_defaults: Option<AgentAccessDefaults>,
+    /// Optional instance-level managed proxy toggle selected during setup.
+    #[serde(default)]
+    proxy_enabled: Option<bool>,
 }
 
 fn default_isolation() -> String {
@@ -693,6 +780,9 @@ struct AgentSetup {
     /// Existing collaboration Project that should own a newly added Agent.
     /// Initial setup leaves this empty and creates the Agent's first Project.
     project_id: Option<String>,
+    /// Optional explicit Project title when creating a brand-new Project
+    /// alongside this Agent.
+    project_title: Option<String>,
     backend: Option<String>,
     runner_kind: Option<String>,
     runner_image: Option<String>,
@@ -705,6 +795,7 @@ struct AgentSetup {
     subscription_auth: Option<bool>,
     ssh_agent_forwarding: Option<bool>,
     runner_container_engine: Option<ContainerEngineAccess>,
+    runner_proxy: Option<AgentProxyMode>,
     runner_memory_limit_mb: Option<u64>,
     volumes: Option<Vec<String>>,
     #[serde(default)]
@@ -729,9 +820,34 @@ fn runner_kind_from_setup(setup: &AgentSetup) -> String {
         .to_string()
 }
 
+#[cfg(test)]
 fn runner_from_setup(setup: &AgentSetup) -> NativeRunnerConfig {
+    runner_from_setup_with_defaults(setup, &AgentAccessDefaults::default(), true)
+}
+
+fn runner_from_setup_with_defaults(
+    setup: &AgentSetup,
+    defaults: &AgentAccessDefaults,
+    proxy_enabled: bool,
+) -> NativeRunnerConfig {
     let kind = runner_kind_from_setup(setup);
-    let container_engine = setup.runner_container_engine.unwrap_or_default();
+    let container_engine = setup
+        .runner_container_engine
+        .unwrap_or(defaults.container_engine);
+    let ssh_agent_forwarding = setup
+        .ssh_agent_forwarding
+        .unwrap_or(defaults.ssh_agent_forwarding);
+    let mut proxy = setup.runner_proxy.unwrap_or(defaults.proxy);
+    // Managed proxy and host container-engine access are mutually exclusive;
+    // when an Agent opts into host-engine access without an explicit proxy
+    // override, connect directly instead of producing a broken combination.
+    if proxy_enabled
+        && container_engine == ContainerEngineAccess::Host
+        && setup.runner_proxy.is_none()
+        && proxy == AgentProxyMode::Inherit
+    {
+        proxy = AgentProxyMode::Direct;
+    }
     let configured_image = setup
         .runner_image
         .as_deref()
@@ -789,9 +905,9 @@ fn runner_from_setup(setup: &AgentSetup) -> NativeRunnerConfig {
             .filter(|argument| !argument.is_empty())
             .collect(),
         subscription_auth: setup.subscription_auth.unwrap_or(true),
-        ssh_agent_forwarding: setup.ssh_agent_forwarding.unwrap_or(false),
+        ssh_agent_forwarding,
         container_engine,
-        proxy: Default::default(),
+        proxy,
         memory_limit_mb: setup.runner_memory_limit_mb,
     }
 }
@@ -804,6 +920,23 @@ fn validate_runner(runner: &NativeRunnerConfig) -> Result<(), String> {
         return Err("custom ACP agents require a server command".to_string());
     }
     runner.validate_memory_limit()?;
+    Ok(())
+}
+
+fn validate_runner_for_proxy(
+    runner: &NativeRunnerConfig,
+    proxy_enabled: bool,
+) -> Result<(), String> {
+    validate_runner(runner)?;
+    if proxy_enabled
+        && runner.container_engine == ContainerEngineAccess::Host
+        && runner.proxy == AgentProxyMode::Inherit
+    {
+        return Err(
+            "host container-engine access requires this Agent's networking to be set to Connect directly, or host-engine access to be disabled"
+                .to_string(),
+        );
+    }
     Ok(())
 }
 
@@ -872,16 +1005,35 @@ async fn complete_setup(
     // subagents. The control plane stores only session runtime context.
     let current_config = state.config();
     let managed_root = current_config.system.data_dir.clone();
+
+    let mut config = (*current_config).clone();
+    if let Some(proxy_enabled) = req.proxy_enabled {
+        config.proxy.enabled = proxy_enabled;
+    }
+    if let Some(mut defaults) = req.agent_defaults {
+        if config.proxy.enabled
+            && defaults.container_engine == ContainerEngineAccess::Host
+            && defaults.proxy == AgentProxyMode::Inherit
+        {
+            defaults.proxy = AgentProxyMode::Direct;
+        }
+        config.system.agent_defaults = defaults;
+    }
+
     let mut used_ids: Vec<String> = Vec::new();
     let mut agents: Vec<AgentConfig> = Vec::new();
     for session in &req.agents {
-        let mut runner = runner_from_setup(session);
+        let mut runner = runner_from_setup_with_defaults(
+            session,
+            &config.system.agent_defaults,
+            config.proxy.enabled,
+        );
         let context = runner_context(&runner);
         let id_refs: Vec<&str> = used_ids.iter().map(String::as_str).collect();
         let session_id = unique_session_id(&context, &runner.kind, &id_refs);
         assign_managed_workspace(session, &mut runner, &session_id, &managed_root)
             .map_err(managed_workspace_error)?;
-        validate_runner(&runner).map_err(bad_request)?;
+        validate_runner_for_proxy(&runner, config.proxy.enabled).map_err(bad_request)?;
         used_ids.push(session_id.clone());
         agents.push(AgentConfig {
             name: session_id,
@@ -892,7 +1044,6 @@ async fn complete_setup(
         });
     }
 
-    let mut config = (*current_config).clone();
     config.agents = agents;
     // Omission means the setup form did not manage connectors. An explicit
     // map, including an empty one, still replaces the configured MCP servers.
@@ -900,6 +1051,7 @@ async fn complete_setup(
         config.mcp_servers = mcp_servers;
     }
     config.system.isolation = req.isolation.clone();
+    config.system.onboarding_completed = true;
 
     // Save config to disk
     config.save(&state.config_path).map_err(internal_error)?;
@@ -912,31 +1064,135 @@ async fn complete_setup(
     // Remove any agents not in the new config, then register the new ones.
     let registry = AgentRegistry::new(state.db.clone());
     let sessions = xpressclaw_core::sessions::SessionManager::new(state.db.clone());
+    let projects = ProjectManager::new(state.db.clone());
     let existing_agents = registry.list().unwrap_or_default();
     let new_agent_names: std::collections::HashSet<&str> =
         config.agents.iter().map(|a| a.name.as_str()).collect();
-    for existing in &existing_agents {
+    let mut existing_by_name = std::collections::HashMap::new();
+    for existing in existing_agents {
         if !new_agent_names.contains(existing.name.as_str()) {
             info!(name = existing.name, "removing agent not in new config");
             let _ = registry.delete(&existing.id);
             let _ = sessions.delete(&existing.id);
+        } else {
+            existing_by_name.insert(existing.name.clone(), existing);
         }
     }
-    for agent_config in &config.agents {
-        match registry.ensure(&agent_config.name, &agent_config.backend) {
-            Ok(record) => {
-                let title = agent_config.context_label();
-                if let Err(error) = sessions.ensure(&record.id, Some(&title)) {
-                    warn!(name = record.name, error = %error, "failed to sync session");
-                } else {
-                    info!(
-                        name = record.name,
-                        backend = record.backend,
-                        "synced ACP project"
-                    );
+
+    // If the caller supplied an explicit Project title (the streamlined
+    // onboarding flow), reuse an existing starter Project on retry or create a
+    // human-named Project and attach newly created starter Agents directly to
+    // it instead of minting slug-named Projects.
+    let explicit_project_title = req
+        .project_title
+        .as_deref()
+        .map(str::trim)
+        .filter(|name| !name.is_empty());
+    let explicit_project_description = req
+        .project_description
+        .as_deref()
+        .map(str::trim)
+        .filter(|desc| !desc.is_empty())
+        .map(str::to_owned);
+    let reused_project_id = config.agents.iter().find_map(|agent_config| {
+        existing_by_name
+            .get(&agent_config.name)
+            .and_then(|record| record.project_id.as_deref())
+            .filter(|project_id| projects.get(project_id).is_ok())
+            .map(str::to_owned)
+    });
+    let target_project = if let Some(project_name) = explicit_project_title {
+        if let Some(project_id) = reused_project_id {
+            Some(
+                projects
+                    .update(
+                        &project_id,
+                        &UpdateProject {
+                            name: Some(project_name.to_string()),
+                            description: explicit_project_description,
+                            icon: None,
+                        },
+                    )
+                    .map_err(internal_error)?,
+            )
+        } else {
+            Some(
+                projects
+                    .create(&CreateProject {
+                        name: project_name.to_string(),
+                        description: explicit_project_description,
+                        icon: None,
+                    })
+                    .map_err(internal_error)?,
+            )
+        }
+    } else {
+        None
+    };
+
+    let mut primary_project_id = target_project.as_ref().map(|project| project.id.clone());
+    for (index, agent_config) in config.agents.iter().enumerate() {
+        let per_agent_title = req
+            .agents
+            .get(index)
+            .and_then(|item| item.project_title.as_deref())
+            .map(str::trim)
+            .filter(|name| !name.is_empty());
+        let record = if let Some(existing) = existing_by_name.get(&agent_config.name) {
+            if let Some(project_id) = existing.project_id.as_deref() {
+                if explicit_project_title.is_none() {
+                    if let Some(project_name) = per_agent_title {
+                        let _ = projects.update(
+                            project_id,
+                            &UpdateProject {
+                                name: Some(project_name.to_string()),
+                                description: None,
+                                icon: None,
+                            },
+                        );
+                    }
                 }
+                existing.clone()
+            } else {
+                registry
+                    .ensure(&agent_config.name, &agent_config.backend)
+                    .map_err(internal_error)?
             }
-            Err(e) => warn!(name = agent_config.name, error = %e, "failed to sync agent"),
+        } else if let Some(project) = target_project.as_ref() {
+            registry
+                .create_in_project(&agent_config.name, &agent_config.backend, &project.id)
+                .map_err(internal_error)?
+        } else if let Some(project_name) = per_agent_title {
+            let project = projects
+                .create(&CreateProject {
+                    name: project_name.to_string(),
+                    description: None,
+                    icon: None,
+                })
+                .map_err(internal_error)?;
+            if primary_project_id.is_none() {
+                primary_project_id = Some(project.id.clone());
+            }
+            registry
+                .create_in_project(&agent_config.name, &agent_config.backend, &project.id)
+                .map_err(internal_error)?
+        } else {
+            registry
+                .ensure(&agent_config.name, &agent_config.backend)
+                .map_err(internal_error)?
+        };
+        if primary_project_id.is_none() {
+            primary_project_id = record.project_id.clone();
+        }
+        let title = agent_config.context_label();
+        if let Err(error) = sessions.ensure(&record.id, Some(&title)) {
+            warn!(name = record.name, error = %error, "failed to sync session");
+        } else {
+            info!(
+                name = record.name,
+                backend = record.backend,
+                "synced ACP project"
+            );
         }
     }
 
@@ -948,7 +1204,8 @@ async fn complete_setup(
     Ok(Json(json!({
         "success": true,
         "downloading": false,
-        "config_path": state.config_path.display().to_string()
+        "config_path": state.config_path.display().to_string(),
+        "project_id": primary_project_id,
     })))
 }
 
@@ -963,11 +1220,21 @@ async fn add_session(
         .map(str::trim)
         .filter(|project_id| !project_id.is_empty())
         .map(str::to_owned);
+    let new_project_title = req
+        .project_title
+        .as_deref()
+        .map(str::trim)
+        .filter(|title| !title.is_empty())
+        .map(str::to_owned);
     let _config_guard = state.config_write_lock.lock().await;
     let old_config = state.config();
     let existing_ids: Vec<&str> = old_config.agents.iter().map(|a| a.name.as_str()).collect();
-    let mut runner = runner_from_setup(&req);
-    validate_runner(&runner).map_err(bad_request)?;
+    let mut runner = runner_from_setup_with_defaults(
+        &req,
+        &old_config.system.agent_defaults,
+        old_config.proxy.enabled,
+    );
+    validate_runner_for_proxy(&runner, old_config.proxy.enabled).map_err(bad_request)?;
     let title = runner_context(&runner);
     let session_id = unique_session_id(&title, &runner.kind, &existing_ids);
     assign_managed_workspace(&req, &mut runner, &session_id, &old_config.system.data_dir)
@@ -993,13 +1260,14 @@ async fn add_session(
         new_mcp.insert(name, server);
     }
 
-    let new_config = Config {
+    let mut new_config = Config {
         agents: new_agents,
         mcp_servers: new_mcp,
         // Preserve every other top-level setting, including tool definitions,
         // policies, memory, system, and future configuration fields.
         ..old_config.as_ref().clone()
     };
+    new_config.system.onboarding_completed = true;
     // Register the durable Agent. ACP workers are started per
     // attempt, so there is no long-running agent to auto-start. When an
     // existing Project is selected, attach the Agent under one database write
@@ -1020,6 +1288,32 @@ async fn add_session(
             })?;
         if let Err(error) = new_config.save(&state.config_path) {
             let _ = registry.delete(&record.id);
+            return Err(internal_error(error));
+        }
+        record
+    } else if let Some(project_name) = new_project_title.as_deref() {
+        let projects = ProjectManager::new(state.db.clone());
+        let project = projects
+            .create(&CreateProject {
+                name: project_name.to_string(),
+                description: None,
+                icon: None,
+            })
+            .map_err(internal_error)?;
+        let record = match registry.create_in_project(
+            &agent_config.name,
+            &agent_config.backend,
+            &project.id,
+        ) {
+            Ok(record) => record,
+            Err(error) => {
+                let _ = projects.delete(&project.id);
+                return Err(internal_error(error));
+            }
+        };
+        if let Err(error) = new_config.save(&state.config_path) {
+            let _ = registry.delete(&record.id);
+            let _ = projects.delete(&project.id);
             return Err(internal_error(error));
         }
         record
@@ -3392,5 +3686,468 @@ mod tests {
         assert_eq!(config.agents[1].name, "website-codex-2");
 
         let _ = std::fs::remove_file(&config_path);
+    }
+
+    #[tokio::test]
+    async fn complete_setup_creates_named_project_and_applies_permissive_defaults() {
+        let root = tempfile::tempdir().unwrap();
+        let config_path = root.path().join("xpressclaw.yaml");
+        let db = Arc::new(Database::open_memory().unwrap());
+        let mut config = Config::default();
+        config.system.data_dir = root.path().to_path_buf();
+        let state = AppState::new(
+            Arc::new(config),
+            db.clone(),
+            None,
+            config_path.clone(),
+            false,
+        );
+        let app = Router::new()
+            .nest("/setup", routes())
+            .with_state(state.clone());
+
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/setup/complete")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "project_title": "Mobile App",
+                            "proxy_enabled": false,
+                            "agent_defaults": {
+                                "proxy": "direct",
+                                "container_engine": "host",
+                                "ssh_agent_forwarding": true
+                            },
+                            "agents": [{
+                                "runner_kind": "opencode",
+                                "project_name": "OpenCode",
+                                "runner_workspace": "/tmp/mobile-app"
+                            }]
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = body_json(resp.into_body()).await;
+        let project_id = body["project_id"]
+            .as_str()
+            .expect("setup should return the created Project ID");
+
+        let project = ProjectManager::new(db.clone()).get(project_id).unwrap();
+        assert_eq!(project.name, "Mobile App");
+        assert_eq!(project.agent_ids, vec!["opencode"]);
+
+        let saved = Config::load(&config_path).unwrap();
+        assert!(saved.system.onboarding_completed);
+        assert!(!saved.proxy.enabled);
+        assert_eq!(
+            saved.system.agent_defaults.container_engine,
+            ContainerEngineAccess::Host
+        );
+        assert!(saved.system.agent_defaults.ssh_agent_forwarding);
+        assert_eq!(saved.system.agent_defaults.proxy, AgentProxyMode::Direct);
+        // The starter Agent inherited the instance defaults.
+        assert_eq!(
+            saved.agents[0].runner.container_engine,
+            ContainerEngineAccess::Host
+        );
+        assert!(saved.agents[0].runner.ssh_agent_forwarding);
+        assert_eq!(saved.agents[0].runner.proxy, AgentProxyMode::Direct);
+
+        // Adding a second Agent with explicit sandboxed overrides keeps it
+        // sandboxed while leaving instance defaults intact.
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/setup/add-session")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "project_id": project_id,
+                            "runner_kind": "claude",
+                            "project_name": "Sandbox Claude",
+                            "runner_workspace": "/tmp/mobile-app",
+                            "runner_container_engine": "none",
+                            "ssh_agent_forwarding": false,
+                            "runner_proxy": "inherit"
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        let saved = Config::load(&config_path).unwrap();
+        assert_eq!(saved.agents.len(), 2);
+        assert_eq!(
+            saved.agents[1].runner.container_engine,
+            ContainerEngineAccess::None
+        );
+        assert!(!saved.agents[1].runner.ssh_agent_forwarding);
+        assert_eq!(saved.agents[1].runner.proxy, AgentProxyMode::Inherit);
+    }
+
+    #[tokio::test]
+    async fn complete_setup_can_skip_agents_and_persist_onboarding_completed() {
+        let root = tempfile::tempdir().unwrap();
+        let config_path = root.path().join("xpressclaw.yaml");
+        let db = Arc::new(Database::open_memory().unwrap());
+        let state = AppState::new(
+            Arc::new(Config::default()),
+            db,
+            None,
+            config_path.clone(),
+            false,
+        );
+        let app = Router::new()
+            .nest("/setup", routes())
+            .with_state(state.clone());
+
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/setup/complete")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "agents": [],
+                            "proxy_enabled": false,
+                            "agent_defaults": {
+                                "proxy": "direct",
+                                "container_engine": "host",
+                                "ssh_agent_forwarding": true
+                            }
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert!(state.is_setup_complete());
+        let saved = Config::load(&config_path).unwrap();
+        assert!(saved.system.onboarding_completed);
+        assert!(saved.agents.is_empty());
+        assert!(!saved.proxy.enabled);
+    }
+
+    #[tokio::test]
+    async fn add_session_with_project_title_creates_human_named_project() {
+        let root = tempfile::tempdir().unwrap();
+        let config_path = root.path().join("xpressclaw.yaml");
+        let db = Arc::new(Database::open_memory().unwrap());
+        let state = AppState::new(
+            Arc::new(Config::default()),
+            db.clone(),
+            None,
+            config_path.clone(),
+            true,
+        );
+        let app = Router::new().nest("/setup", routes()).with_state(state);
+
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/setup/add-session")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "project_title": "Backend Services",
+                            "runner_kind": "codex",
+                            "project_name": "Codex Worker",
+                            "runner_workspace": "/tmp/backend"
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = body_json(resp.into_body()).await;
+        let project_id = body["project_id"].as_str().unwrap();
+        let project = ProjectManager::new(db).get(project_id).unwrap();
+        assert_eq!(project.name, "Backend Services");
+        assert_eq!(project.agent_ids, vec!["codex-worker-codex"]);
+    }
+
+    #[tokio::test]
+    async fn setup_defaults_endpoint_round_trips_and_avoids_proxy_host_engine_conflict() {
+        let root = tempfile::tempdir().unwrap();
+        let config_path = root.path().join("xpressclaw.yaml");
+        let state = AppState::new(
+            Arc::new(Config::default()),
+            Arc::new(Database::open_memory().unwrap()),
+            None,
+            config_path.clone(),
+            true,
+        );
+        let app = Router::new().nest("/setup", routes()).with_state(state);
+
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri("/setup/defaults")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "proxy_enabled": true,
+                            "agent_defaults": {
+                                "proxy": "inherit",
+                                "container_engine": "host",
+                                "ssh_agent_forwarding": true
+                            }
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = body_json(resp.into_body()).await;
+        // Host engine + proxy enabled automatically normalizes default proxy mode to direct.
+        assert_eq!(body["proxy_enabled"], true);
+        assert_eq!(body["agent_defaults"]["proxy"], "direct");
+        assert_eq!(body["agent_defaults"]["container_engine"], "host");
+        assert_eq!(body["agent_defaults"]["ssh_agent_forwarding"], true);
+
+        let get_resp = app
+            .oneshot(
+                Request::builder()
+                    .uri("/setup/defaults")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(get_resp.status(), StatusCode::OK);
+        let fetched = body_json(get_resp.into_body()).await;
+        assert_eq!(fetched, body);
+    }
+
+    #[tokio::test]
+    async fn put_defaults_rejects_enabling_proxy_when_existing_agent_conflicts() {
+        let root = tempfile::tempdir().unwrap();
+        let config_path = root.path().join("xpressclaw.yaml");
+        let mut config = Config::default();
+        config.proxy.enabled = false;
+        config.agents.push(AgentConfig {
+            name: "host-codex".into(),
+            backend: "codex".into(),
+            runner: NativeRunnerConfig {
+                kind: "codex".into(),
+                container_engine: ContainerEngineAccess::Host,
+                proxy: AgentProxyMode::Inherit,
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        let state = AppState::new(
+            Arc::new(config),
+            Arc::new(Database::open_memory().unwrap()),
+            None,
+            config_path.clone(),
+            true,
+        );
+        let app = Router::new()
+            .nest("/setup", routes())
+            .with_state(state.clone());
+
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri("/setup/defaults")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "proxy_enabled": true,
+                            "agent_defaults": {
+                                "proxy": "inherit",
+                                "container_engine": "none",
+                                "ssh_agent_forwarding": false
+                            }
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        let body = body_json(resp.into_body()).await;
+        assert!(body["error"].as_str().unwrap().contains("host-codex"));
+        assert!(!state.config().proxy.enabled);
+    }
+
+    #[test]
+    fn display_api_path_normalizes_windows_verbatim_drive_and_unc_paths() {
+        assert_eq!(
+            display_api_path(FsPath::new(r"\\?\C:\Users\Alice")),
+            r"C:\Users\Alice"
+        );
+        assert_eq!(
+            display_api_path(FsPath::new(r"\\?\UNC\server\share\home")),
+            r"\\server\share\home"
+        );
+        assert_eq!(
+            display_api_path(FsPath::new("/Users/alice")),
+            "/Users/alice"
+        );
+    }
+
+    #[tokio::test]
+    async fn complete_setup_retry_reuses_starter_project_and_agent() {
+        let root = tempfile::tempdir().unwrap();
+        let config_path = root.path().join("xpressclaw.yaml");
+        let db = Arc::new(Database::open_memory().unwrap());
+        let state = AppState::new(
+            Arc::new(Config::default()),
+            db.clone(),
+            None,
+            config_path.clone(),
+            false,
+        );
+        let app = Router::new().nest("/setup", routes()).with_state(state);
+
+        let first = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/setup/complete")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "project_title": "iOS Client",
+                            "agents": [{
+                                "runner_kind": "opencode",
+                                "project_name": "OpenCode",
+                                "runner_workspace": "/tmp/ios-client"
+                            }]
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(first.status(), StatusCode::OK);
+        let first_body = body_json(first.into_body()).await;
+        let first_project_id = first_body["project_id"].as_str().unwrap().to_string();
+
+        let retry = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/setup/complete")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "project_title": "iOS Client v2",
+                            "agents": [{
+                                "runner_kind": "opencode",
+                                "project_name": "OpenCode",
+                                "runner_workspace": "/tmp/ios-client"
+                            }]
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(retry.status(), StatusCode::OK);
+        let retry_body = body_json(retry.into_body()).await;
+        assert_eq!(retry_body["project_id"], first_project_id);
+
+        let projects = ProjectManager::new(db).list().unwrap();
+        assert_eq!(projects.len(), 1);
+        assert_eq!(projects[0].id, first_project_id);
+        assert_eq!(projects[0].name, "iOS Client v2");
+        assert_eq!(projects[0].agent_ids, vec!["opencode"]);
+    }
+
+    #[tokio::test]
+    async fn setup_endpoints_reject_explicit_inherit_proxy_with_host_engine() {
+        let root = tempfile::tempdir().unwrap();
+        let config_path = root.path().join("xpressclaw.yaml");
+        let mut config = Config::default();
+        config.proxy.enabled = true;
+        let state = AppState::new(
+            Arc::new(config),
+            Arc::new(Database::open_memory().unwrap()),
+            None,
+            config_path,
+            false,
+        );
+        let app = Router::new().nest("/setup", routes()).with_state(state);
+
+        let complete_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/setup/complete")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "proxy_enabled": true,
+                            "agents": [{
+                                "runner_kind": "opencode",
+                                "project_name": "OpenCode",
+                                "runner_workspace": "/tmp/conflict",
+                                "runner_container_engine": "host",
+                                "runner_proxy": "inherit"
+                            }]
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(complete_resp.status(), StatusCode::BAD_REQUEST);
+
+        let add_resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/setup/add-session")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "runner_kind": "opencode",
+                            "project_name": "OpenCode",
+                            "runner_workspace": "/tmp/conflict",
+                            "runner_container_engine": "host",
+                            "runner_proxy": "inherit"
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(add_resp.status(), StatusCode::BAD_REQUEST);
     }
 }
