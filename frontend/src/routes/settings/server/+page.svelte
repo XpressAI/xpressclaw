@@ -218,9 +218,13 @@
 		defaultsSaving = true;
 		defaultsError = '';
 		defaultsNotice = '';
+		const normalizedDefaults: AgentAccessDefaults = {
+			...defaultAgentAccess,
+			proxy: defaultAgentAccess.container_engine === 'host' ? 'direct' : 'inherit',
+		};
 		try {
 			const updated = await setup.updateDefaults({
-				agent_defaults: defaultAgentAccess,
+				agent_defaults: normalizedDefaults,
 				proxy_enabled: defaultProxyEnabled,
 			});
 			defaultAgentAccess = { ...updated.agent_defaults };
@@ -375,7 +379,20 @@
 			</div>
 			<div class="mt-4 space-y-3 text-sm">
 				<label class="flex cursor-pointer items-start gap-3 rounded-lg border border-border p-3">
-					<input type="checkbox" bind:checked={defaultProxyEnabled} class="mt-1" />
+					<input
+						type="checkbox"
+						checked={defaultProxyEnabled}
+						onchange={(event) => {
+							defaultProxyEnabled = event.currentTarget.checked;
+							if (defaultAgentAccess && defaultAgentAccess.container_engine !== 'host') {
+								defaultAgentAccess = {
+									...defaultAgentAccess,
+									proxy: 'inherit',
+								};
+							}
+						}}
+						class="mt-1"
+					/>
 					<span><span class="block font-medium">Managed network proxy enabled</span><span class="mt-0.5 block text-xs text-muted-foreground">Route new container web traffic through the instance proxy by default. Turn off on a trusted VM for direct network access.</span></span>
 				</label>
 				<label class="flex cursor-pointer items-start gap-3 rounded-lg border border-border p-3">
@@ -388,13 +405,16 @@
 							defaultAgentAccess = {
 								...defaultAgentAccess,
 								container_engine: enabled ? 'host' : 'none',
-								proxy: enabled ? 'direct' : defaultAgentAccess.proxy,
+								proxy: enabled ? 'direct' : 'inherit',
 							};
 						}}
 						class="mt-1"
 					/>
 					<span><span class="block font-medium">Host Docker/Podman access by default</span><span class="mt-0.5 block text-xs text-muted-foreground">Allow new Agents to use Docker Compose, Buildx, and the host container engine.</span></span>
 				</label>
+				{#if defaultProxyEnabled && defaultAgentAccess.container_engine === 'host'}
+					<p class="text-xs text-muted-foreground">New Agents with host Docker/Podman access will connect directly because host-engine access cannot use the managed proxy.</p>
+				{/if}
 				<label class="flex cursor-pointer items-start gap-3 rounded-lg border border-border p-3">
 					<input type="checkbox" bind:checked={defaultAgentAccess.ssh_agent_forwarding} class="mt-1" />
 					<span><span class="block font-medium">Share host SSH access by default</span><span class="mt-0.5 block text-xs text-muted-foreground">Mount <code>~/.ssh</code> and forward the host SSH agent into new Agents.</span></span>

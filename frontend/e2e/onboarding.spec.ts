@@ -173,3 +173,209 @@ test('adding an Agent lets the user pick an existing Project and override access
 		runner_proxy: 'inherit',
 	});
 });
+
+test('Settings -> Instance restores inherited proxy mode after disabling default host container-engine access', async ({ page }) => {
+	let savedDefaults: Record<string, unknown> | null = null;
+	await page.route('**/api/**', async (route) => {
+		const url = new URL(route.request().url());
+		const path = url.pathname;
+		if (path === '/api/setup/defaults' && route.request().method() === 'PUT') {
+			savedDefaults = route.request().postDataJSON() as Record<string, unknown>;
+			await route.fulfill({
+				status: 200,
+				contentType: 'application/json',
+				body: JSON.stringify(savedDefaults),
+			});
+			return;
+		}
+		let body: unknown = [];
+		if (path === '/api/auth/bootstrap') {
+			body = {
+				instance_id: 'inst-1',
+				authentication_enabled: false,
+				credential_kind: 'disabled',
+				authenticated: true,
+				csrf_token: null,
+			};
+		} else if (path === '/api/health') {
+			body = { status: 'ok', version: '0.1.0', build: 'test' };
+		} else if (path === '/api/setup/config') {
+			body = {
+				instance: {
+					config_path: '/home/me/.xpressclaw/xpressclaw.yaml',
+					data_dir: '/home/me/.xpressclaw',
+					workspace_dir: '/home/me/.xpressclaw/workspaces',
+				},
+				llm: { providers: [] },
+				agents: [],
+				mcp_servers: [],
+				system: { budget: { daily: '0', monthly: null, on_exceeded: 'warn' } },
+			};
+		} else if (path === '/api/settings/instance') {
+			body = {
+				instance_id: 'inst-1',
+				effective: { bind: '127.0.0.1', port: 8935, authentication_enabled: false, allow_unauthenticated_remote: false },
+				saved: { bind: '127.0.0.1', port: 8935, authentication_enabled: false, allow_unauthenticated_remote: false },
+				restart_required: false,
+				credential_kind: 'disabled',
+				password_configured: false,
+				config_path: '/home/me/.xpressclaw/xpressclaw.yaml',
+				data_dir: '/home/me/.xpressclaw',
+				workspace_dir: '/home/me/.xpressclaw/workspaces',
+				transport_encryption: 'operator_managed',
+			};
+		} else if (path === '/api/setup/defaults') {
+			body = {
+				proxy_enabled: false,
+				agent_defaults: { proxy: 'direct', container_engine: 'none', ssh_agent_forwarding: false },
+			};
+		} else if (path === '/api/setup/check-docker') {
+			body = { available: true, installed: true, can_start: false, runtime: 'docker', version: '29.6.1' };
+		} else if (path === '/api/tasks/counts') {
+			body = {};
+		}
+		await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(body) });
+	});
+
+	await page.goto('/settings/server');
+
+	const proxyCheckbox = page.getByLabel(/Managed network proxy enabled/);
+	const hostEngineCheckbox = page.getByLabel(/Host Docker\/Podman access by default/);
+	await expect(proxyCheckbox).not.toBeChecked();
+	await expect(hostEngineCheckbox).not.toBeChecked();
+
+	// Enable host Docker/Podman (sets direct), then disable it and enable the managed proxy.
+	await hostEngineCheckbox.check();
+	await hostEngineCheckbox.uncheck();
+	await proxyCheckbox.check();
+
+	await page.getByRole('button', { name: 'Save Agent defaults' }).click();
+	await expect.poll(() => savedDefaults).not.toBeNull();
+	expect(savedDefaults).toMatchObject({
+		proxy_enabled: true,
+		agent_defaults: {
+			proxy: 'inherit',
+			container_engine: 'none',
+			ssh_agent_forwarding: false,
+		},
+	});
+});
+
+test('onboarding saves setup completion before applying remote listener password and reauthenticating', async ({ page }) => {
+	const callOrder: string[] = [];
+	let sessionRevoked = false;
+	let instancePayload: Record<string, unknown> | null = null;
+	let loginPassword: string | null = null;
+
+	await page.route('**/api/**', async (route) => {
+		const path = new URL(route.request().url()).pathname;
+		const method = route.request().method();
+		if (path === '/api/auth/bootstrap') {
+			await route.fulfill({
+				status: 200,
+				contentType: 'application/json',
+				body: JSON.stringify({
+					instance_id: 'inst-1',
+					authentication_enabled: true,
+					credential_kind: 'password',
+					authenticated: !sessionRevoked,
+					csrf_token: sessionRevoked ? null : 'csrf-test',
+				}),
+			});
+			return;
+		}
+		if (path === '/api/auth/login' && method === 'POST') {
+			callOrder.push('auth.login');
+			const payload = route.request().postDataJSON() as { credential?: string };
+			loginPassword = payload.credential ?? null;
+			sessionRevoked = false;
+			await route.fulfill({
+				status: 200,
+				contentType: 'application/json',
+				body: JSON.stringify({ authenticated: true, csrf_token: 'csrf-refreshed' }),
+			});
+			return;
+		}
+		if (sessionRevoked) {
+			await route.fulfill({
+				status: 401,
+				contentType: 'application/json',
+				body: JSON.stringify({ error: 'Authentication required' }),
+			});
+			return;
+		}
+		let body: unknown = {};
+		if (path === '/api/setup/system-info') {
+			body = {
+				os: 'linux', arch: 'x86_64',
+				working_directory: '/home/me',
+				home_directory: '/home/me',
+				ssh_agent_available: false, ssh_agent_socket: null,
+			};
+		} else if (path === '/api/setup/agent-catalog') {
+			body = catalog;
+		} else if (path === '/api/setup/defaults') {
+			body = {
+				proxy_enabled: true,
+				agent_defaults: { proxy: 'inherit', container_engine: 'none', ssh_agent_forwarding: false },
+			};
+		} else if (path === '/api/setup/check-docker') {
+			body = { available: true, installed: true, can_start: false, runtime: 'docker', version: '29.6.1' };
+		} else if (path === '/api/settings/instance' && method === 'GET') {
+			body = {
+				instance_id: 'inst-1',
+				effective: { bind: '127.0.0.1', port: 9123, authentication_enabled: true, allow_unauthenticated_remote: false },
+				saved: { bind: '127.0.0.1', port: 9123, authentication_enabled: true, allow_unauthenticated_remote: false },
+				restart_required: false,
+				credential_kind: 'password',
+				password_configured: true,
+				config_path: '/home/me/.xpressclaw/xpressclaw.yaml',
+				data_dir: '/home/me/.xpressclaw',
+				workspace_dir: '/home/me/.xpressclaw/workspaces',
+				transport_encryption: 'operator_managed',
+			};
+		} else if (path === '/api/setup/complete') {
+			callOrder.push('setup.complete');
+			body = { success: true, config_path: '/home/me/.xpressclaw/xpressclaw.yaml', project_id: 'proj-remote' };
+		} else if (path === '/api/settings/instance' && method === 'PUT') {
+			callOrder.push('instanceSettings.update');
+			instancePayload = route.request().postDataJSON() as Record<string, unknown>;
+			// Updating the password revokes all existing sessions on the backend.
+			sessionRevoked = true;
+			body = {
+				instance_id: 'inst-1',
+				effective: { bind: '127.0.0.1', port: 9123, authentication_enabled: true, allow_unauthenticated_remote: false },
+				saved: { bind: '0.0.0.0', port: 9123, authentication_enabled: true, allow_unauthenticated_remote: false },
+				restart_required: true,
+				credential_kind: 'password',
+				password_configured: true,
+				config_path: '/home/me/.xpressclaw/xpressclaw.yaml',
+				data_dir: '/home/me/.xpressclaw',
+				workspace_dir: '/home/me/.xpressclaw/workspaces',
+				transport_encryption: 'operator_managed',
+			};
+		}
+		await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(body) });
+	});
+
+	await page.goto('/setup');
+	await page.getByRole('button', { name: /Permissive/ }).click();
+	await page.getByLabel(/Allow connections from other devices/).check();
+	await page.getByLabel('Require password').check();
+	await page.getByPlaceholder(/Set instance password/).fill('correct-horse-battery-staple');
+	await page.locator('#project-title').fill('Remote Box');
+	await page.getByRole('button', { name: 'Finish setup' }).click();
+
+	await expect.poll(() => callOrder).toEqual([
+		'setup.complete',
+		'instanceSettings.update',
+		'auth.login',
+	]);
+	expect(instancePayload).toMatchObject({
+		bind: '0.0.0.0',
+		port: 9123,
+		authentication_enabled: true,
+		password: 'correct-horse-battery-staple',
+	});
+	expect(loginPassword).toBe('correct-horse-battery-staple');
+});

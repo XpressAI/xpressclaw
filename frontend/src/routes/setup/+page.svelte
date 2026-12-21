@@ -3,7 +3,7 @@
 	import { onMount } from 'svelte';
 	import { goto } from '$app/navigation';
 	import { page } from '$app/stores';
-	import { instanceSettings, projects as projectsApi, setup } from '$lib/api';
+	import { auth, instanceSettings, projects as projectsApi, setup } from '$lib/api';
 	import { copyText, openExternal } from '$lib/utils';
 	import DirectoryPicker from '$lib/components/DirectoryPicker.svelte';
 	import HostSshAccess from '$lib/components/HostSshAccess.svelte';
@@ -70,6 +70,7 @@
 	let defaultContainerEngine = $state<'none' | 'host'>('none');
 	let defaultSshForwarding = $state(false);
 	let allowRemoteAccess = $state(false);
+	let loadedInstancePort = $state(8935);
 	let remoteBindAuth = $state<'none' | 'password'>('none');
 	let remoteBindPassword = $state('');
 	let remoteBindTrustAck = $state(false);
@@ -479,32 +480,73 @@
 		}
 	}
 
-	async function maybeApplyRemoteListener() {
-		if (isAddSession || !allowRemoteAccess) return;
-		await instanceSettings.update({
+	function validateRemoteListener(): string | null {
+		if (isAddSession || !allowRemoteAccess) return null;
+		if (remoteBindAuth === 'none' && !remoteBindTrustAck) {
+			return 'Confirm that this machine is only reachable on a trusted LAN or tailnet.';
+		}
+		if (remoteBindAuth === 'password') {
+			const passwordLength = Array.from(remoteBindPassword).length;
+			if (passwordLength < 12 || passwordLength > 1024) {
+				return 'Instance password must be between 12 and 1024 characters.';
+			}
+		}
+		return null;
+	}
+
+	async function maybeApplyRemoteListener(destination: string): Promise<boolean> {
+		if (isAddSession || !allowRemoteAccess) return false;
+		const submittedPassword = remoteBindAuth === 'password' ? remoteBindPassword : '';
+		const updated = await instanceSettings.update({
 			bind: '0.0.0.0',
-			port: 8935,
+			port: loadedInstancePort,
 			authentication_enabled: remoteBindAuth === 'password',
 			acknowledge_unauthenticated_remote: remoteBindAuth === 'none' && remoteBindTrustAck,
-			...(remoteBindAuth === 'password' && remoteBindPassword
-				? { password: remoteBindPassword }
-				: {})
+			...(submittedPassword ? { password: submittedPassword } : {})
 		});
+		remoteBindPassword = '';
+		if (submittedPassword && updated.effective?.authentication_enabled) {
+			// Updating the password revokes prior sessions; establish a fresh
+			// session before navigating away from setup.
+			await auth.login(submittedPassword);
+		}
+		if (isDesktop && submittedPassword) {
+			const { invoke } = await import('@tauri-apps/api/core');
+			await invoke('store_active_profile_credential', {
+				credential: submittedPassword
+			}).catch(() => {});
+		}
+		if (
+			!submittedPassword &&
+			updated.effective?.authentication_enabled &&
+			updated.saved?.authentication_enabled !== updated.effective.authentication_enabled
+		) {
+			window.location.assign(`/login?return_to=${encodeURIComponent(destination)}`);
+			return true;
+		}
+		return false;
 	}
 
 	async function skipStarterProject() {
 		if (skipping || saving) return;
+		const remoteValidationError = validateRemoteListener();
+		if (remoteValidationError) {
+			saveError = remoteValidationError;
+			return;
+		}
 		skipping = true;
 		saveError = '';
 		try {
-			await maybeApplyRemoteListener();
 			await setup.complete({
 				agents: [],
 				agent_defaults: effectiveDefaultAccess,
 				proxy_enabled: defaultProxyEnabled,
 				isolation: 'docker'
 			});
-			await goto('/');
+			const redirected = await maybeApplyRemoteListener('/');
+			if (!redirected) {
+				await goto('/');
+			}
 		} catch (error) {
 			saveError = error instanceof Error ? error.message : 'Could not save instance defaults';
 		} finally {
@@ -515,17 +557,16 @@
 	async function createSession() {
 		const needsWorkspace = workspaceMode === 'existing' && !workspacePath.trim();
 		const needsCustomCommand = runnerKind === 'custom' && !runnerCommand.trim();
-		const needsRemoteAck =
-			!isAddSession &&
-			allowRemoteAccess &&
-			((remoteBindAuth === 'none' && !remoteBindTrustAck) ||
-				(remoteBindAuth === 'password' && remoteBindPassword.length < 12));
+		const remoteValidationError = validateRemoteListener();
+		if (remoteValidationError) {
+			saveError = remoteValidationError;
+			return;
+		}
 		if (
 			!agentName.trim() ||
 			needsWorkspace ||
 			!runnerImage.trim() ||
 			needsCustomCommand ||
-			needsRemoteAck ||
 			saving
 		) {
 			return;
@@ -567,7 +608,6 @@
 				const created = await setup.addSession(session);
 				await goto(`/agents/${created.session_id}`);
 			} else {
-				await maybeApplyRemoteListener();
 				const completed = await setup.complete({
 					agents: [session],
 					project_title: resolvedProjectTitle,
@@ -575,11 +615,13 @@
 					proxy_enabled: defaultProxyEnabled,
 					isolation: 'docker'
 				});
-				await goto(
-					completed.project_id
-						? `/projects/${encodeURIComponent(completed.project_id)}`
-						: '/'
-				);
+				const destination = completed.project_id
+					? `/projects/${encodeURIComponent(completed.project_id)}`
+					: '/';
+				const redirected = await maybeApplyRemoteListener(destination);
+				if (!redirected) {
+					await goto(destination);
+				}
 			}
 		} catch (error) {
 			saveError = error instanceof Error ? error.message : 'Could not create the agent';
@@ -596,13 +638,22 @@
 
 		isDesktop = '__TAURI_INTERNALS__' in window;
 
-		const [systemResult, catalogResult, defaultsResult, projectsResult] =
+		const [systemResult, catalogResult, defaultsResult, projectsResult, instanceResult] =
 			await Promise.allSettled([
 				setup.systemInfo(),
 				setup.agentCatalog(),
 				setup.getDefaults(),
-				isAddSession ? projectsApi.list() : Promise.resolve([])
+				isAddSession ? projectsApi.list() : Promise.resolve([]),
+				isAddSession ? Promise.resolve(null) : instanceSettings.get()
 			]);
+
+		if (
+			instanceResult.status === 'fulfilled' &&
+			instanceResult.value?.saved?.port &&
+			instanceResult.value.saved.port > 0
+		) {
+			loadedInstancePort = instanceResult.value.saved.port;
+		}
 
 		if (defaultsResult.status === 'fulfilled' && defaultsResult.value?.agent_defaults) {
 			loadedDefaults = defaultsResult.value.agent_defaults;
@@ -998,7 +1049,7 @@
 								<input type="checkbox" bind:checked={allowRemoteAccess} class="mt-0.5 rounded border-border" />
 								<span>
 									<span class="block font-medium text-foreground">Allow connections from other devices (LAN / tailnet)</span>
-									<span class="text-muted-foreground">Listen on <code>0.0.0.0:8935</code> after next restart so your laptop can connect to this instance.</span>
+									<span class="text-muted-foreground">Listen on <code>0.0.0.0:{loadedInstancePort}</code> after next restart so your laptop can connect to this instance.</span>
 								</span>
 							</label>
 
