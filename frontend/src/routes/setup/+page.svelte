@@ -33,6 +33,23 @@
 	let agentCatalog = $state<AcpAgentCatalogEntry[]>([]);
 	let agentCatalogLoading = $state(true);
 	let runnerOptions = $derived([...agentCatalog, customRunner]);
+	const MIN_VISIBLE_RUNNERS = 4;
+	let harnessExpanded = $state(false);
+	// Installed harnesses are always visible, padded with not-installed ones
+	// to at least MIN_VISIBLE_RUNNERS entries. The selected harness stays
+	// visible even if it would otherwise be collapsed.
+	let visibleRunnerOptions = $derived.by(() => {
+		if (harnessExpanded || runnerOptions.length <= MIN_VISIBLE_RUNNERS) return runnerOptions;
+		const visible: AcpAgentCatalogEntry[] = runnerOptions.filter((runner) => runner.installed);
+		for (const runner of runnerOptions) {
+			if (visible.length >= MIN_VISIBLE_RUNNERS) break;
+			if (!visible.includes(runner)) visible.push(runner);
+		}
+		const selected = runnerOptions.find((runner) => runner.kind === runnerKind);
+		if (selected && !visible.includes(selected)) visible.push(selected);
+		return visible;
+	});
+	let hiddenRunnerCount = $derived(runnerOptions.length - visibleRunnerOptions.length);
 	let runnerKind = $state('codex');
 	let runnerImage = $state('ghcr.io/xpressai/xpressclaw-runner-codex:latest');
 	let runnerModel = $state('');
@@ -279,8 +296,8 @@
 					Detecting installed harnesses...
 				</div>
 			{/if}
-			<div class="grid gap-3 sm:grid-cols-2">
-				{#each runnerOptions as runner}
+			<div id="harness-grid" class="grid gap-3 sm:grid-cols-2">
+				{#each visibleRunnerOptions as runner}
 					<div
 						class="rounded-xl border transition-colors {runnerKind === runner.kind
 							? 'border-primary bg-primary/5 ring-1 ring-primary/20'
@@ -316,6 +333,18 @@
 					</div>
 				{/each}
 			</div>
+			{#if runnerOptions.length > MIN_VISIBLE_RUNNERS}
+				<button
+					type="button"
+					aria-expanded={harnessExpanded}
+					aria-controls="harness-grid"
+					onclick={() => (harnessExpanded = !harnessExpanded)}
+					class="mt-3 inline-flex items-center gap-1.5 text-sm font-medium text-primary hover:underline"
+				>
+					{harnessExpanded ? 'Show fewer harnesses' : `Show ${hiddenRunnerCount} more harness${hiddenRunnerCount === 1 ? '' : 'es'}`}
+					<span class="text-xs transition-transform {harnessExpanded ? 'rotate-180' : ''}" aria-hidden="true">&#9662;</span>
+				</button>
+			{/if}
 		</section>
 
 		<section>
