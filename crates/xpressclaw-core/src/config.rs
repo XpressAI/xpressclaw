@@ -582,9 +582,16 @@ pub fn slugify(name: &str) -> String {
 }
 
 /// Generate a unique internal session ID from project context and harness.
-/// Appends a numeric suffix if the slug already exists.
+/// Avoids duplicating the harness suffix when the context already ends with it,
+/// and appends a numeric suffix if the slug already exists.
 pub fn unique_session_id(context: &str, runner_kind: &str, existing_ids: &[&str]) -> String {
-    let base = slugify(&format!("{context}-{runner_kind}"));
+    let context_slug = slugify(context);
+    let kind_slug = slugify(runner_kind);
+    let base = if context_slug == kind_slug || context_slug.ends_with(&format!("-{kind_slug}")) {
+        context_slug
+    } else {
+        slugify(&format!("{context}-{runner_kind}"))
+    };
 
     if !existing_ids.contains(&base.as_str()) {
         return base;
@@ -600,6 +607,30 @@ pub fn unique_session_id(context: &str, runner_kind: &str, existing_ids: &[&str]
     unreachable!()
 }
 
+/// Default access settings applied to newly created Agents on this instance.
+///
+/// Operators running on a personal laptop typically keep containers guarded
+/// (managed proxy on, host Docker/SSH off by default), while operators running
+/// inside a dedicated VM or trusted private network can choose permissive
+/// defaults and still tighten or relax individual Agents later.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AgentAccessDefaults {
+    pub proxy: crate::proxy::AgentProxyMode,
+    pub container_engine: ContainerEngineAccess,
+    pub ssh_agent_forwarding: bool,
+}
+
+impl Default for AgentAccessDefaults {
+    fn default() -> Self {
+        Self {
+            proxy: crate::proxy::AgentProxyMode::Inherit,
+            container_engine: ContainerEngineAccess::None,
+            ssh_agent_forwarding: false,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SystemConfig {
@@ -612,6 +643,12 @@ pub struct SystemConfig {
     /// volume when a newer host CLI version is detected for an Agent using
     /// host subscription auth/config. Never deletes or rebuilds containers.
     pub auto_update_harnesses: bool,
+    /// Explicitly marks first-run onboarding as completed even when no Agents
+    /// are configured yet (for example after skipping starter-Agent creation
+    /// or deleting the last Agent).
+    pub onboarding_completed: bool,
+    /// Default access capabilities inherited by newly created Agents.
+    pub agent_defaults: AgentAccessDefaults,
 }
 
 /// Instance-local listener and browser authentication settings.
@@ -653,6 +690,8 @@ impl Default for SystemConfig {
             data_dir: home.join(".xpressclaw"),
             workspace_dir: std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
             auto_update_harnesses: true,
+            onboarding_completed: false,
+            agent_defaults: AgentAccessDefaults::default(),
         }
     }
 }
@@ -1068,6 +1107,11 @@ memory:
         assert_eq!(
             unique_session_id("Website", "codex", &["website-codex"]),
             "website-codex-2"
+        );
+        assert_eq!(unique_session_id("OpenCode", "opencode", &[]), "opencode");
+        assert_eq!(
+            unique_session_id("Sandbox Claude", "claude", &[]),
+            "sandbox-claude"
         );
     }
 

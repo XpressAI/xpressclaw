@@ -1,7 +1,7 @@
 <script lang="ts">
 	import { onMount } from 'svelte';
 	import { AlertTriangle, Check, KeyRound, Laptop, LoaderCircle, Pencil, Plus, Server, ShieldCheck, Trash2, X } from '@lucide/svelte';
-	import { auth, health, instanceSettings, setup, type DockerStatus, type InstanceSettings, type LiveConfig } from '$lib/api';
+	import { auth, health, instanceSettings, setup, type AgentAccessDefaults, type DockerStatus, type InstanceSettings, type LiveConfig } from '$lib/api';
 
 	type DesktopProfile = {
 		id: string;
@@ -39,6 +39,11 @@
 	let profileTrustNoAuth = $state(false);
 	let profileSaving = $state(false);
 	let editingProfileId = $state<string | null>(null);
+	let defaultAgentAccess = $state<AgentAccessDefaults | null>(null);
+	let defaultProxyEnabled = $state(true);
+	let defaultsSaving = $state(false);
+	let defaultsError = $state('');
+	let defaultsNotice = $state('');
 	const tunnelCommand = 'ssh -N -L 8935:127.0.0.1:8935 user@control-plane-host';
 	const listenerLabel = (address: string, listenerPort: number) => address.includes(':')
 		? `[${address}]:${listenerPort}`
@@ -79,16 +84,21 @@
 	onMount(async () => {
 		clientAddress = window.location.origin;
 		desktop = '__TAURI_INTERNALS__' in window;
-		const [nextServer, nextConfig, nextRuntime, nextSettings] = await Promise.all([
+		const [nextServer, nextConfig, nextRuntime, nextSettings, nextDefaults] = await Promise.all([
 			health.check().catch(() => null),
 			setup.getConfig().catch(() => null),
 			setup.checkDocker().catch(() => null),
 			instanceSettings.get().catch(() => null),
+			setup.getDefaults().catch(() => null),
 		]);
 		serverInfo = nextServer;
 		config = nextConfig;
 		runtime = nextRuntime;
 		if (nextSettings) applySettings(nextSettings);
+		if (nextDefaults?.agent_defaults) {
+			defaultAgentAccess = { ...nextDefaults.agent_defaults };
+			defaultProxyEnabled = nextDefaults.proxy_enabled;
+		}
 		await loadProfiles();
 	});
 
@@ -202,6 +212,46 @@
 		}
 	}
 
+	async function saveAgentDefaults(event: SubmitEvent) {
+		event.preventDefault();
+		if (!defaultAgentAccess || defaultsSaving) return;
+		defaultsSaving = true;
+		defaultsError = '';
+		defaultsNotice = '';
+		try {
+			const updated = await setup.updateDefaults({
+				agent_defaults: defaultAgentAccess,
+				proxy_enabled: defaultProxyEnabled,
+			});
+			defaultAgentAccess = { ...updated.agent_defaults };
+			defaultProxyEnabled = updated.proxy_enabled;
+			defaultsNotice = 'Default access settings for new Agents saved.';
+		} catch (cause) {
+			defaultsError = cause instanceof Error ? cause.message : 'Could not save default Agent access.';
+		} finally {
+			defaultsSaving = false;
+		}
+	}
+
+	function applyDefaultsPreset(preset: 'guarded' | 'permissive') {
+		if (!defaultAgentAccess) return;
+		if (preset === 'guarded') {
+			defaultProxyEnabled = true;
+			defaultAgentAccess = {
+				proxy: 'inherit',
+				container_engine: 'none',
+				ssh_agent_forwarding: false,
+			};
+		} else {
+			defaultProxyEnabled = false;
+			defaultAgentAccess = {
+				proxy: 'direct',
+				container_engine: 'host',
+				ssh_agent_forwarding: true,
+			};
+		}
+	}
+
 	async function deleteProfile(id: string) {
 		try {
 			const { invoke } = await import('@tauri-apps/api/core');
@@ -309,6 +359,51 @@
 				<div class="mt-3 flex justify-end"><button type="submit" disabled={profileSaving || (profileAuthentication === 'none' && !profileTrustNoAuth)} class="rounded-lg border border-border px-3 py-2 text-sm font-medium disabled:opacity-50">{profileSaving ? 'Saving…' : editingProfileId ? 'Update profile' : 'Save profile'}</button></div>
 			</form>
 		</section>
+	{/if}
+
+	{#if defaultAgentAccess}
+		<form class="rounded-xl border border-border bg-card p-4 shadow-sm" onsubmit={saveAgentDefaults}>
+			<div class="flex flex-wrap items-start justify-between gap-3">
+				<div>
+					<h2 class="text-sm font-semibold">Default access for new Agents</h2>
+					<p class="mt-1 text-xs text-muted-foreground">Applied when creating new Agents on this instance. Existing Agents keep their own runner settings.</p>
+				</div>
+				<div class="flex gap-2">
+					<button type="button" onclick={() => applyDefaultsPreset('guarded')} class="rounded-md border border-border px-2.5 py-1 text-xs hover:bg-accent">Guarded</button>
+					<button type="button" onclick={() => applyDefaultsPreset('permissive')} class="rounded-md border border-border px-2.5 py-1 text-xs hover:bg-accent">Permissive</button>
+				</div>
+			</div>
+			<div class="mt-4 space-y-3 text-sm">
+				<label class="flex cursor-pointer items-start gap-3 rounded-lg border border-border p-3">
+					<input type="checkbox" bind:checked={defaultProxyEnabled} class="mt-1" />
+					<span><span class="block font-medium">Managed network proxy enabled</span><span class="mt-0.5 block text-xs text-muted-foreground">Route new container web traffic through the instance proxy by default. Turn off on a trusted VM for direct network access.</span></span>
+				</label>
+				<label class="flex cursor-pointer items-start gap-3 rounded-lg border border-border p-3">
+					<input
+						type="checkbox"
+						checked={defaultAgentAccess.container_engine === 'host'}
+						onchange={(event) => {
+							if (!defaultAgentAccess) return;
+							const enabled = event.currentTarget.checked;
+							defaultAgentAccess = {
+								...defaultAgentAccess,
+								container_engine: enabled ? 'host' : 'none',
+								proxy: enabled ? 'direct' : defaultAgentAccess.proxy,
+							};
+						}}
+						class="mt-1"
+					/>
+					<span><span class="block font-medium">Host Docker/Podman access by default</span><span class="mt-0.5 block text-xs text-muted-foreground">Allow new Agents to use Docker Compose, Buildx, and the host container engine.</span></span>
+				</label>
+				<label class="flex cursor-pointer items-start gap-3 rounded-lg border border-border p-3">
+					<input type="checkbox" bind:checked={defaultAgentAccess.ssh_agent_forwarding} class="mt-1" />
+					<span><span class="block font-medium">Share host SSH access by default</span><span class="mt-0.5 block text-xs text-muted-foreground">Mount <code>~/.ssh</code> and forward the host SSH agent into new Agents.</span></span>
+				</label>
+			</div>
+			{#if defaultsError}<p class="mt-3 text-sm text-destructive" role="alert">{defaultsError}</p>{/if}
+			{#if defaultsNotice}<p class="mt-3 flex items-center gap-2 text-sm text-emerald-600 dark:text-emerald-400" role="status"><Check size={15} />{defaultsNotice}</p>{/if}
+			<div class="mt-4 flex justify-end"><button type="submit" disabled={defaultsSaving} class="inline-flex items-center gap-2 rounded-lg bg-primary px-4 py-2 text-sm font-semibold text-primary-foreground disabled:opacity-50">{defaultsSaving ? 'Saving…' : 'Save Agent defaults'}</button></div>
+		</form>
 	{/if}
 
 	{#if config}

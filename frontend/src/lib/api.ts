@@ -1426,6 +1426,17 @@ export interface DockerStatus {
 	error: string | null;
 }
 
+export interface AgentAccessDefaults {
+	proxy: 'inherit' | 'direct';
+	container_engine: 'none' | 'host';
+	ssh_agent_forwarding: boolean;
+}
+
+export interface SetupDefaults {
+	agent_defaults: AgentAccessDefaults;
+	proxy_enabled: boolean;
+}
+
 export interface SystemInfo {
 	total_memory_gb: number;
 	available_memory_gb: number;
@@ -1438,6 +1449,7 @@ export interface SystemInfo {
 	os: string;
 	arch: string;
 	working_directory: string | null;
+	home_directory?: string | null;
 	ssh_agent_available: boolean;
 	ssh_agent_socket: string | null;
 }
@@ -1645,21 +1657,71 @@ export const setup = {
 			method: 'POST',
 			body: JSON.stringify({ provider, api_key: apiKey, base_url: baseUrl })
 		}),
+	getDefaults: () => request<SetupDefaults>('/api/setup/defaults'),
+	updateDefaults: (data: { agent_defaults: AgentAccessDefaults; proxy_enabled?: boolean }) =>
+		request<SetupDefaults>('/api/setup/defaults', {
+			method: 'PUT',
+			body: JSON.stringify(data)
+		}),
+	startDocker: () =>
+		request<{ started: boolean }>('/api/setup/start-docker', {
+			method: 'POST',
+			body: '{}'
+		}),
 	complete: (data: {
-		agents: { backend?: string; runner_kind?: string; runner_image?: string; runner_workspace?: string; workspace_mode?: 'existing' | 'managed'; project_name?: string; runner_model?: string; runner_command?: string[]; startup_commands?: string[]; subscription_auth?: boolean; ssh_agent_forwarding?: boolean; runner_container_engine?: 'none' | 'host'; volumes?: string[] }[];
+		agents: {
+			project_id?: string;
+			project_title?: string;
+			backend?: string;
+			runner_kind?: string;
+			runner_image?: string;
+			runner_workspace?: string;
+			workspace_mode?: 'existing' | 'managed';
+			project_name?: string;
+			runner_model?: string;
+			runner_command?: string[];
+			startup_commands?: string[];
+			subscription_auth?: boolean;
+			ssh_agent_forwarding?: boolean;
+			runner_container_engine?: 'none' | 'host';
+			runner_proxy?: 'inherit' | 'direct';
+			runner_memory_limit_mb?: number | null;
+			volumes?: string[];
+		}[];
+		project_title?: string;
+		project_description?: string;
+		agent_defaults?: AgentAccessDefaults;
+		proxy_enabled?: boolean;
 		mcp_servers?: Record<string, unknown>;
 		isolation?: string;
 	}) =>
-		request<{ success: boolean; config_path: string }>('/api/setup/complete', {
+		request<{ success: boolean; config_path: string; project_id?: string | null }>('/api/setup/complete', {
 			method: 'POST',
 			body: JSON.stringify(data)
 		}),
 	addSession: (data: {
-		project_id?: string; backend?: string; runner_kind?: string; runner_image?: string; runner_workspace?: string; workspace_mode?: 'existing' | 'managed'; project_name?: string; runner_model?: string; runner_command?: string[]; startup_commands?: string[]; subscription_auth?: boolean; ssh_agent_forwarding?: boolean; runner_container_engine?: 'none' | 'host'; volumes?: string[];
-	}) => request<{ success: boolean; session: string; session_id: string; title: string; project_id: string | null }>('/api/setup/add-session', {
-		method: 'POST',
-		body: JSON.stringify(data)
-	})
+		project_id?: string;
+		project_title?: string;
+		backend?: string;
+		runner_kind?: string;
+		runner_image?: string;
+		runner_workspace?: string;
+		workspace_mode?: 'existing' | 'managed';
+		project_name?: string;
+		runner_model?: string;
+		runner_command?: string[];
+		startup_commands?: string[];
+		subscription_auth?: boolean;
+		ssh_agent_forwarding?: boolean;
+		runner_container_engine?: 'none' | 'host';
+		runner_proxy?: 'inherit' | 'direct';
+		runner_memory_limit_mb?: number | null;
+		volumes?: string[];
+	}) =>
+		request<{ success: boolean; session: string; session_id: string; title: string; project_id: string | null }>('/api/setup/add-session', {
+			method: 'POST',
+			body: JSON.stringify(data)
+		})
 };
 
 export interface UserProfile {
