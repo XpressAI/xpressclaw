@@ -36,6 +36,7 @@
 	const MEMORY_PRESETS = [1024, 2048, 4096, 8192, 16384, 32768] as const;
 	let memoryMode = $state<'default' | 'unlimited' | 'custom' | string>('default');
 	let customMemoryMb = $state<string | number>('4096');
+	let customMemoryInputEl = $state<HTMLInputElement>();
 	let runtimeName = $state<'docker' | 'podman' | null>(null);
 	let runtimeMemoryTotalMb = $state<number | null>(null);
 	let commandText = $state('');
@@ -423,6 +424,16 @@
 	$effect(() => {
 		if (saveSignal > 0 && saveSignal !== lastSignal) {
 			lastSignal = saveSignal;
+			if (memoryValidationError) {
+				customMemoryInputEl?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+				customMemoryInputEl?.focus();
+				return;
+			}
+			const memoryLimitMb = memoryMode === 'default'
+				? null
+				: memoryMode === 'unlimited'
+					? 0
+					: effectiveMemoryMb;
 			onSave({
 				runner: {
 					kind,
@@ -444,13 +455,7 @@
 					ssh_agent_forwarding: sshAgentForwarding,
 					container_engine: containerEngine,
 					proxy: proxyMode,
-					memory_limit_mb: memoryMode === 'default'
-						? null
-						: memoryMode === 'unlimited'
-							? 0
-							: memoryMode === 'custom'
-								? (effectiveMemoryMb !== null && Number.isFinite(effectiveMemoryMb) ? effectiveMemoryMb : null)
-								: Number(memoryMode)
+					memory_limit_mb: memoryLimitMb
 				},
 				volumes: volumesText.split('\n').map((line) => line.trim()).filter(Boolean)
 			});
@@ -758,6 +763,7 @@
 				<div class="sm:w-44">
 					<label for="runner-memory-custom-mb" class="mb-1 block text-xs font-medium text-muted-foreground">Custom limit (MiB)</label>
 					<input
+						bind:this={customMemoryInputEl}
 						id="runner-memory-custom-mb"
 						type="number"
 						min={MIN_MEMORY_LIMIT_MB}

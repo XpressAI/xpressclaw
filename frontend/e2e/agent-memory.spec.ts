@@ -235,9 +235,22 @@ test('compares agent memory limit against Podman VM RAM and saves custom/preset/
 	expect((patchRequests[0].runner as Record<string, unknown>).memory_limit_mb).toBe(8192);
 	await expect(saveButton).toBeEnabled();
 
-	// Save custom value (6144 MiB)
+	// Invalid custom input (blank or < 512 MiB) blocks saving instead of resetting to default.
 	await select.selectOption('custom');
-	await card.locator('#runner-memory-custom-mb').fill('6144');
+	const customInput = card.locator('#runner-memory-custom-mb');
+	await customInput.fill('');
+	await expect(card.getByRole('alert')).toContainText('Enter at least 512 MiB');
+	await saveButton.click();
+	await expect(customInput).toBeFocused();
+	expect(patchRequests.length).toBe(1);
+
+	await customInput.fill('256');
+	await expect(card.getByRole('alert')).toContainText('Enter at least 512 MiB');
+	await saveButton.click();
+	expect(patchRequests.length).toBe(1);
+
+	// Save custom value (6144 MiB)
+	await customInput.fill('6144');
 	await expect(card.locator('[data-memory-comparison="danger"]')).toContainText('6 GB limit exceeds');
 	await saveButton.click();
 	await expect.poll(() => patchRequests.length).toBe(2);
