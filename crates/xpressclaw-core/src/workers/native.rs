@@ -4186,9 +4186,14 @@ fn build_spec(
         environment.push("DOCKER_HOST=unix:///var/run/docker.sock".to_string());
     }
 
+    let memory_limit = agent
+        .runner
+        .effective_memory_limit_bytes()
+        .map_err(Error::Backend)?;
+
     Ok(ContainerSpec {
         image,
-        memory_limit: Some(4 * 1024 * 1024 * 1024),
+        memory_limit,
         cpu_limit: None,
         environment,
         volumes,
@@ -8550,6 +8555,50 @@ flows:
             .volumes
             .iter()
             .any(|v| v.source == crate::harness_runtime::HARNESS_RUNTIME_VOLUME));
+
+        // Default memory limit is 2 GiB (fits inside default Podman VM).
+        assert_eq!(managed_spec.memory_limit, Some(2 * 1024 * 1024 * 1024));
+
+        // Explicit per-agent memory limit is applied in bytes.
+        let mut high_mem = managed.clone();
+        high_mem.runner.memory_limit_mb = Some(8192);
+        let high_mem_spec = build_spec(
+            &Config::default(),
+            &high_mem,
+            "codex",
+            &docker,
+            &repository,
+            None,
+        )
+        .unwrap();
+        assert_eq!(high_mem_spec.memory_limit, Some(8 * 1024 * 1024 * 1024));
+
+        // Explicit 0 removes the per-container memory cap (unlimited).
+        let mut unlimited = managed.clone();
+        unlimited.runner.memory_limit_mb = Some(0);
+        let unlimited_spec = build_spec(
+            &Config::default(),
+            &unlimited,
+            "codex",
+            &docker,
+            &repository,
+            None,
+        )
+        .unwrap();
+        assert_eq!(unlimited_spec.memory_limit, None);
+
+        // Values below 512 MiB are rejected.
+        let mut too_small = managed.clone();
+        too_small.runner.memory_limit_mb = Some(256);
+        assert!(build_spec(
+            &Config::default(),
+            &too_small,
+            "codex",
+            &docker,
+            &repository,
+            None,
+        )
+        .is_err());
 
         server.abort();
     }

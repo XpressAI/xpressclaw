@@ -221,6 +221,7 @@ pub struct DockerManager {
     runtime_version: Option<String>,
     docker_desktop: bool,
     selinux: bool,
+    memory_total_bytes: Option<u64>,
     installation_id: Option<String>,
 }
 
@@ -306,6 +307,11 @@ impl DockerManager {
             .unwrap_or_default();
         let rootless = has_security_option(security_options, "rootless");
         let selinux = has_security_option(security_options, "selinux");
+        let memory_total_bytes = system_info
+            .as_ref()
+            .and_then(|info| info.mem_total)
+            .and_then(|bytes| u64::try_from(bytes).ok())
+            .filter(|bytes| *bytes > 0);
         info!(
             socket = socket_path.as_ref().map(|path| path.display().to_string()),
             runtime,
@@ -313,6 +319,7 @@ impl DockerManager {
             docker_desktop,
             rootless,
             selinux,
+            memory_total_mb = memory_total_bytes.map(|bytes| bytes / (1024 * 1024)),
             "connected to container runtime"
         );
         Ok(Self {
@@ -325,6 +332,7 @@ impl DockerManager {
             runtime_version,
             docker_desktop,
             selinux,
+            memory_total_bytes,
             installation_id: None,
         })
     }
@@ -383,6 +391,17 @@ impl DockerManager {
 
     pub fn is_rootless(&self) -> bool {
         self.rootless
+    }
+
+    /// Total memory reported by the container runtime (for example, the
+    /// Podman Machine or Docker Desktop VM RAM on macOS/Windows).
+    pub fn memory_total_bytes(&self) -> Option<u64> {
+        self.memory_total_bytes
+    }
+
+    /// Total container runtime memory in MiB, when reported by `info()`.
+    pub fn memory_total_mb(&self) -> Option<u64> {
+        self.memory_total_bytes.map(|bytes| bytes / (1024 * 1024))
     }
 
     /// Check if Docker Desktop is installed (macOS/Windows).
@@ -607,7 +626,7 @@ impl DockerManager {
                     limit / (1024 * 1024)
                 ));
             }
-            detail.push_str(". Reduce the workload's memory use before retrying");
+            detail.push_str(". Increase the agent's container memory limit in Agent settings or reduce the workload's memory use before retrying");
         }
         Some(detail)
     }
@@ -2205,7 +2224,7 @@ pub(crate) mod tests {
         }
         let (docker, _, server) = mock_engine(responses).await;
         assert_eq!(docker.container_exit_detail("oom").await.as_deref(),
-            Some("The agent's container ran out of memory and was killed (exit code 137). The container memory limit was 4096 MiB. Reduce the workload's memory use before retrying"));
+            Some("The agent's container ran out of memory and was killed (exit code 137). The container memory limit was 4096 MiB. Increase the agent's container memory limit in Agent settings or reduce the workload's memory use before retrying"));
         assert_eq!(
             docker.container_exit_detail("kill").await.as_deref(),
             Some("Runner container exited (exit code 137)")
@@ -2409,6 +2428,7 @@ pub(crate) mod tests {
             runtime_version: None,
             docker_desktop: false,
             selinux: false,
+            memory_total_bytes: None,
             installation_id: Some("installation".into()),
             forwarding_lifecycle: Default::default(),
             forwards: Default::default(),

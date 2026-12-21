@@ -239,6 +239,14 @@ pub enum ContainerEngineAccess {
     Host,
 }
 
+/// Default memory limit for native ACP agent containers (2 GiB).
+/// Fits comfortably inside a default Podman Machine VM (~3.78 GiB) so a
+/// runaway process OOM-kills inside its container instead of locking up the VM.
+pub const DEFAULT_NATIVE_MEMORY_LIMIT_MB: u64 = 2048;
+
+/// Minimum explicit non-zero memory limit for a native ACP agent container (512 MiB).
+pub const MIN_NATIVE_MEMORY_LIMIT_MB: u64 = 512;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct NativeRunnerConfig {
@@ -288,6 +296,47 @@ pub struct NativeRunnerConfig {
     /// control plane. Built-in agents select a separate CLI-enabled image.
     pub container_engine: ContainerEngineAccess,
     pub proxy: crate::proxy::AgentProxyMode,
+    /// Container memory limit in MiB. `None` uses `DEFAULT_NATIVE_MEMORY_LIMIT_MB`
+    /// (2048 MiB). `Some(0)` removes the per-container limit (bounded only by
+    /// the container runtime / host).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_limit_mb: Option<u64>,
+}
+
+impl NativeRunnerConfig {
+    /// Validate `memory_limit_mb` before saving or building a container spec.
+    pub fn validate_memory_limit(&self) -> std::result::Result<(), String> {
+        let Some(mb) = self.memory_limit_mb else {
+            return Ok(());
+        };
+        if mb == 0 {
+            return Ok(());
+        }
+        if mb < MIN_NATIVE_MEMORY_LIMIT_MB {
+            return Err(format!(
+                "container memory limit must be at least {MIN_NATIVE_MEMORY_LIMIT_MB} MiB (or 0 for unlimited)"
+            ));
+        }
+        if mb
+            .checked_mul(1024 * 1024)
+            .and_then(|bytes| i64::try_from(bytes).ok())
+            .is_none()
+        {
+            return Err("container memory limit is too large".to_string());
+        }
+        Ok(())
+    }
+
+    /// Resolve the Docker/Podman `HostConfig.memory` byte limit for this runner.
+    /// `None` in the returned `Option` means unlimited (no cgroup memory cap).
+    pub fn effective_memory_limit_bytes(&self) -> std::result::Result<Option<i64>, String> {
+        self.validate_memory_limit()?;
+        match self.memory_limit_mb {
+            None => Ok(Some((DEFAULT_NATIVE_MEMORY_LIMIT_MB * 1024 * 1024) as i64)),
+            Some(0) => Ok(None),
+            Some(mb) => Ok(Some((mb * 1024 * 1024) as i64)),
+        }
+    }
 }
 
 impl Default for NativeRunnerConfig {
@@ -307,6 +356,7 @@ impl Default for NativeRunnerConfig {
             ssh_agent_forwarding: false,
             container_engine: ContainerEngineAccess::None,
             proxy: crate::proxy::AgentProxyMode::Inherit,
+            memory_limit_mb: None,
         }
     }
 }
@@ -1251,5 +1301,29 @@ agents:
 
         a.model = None;
         assert_eq!(a.effective_model(), None);
+    }
+
+    #[test]
+    fn native_runner_memory_limit_resolution_and_validation() {
+        let mut runner = NativeRunnerConfig::default();
+        assert_eq!(
+            runner.effective_memory_limit_bytes().unwrap(),
+            Some(2 * 1024 * 1024 * 1024)
+        );
+
+        runner.memory_limit_mb = Some(8192);
+        assert_eq!(
+            runner.effective_memory_limit_bytes().unwrap(),
+            Some(8 * 1024 * 1024 * 1024)
+        );
+
+        runner.memory_limit_mb = Some(0);
+        assert_eq!(runner.effective_memory_limit_bytes().unwrap(), None);
+
+        runner.memory_limit_mb = Some(256);
+        assert!(runner.effective_memory_limit_bytes().is_err());
+
+        runner.memory_limit_mb = Some(u64::MAX);
+        assert!(runner.effective_memory_limit_bytes().is_err());
     }
 }
