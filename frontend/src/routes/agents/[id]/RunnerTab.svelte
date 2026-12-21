@@ -31,6 +31,14 @@
 	let sshAgentForwardingUnsupportedReason = $state<string | null>(null);
 	let proxyMode = $state<'inherit' | 'direct'>('inherit');
 	let containerEngine = $state<'none' | 'host'>('none');
+	const DEFAULT_MEMORY_LIMIT_MB = 2048;
+	const MIN_MEMORY_LIMIT_MB = 512;
+	const MEMORY_PRESETS = [1024, 2048, 4096, 8192, 16384, 32768] as const;
+	let memoryMode = $state<'default' | 'unlimited' | 'custom' | string>('default');
+	let customMemoryMb = $state<string | number>('4096');
+	let customMemoryInputEl = $state<HTMLInputElement>();
+	let runtimeName = $state<'docker' | 'podman' | null>(null);
+	let runtimeMemoryTotalMb = $state<number | null>(null);
 	let commandText = $state('');
 	let configOptions = $state<AcpConfigOption[]>([]);
 	let sessionConfig = $state<Record<string, string | boolean>>({});
@@ -148,6 +156,77 @@
 		if (!option || !Array.isArray(option.options)) return [];
 		return option.options.flatMap((entry) => 'options' in entry ? entry.options : [entry]);
 	}
+
+	function formatMemoryMb(mb: number): string {
+		if (mb >= 1024) {
+			const gb = mb / 1024;
+			return `${Number.isInteger(gb) ? gb : gb.toFixed(1)} GB`;
+		}
+		return `${mb} MiB`;
+	}
+
+	let effectiveMemoryMb = $derived.by((): number | null => {
+		if (memoryMode === 'default') return DEFAULT_MEMORY_LIMIT_MB;
+		if (memoryMode === 'unlimited') return null;
+		if (memoryMode === 'custom') {
+			const raw = String(customMemoryMb ?? '').trim();
+			if (!raw) return Number.NaN;
+			const parsed = Number(raw);
+			return Number.isFinite(parsed) ? Math.round(parsed) : Number.NaN;
+		}
+		const preset = Number(memoryMode);
+		return Number.isFinite(preset) ? preset : DEFAULT_MEMORY_LIMIT_MB;
+	});
+
+	let memoryValidationError = $derived(
+		memoryMode === 'custom'
+		&& (effectiveMemoryMb === null || !Number.isFinite(effectiveMemoryMb) || effectiveMemoryMb < MIN_MEMORY_LIMIT_MB)
+			? `Enter at least ${MIN_MEMORY_LIMIT_MB} MiB, or choose Unlimited.`
+			: ''
+	);
+
+	let runtimeLabel = $derived(runtimeName === 'podman' ? 'Podman VM' : 'Docker runtime');
+
+	let memoryUsagePercent = $derived(
+		runtimeMemoryTotalMb && effectiveMemoryMb !== null && Number.isFinite(effectiveMemoryMb) && effectiveMemoryMb > 0
+			? Math.round((effectiveMemoryMb / runtimeMemoryTotalMb) * 100)
+			: null
+	);
+
+	let memoryComparison = $derived.by((): { level: 'ok' | 'warn' | 'danger'; message: string; podmanCommand?: string } | null => {
+		if (!runtimeMemoryTotalMb) return null;
+		if (memoryMode === 'unlimited') {
+			return {
+				level: 'warn',
+				message: `Unlimited containers can consume all ${formatMemoryMb(runtimeMemoryTotalMb)} available to your ${runtimeLabel}, which may stall other agents or the container daemon.`
+			};
+		}
+		if (effectiveMemoryMb === null || !Number.isFinite(effectiveMemoryMb) || effectiveMemoryMb < MIN_MEMORY_LIMIT_MB) {
+			return null;
+		}
+		const suggestedVmMb = Math.max(8192, Math.ceil((effectiveMemoryMb * 1.5) / 1024) * 1024);
+		const podmanCommand = runtimeName === 'podman'
+			? `podman machine stop && podman machine set --memory ${suggestedVmMb} && podman machine start`
+			: undefined;
+		if (effectiveMemoryMb > runtimeMemoryTotalMb) {
+			return {
+				level: 'danger',
+				message: `This agent's ${formatMemoryMb(effectiveMemoryMb)} limit exceeds the ${formatMemoryMb(runtimeMemoryTotalMb)} available to your ${runtimeLabel}. A memory spike can freeze the entire ${runtimeLabel} instead of stopping cleanly inside the container.`,
+				podmanCommand
+			};
+		}
+		if (effectiveMemoryMb >= runtimeMemoryTotalMb * 0.8) {
+			return {
+				level: 'warn',
+				message: `This agent can use up to ${memoryUsagePercent}% of the ${formatMemoryMb(runtimeMemoryTotalMb)} available to your ${runtimeLabel}, leaving little headroom for the VM or other agents.`,
+				podmanCommand
+			};
+		}
+		return {
+			level: 'ok',
+			message: `${formatMemoryMb(effectiveMemoryMb)} limit fits within the ${formatMemoryMb(runtimeMemoryTotalMb)} available to your ${runtimeLabel} (${memoryUsagePercent}%).`
+		};
+	});
 
 	function selectDefaultImage() {
 		image = defaultImage();
@@ -271,6 +350,10 @@
 			applyAdvertisedControls(events);
 			serverCatalog = catalog.servers;
 			agentCatalog = agents.agents;
+			runtimeName = docker?.runtime ?? null;
+			runtimeMemoryTotalMb = typeof docker?.memory_total_mb === 'number' && docker.memory_total_mb > 0
+				? docker.memory_total_mb
+				: null;
 			sshAgentForwardingUnsupportedReason =
 				docker?.ssh_agent_forwarding_unsupported_reason ?? null;
 		} catch {
@@ -310,6 +393,17 @@
 			: canonicalHarnessKind(configuredKind);
 		containerEngine = config.runner.container_engine ?? 'none';
 		proxyMode = config.runner.proxy ?? 'inherit';
+		const configuredMemoryMb = config.runner.memory_limit_mb;
+		if (configuredMemoryMb === null || configuredMemoryMb === undefined) {
+			memoryMode = 'default';
+		} else if (configuredMemoryMb === 0) {
+			memoryMode = 'unlimited';
+		} else if ((MEMORY_PRESETS as readonly number[]).includes(configuredMemoryMb)) {
+			memoryMode = String(configuredMemoryMb);
+		} else {
+			memoryMode = 'custom';
+			customMemoryMb = String(configuredMemoryMb);
+		}
 		savedKind = kind;
 		savedContainerEngine = containerEngine;
 		image = isManagedDefaultImage(config.runner.image) ? defaultImage() : config.runner.image;
@@ -330,6 +424,16 @@
 	$effect(() => {
 		if (saveSignal > 0 && saveSignal !== lastSignal) {
 			lastSignal = saveSignal;
+			if (memoryValidationError) {
+				customMemoryInputEl?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+				customMemoryInputEl?.focus();
+				return;
+			}
+			const memoryLimitMb = memoryMode === 'default'
+				? null
+				: memoryMode === 'unlimited'
+					? 0
+					: effectiveMemoryMb;
 			onSave({
 				runner: {
 					kind,
@@ -350,7 +454,8 @@
 					subscription_auth: subscriptionAuth,
 					ssh_agent_forwarding: sshAgentForwarding,
 					container_engine: containerEngine,
-					proxy: proxyMode
+					proxy: proxyMode,
+					memory_limit_mb: memoryLimitMb
 				},
 				volumes: volumesText.split('\n').map((line) => line.trim()).filter(Boolean)
 			});
@@ -614,6 +719,98 @@
 				{/if}
 			</div>
 		</div>
+	</div>
+
+	<div class="ai-card p-5" data-agent-memory-card>
+		<div class="flex flex-wrap items-baseline justify-between gap-2">
+			<h2 class="text-sm font-semibold">Container memory limit</h2>
+			{#if runtimeMemoryTotalMb}
+				<span data-runtime-memory-summary class="text-xs text-muted-foreground">
+					{runtimeLabel} RAM: <strong class="font-medium text-foreground">{formatMemoryMb(runtimeMemoryTotalMb)}</strong> ({runtimeMemoryTotalMb.toLocaleString()} MiB)
+				</span>
+			{/if}
+		</div>
+		<p class="mt-1 text-xs leading-relaxed text-muted-foreground">
+			Caps memory for this agent's container. Defaults to 2 GB so runaway builds or browsers stop cleanly inside the container instead of locking up a smaller Podman or Docker VM. Changes apply automatically on the next turn.
+		</p>
+
+		<div class="mt-4 flex flex-col gap-3 sm:flex-row sm:items-end">
+			<div class="flex-1">
+				<label for="runner-memory-limit" class="mb-1 block text-xs font-medium text-muted-foreground">Memory limit</label>
+				<select
+					id="runner-memory-limit"
+					bind:value={memoryMode}
+					onchange={() => {
+						const raw = String(customMemoryMb ?? '').trim();
+						if (memoryMode === 'custom' && (!raw || Number(raw) < MIN_MEMORY_LIMIT_MB)) {
+							customMemoryMb = String(DEFAULT_MEMORY_LIMIT_MB);
+						}
+					}}
+					class="w-full rounded-md border border-input bg-background px-3 py-2 text-sm outline-none focus:ring-1 focus:ring-ring"
+				>
+					<option value="default">Default (2 GB)</option>
+					<option value="1024">1 GB (1,024 MiB)</option>
+					<option value="2048">2 GB (2,048 MiB)</option>
+					<option value="4096">4 GB (4,096 MiB)</option>
+					<option value="8192">8 GB (8,192 MiB)</option>
+					<option value="16384">16 GB (16,384 MiB)</option>
+					<option value="32768">32 GB (32,768 MiB)</option>
+					<option value="unlimited">Unlimited (bounded by runtime)</option>
+					<option value="custom">Custom (MiB)…</option>
+				</select>
+			</div>
+			{#if memoryMode === 'custom'}
+				<div class="sm:w-44">
+					<label for="runner-memory-custom-mb" class="mb-1 block text-xs font-medium text-muted-foreground">Custom limit (MiB)</label>
+					<input
+						bind:this={customMemoryInputEl}
+						id="runner-memory-custom-mb"
+						type="number"
+						min={MIN_MEMORY_LIMIT_MB}
+						step="256"
+						bind:value={customMemoryMb}
+						class="w-full rounded-md border border-input bg-background px-3 py-2 font-mono text-sm outline-none focus:ring-1 focus:ring-ring"
+					/>
+				</div>
+			{/if}
+		</div>
+
+		{#if memoryValidationError}
+			<p role="alert" class="mt-2 text-xs text-destructive">{memoryValidationError}</p>
+		{/if}
+
+		{#if runtimeMemoryTotalMb && memoryComparison}
+			<div class="mt-4 space-y-2" data-memory-comparison={memoryComparison.level}>
+				{#if memoryUsagePercent !== null}
+					<div class="space-y-1">
+						<div class="flex items-center justify-between text-[11px] text-muted-foreground">
+							<span>Agent limit vs {runtimeLabel} RAM</span>
+							<span class="tabular-nums">{formatMemoryMb(effectiveMemoryMb ?? DEFAULT_MEMORY_LIMIT_MB)} / {formatMemoryMb(runtimeMemoryTotalMb)} ({memoryUsagePercent}%)</span>
+						</div>
+						<div class="h-1.5 w-full overflow-hidden rounded-full bg-secondary">
+							<div
+								class="h-full rounded-full transition-all {memoryComparison.level === 'danger' ? 'bg-destructive' : memoryComparison.level === 'warn' ? 'bg-amber-500' : 'bg-emerald-500'}"
+								style:width="{Math.min(100, Math.max(2, memoryUsagePercent))}%"
+							></div>
+						</div>
+					</div>
+				{/if}
+				<div
+					role={memoryComparison.level === 'ok' ? 'status' : 'alert'}
+					class="rounded-md border px-3 py-2 text-xs leading-relaxed {memoryComparison.level === 'danger'
+						? 'border-destructive/30 bg-destructive/5 text-destructive'
+						: memoryComparison.level === 'warn'
+							? 'border-amber-500/30 bg-amber-500/10 text-amber-700 dark:text-amber-300'
+							: 'border-border bg-secondary/20 text-muted-foreground'}"
+				>
+					<p>{memoryComparison.message}</p>
+					{#if memoryComparison.podmanCommand}
+						<p class="mt-1.5 text-[11px]">To give your Podman VM more RAM on macOS/Windows:</p>
+						<code class="mt-1 block overflow-x-auto rounded bg-background/80 px-2 py-1 font-mono text-[11px] text-foreground">{memoryComparison.podmanCommand}</code>
+					{/if}
+				</div>
+			</div>
+		{/if}
 	</div>
 
 	<div class="ai-card p-5">

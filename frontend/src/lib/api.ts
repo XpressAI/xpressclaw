@@ -641,6 +641,8 @@ export interface NativeRunnerConfig {
 	ssh_agent_forwarding: boolean;
 	container_engine: 'none' | 'host';
 	proxy?: 'inherit' | 'direct';
+	/** Container memory limit in MiB. null/undefined = default (2048 MiB), 0 = unlimited. */
+	memory_limit_mb?: number | null;
 }
 
 export interface LogicalSession {
@@ -1417,6 +1419,8 @@ export interface DockerStatus {
 	version: string | null;
 	socket: string | null;
 	rootless: boolean | null;
+	/** Total memory available to the container runtime (e.g. Podman/Docker VM) in MiB. */
+	memory_total_mb?: number | null;
 	/** Set when this host cannot carry a host SSH agent into a runner. */
 	ssh_agent_forwarding_unsupported_reason: string | null;
 	error: string | null;

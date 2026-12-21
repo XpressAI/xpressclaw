@@ -630,6 +630,9 @@ async fn update_agent_config(
         }
     }
     if let Some(runner) = req.runner {
+        runner
+            .validate_memory_limit()
+            .map_err(|error| (StatusCode::BAD_REQUEST, Json(json!({ "error": error }))))?;
         agent.runner = runner;
     }
     if let Some(mut tools) = req.tools {
@@ -1616,5 +1619,105 @@ mod tests {
                 "GET {uri} must not bump UI revisions"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn update_agent_config_persists_and_validates_memory_limit_mb() {
+        let config_path = std::env::temp_dir().join(format!(
+            "test-xpressclaw-memory-limit-{}.yaml",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let _ = std::fs::remove_file(&config_path);
+
+        let db = Arc::new(Database::open_memory().unwrap());
+        let registry = AgentRegistry::new(db.clone());
+        registry.ensure("atlas", "codex").unwrap();
+
+        let mut config = Config::load_default().unwrap();
+        config.agents.push(AgentConfig {
+            name: "atlas".into(),
+            backend: "codex".into(),
+            runner: NativeRunnerConfig {
+                kind: "codex".into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        let state = AppState::new(Arc::new(config), db, None, config_path.clone(), false);
+        let app = Router::new().nest("/agents", routes()).with_state(state);
+
+        // Valid custom memory limit (8 GiB)
+        let ok = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PATCH")
+                    .uri("/agents/atlas/config")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "runner": {
+                                "kind": "codex",
+                                "memory_limit_mb": 8192
+                            }
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ok.status(), StatusCode::OK);
+        let body = body_json(ok.into_body()).await;
+        assert_eq!(body["agent"]["runner"]["memory_limit_mb"], 8192);
+
+        // Unlimited (0) is accepted
+        let unlimited = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PATCH")
+                    .uri("/agents/atlas/config")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "runner": {
+                                "kind": "codex",
+                                "memory_limit_mb": 0
+                            }
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(unlimited.status(), StatusCode::OK);
+        let unlimited_body = body_json(unlimited.into_body()).await;
+        assert_eq!(unlimited_body["agent"]["runner"]["memory_limit_mb"], 0);
+
+        // Below minimum (256 MiB) is rejected with 400
+        let too_small = app
+            .oneshot(
+                Request::builder()
+                    .method("PATCH")
+                    .uri("/agents/atlas/config")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "runner": {
+                                "kind": "codex",
+                                "memory_limit_mb": 256
+                            }
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(too_small.status(), StatusCode::BAD_REQUEST);
+
+        let _ = std::fs::remove_file(&config_path);
     }
 }

@@ -189,6 +189,7 @@ async fn check_docker() -> Json<Value> {
                 "version": runtime.runtime_version(),
                 "socket": runtime.host_engine_socket().map(|path| path.display().to_string()),
                 "rootless": runtime.is_rootless(),
+                "memory_total_mb": runtime.memory_total_mb(),
                 "ssh_agent_forwarding_unsupported_reason": forwarding.unsupported_reason(),
                 "error": null,
             }))
@@ -201,6 +202,7 @@ async fn check_docker() -> Json<Value> {
             "version": null,
             "socket": null,
             "rootless": null,
+            "memory_total_mb": null,
             "ssh_agent_forwarding_unsupported_reason": null,
             "error": error.to_string(),
         })),
@@ -804,6 +806,7 @@ struct AgentSetup {
     subscription_auth: Option<bool>,
     ssh_agent_forwarding: Option<bool>,
     runner_container_engine: Option<ContainerEngineAccess>,
+    runner_memory_limit_mb: Option<u64>,
     volumes: Option<Vec<String>>,
     #[serde(default)]
     mcp_servers: std::collections::HashMap<String, McpServerConfig>,
@@ -890,6 +893,7 @@ fn runner_from_setup(setup: &AgentSetup) -> NativeRunnerConfig {
         ssh_agent_forwarding: setup.ssh_agent_forwarding.unwrap_or(false),
         container_engine,
         proxy: Default::default(),
+        memory_limit_mb: setup.runner_memory_limit_mb,
     }
 }
 
@@ -900,6 +904,7 @@ fn validate_runner(runner: &NativeRunnerConfig) -> Result<(), String> {
     if runner.kind == "custom" && runner.command.is_empty() {
         return Err("custom ACP agents require a server command".to_string());
     }
+    runner.validate_memory_limit()?;
     Ok(())
 }
 
