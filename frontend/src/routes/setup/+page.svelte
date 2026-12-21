@@ -1078,9 +1078,10 @@
 							Adding Agent to Project: <strong class="text-foreground">{matchedProject?.name ?? targetProjectId}</strong>
 						</div>
 					{:else}
-						<label class="block">
-							<span class="mb-1.5 block text-xs font-medium text-foreground">Project</span>
+						<div>
+							<label for="existing-project-select" class="mb-1.5 block text-xs font-medium text-foreground">Project</label>
 							<select
+								id="existing-project-select"
 								bind:value={selectedExistingProjectId}
 								class="w-full rounded-lg border border-input bg-background px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-ring"
 							>
@@ -1088,7 +1089,7 @@
 									<option value={project.id}>{project.name}</option>
 								{/each}
 							</select>
-						</label>
+						</div>
 					{/if}
 				{:else}
 					<label class="block">

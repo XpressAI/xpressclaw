@@ -712,6 +712,23 @@ async fn put_defaults(
     if let Some(proxy_enabled) = req.proxy_enabled {
         next.proxy.enabled = proxy_enabled;
     }
+    if next.proxy.enabled && !current.proxy.enabled {
+        let conflicts = current
+            .agents
+            .iter()
+            .filter(|agent| {
+                next.proxy.applies_to(agent.runner.proxy)
+                    && agent.runner.container_engine == ContainerEngineAccess::Host
+            })
+            .map(|agent| agent.name.as_str())
+            .collect::<Vec<_>>();
+        if !conflicts.is_empty() {
+            return Err(bad_request(format!(
+                "Set these Agents to Connect directly or disable their host container-engine access before enabling the proxy: {}",
+                conflicts.join(", ")
+            )));
+        }
+    }
     if next.proxy.enabled
         && next.system.agent_defaults.container_engine == ContainerEngineAccess::Host
         && next.system.agent_defaults.proxy == AgentProxyMode::Inherit
@@ -3862,5 +3879,60 @@ mod tests {
         assert_eq!(get_resp.status(), StatusCode::OK);
         let fetched = body_json(get_resp.into_body()).await;
         assert_eq!(fetched, body);
+    }
+
+    #[tokio::test]
+    async fn put_defaults_rejects_enabling_proxy_when_existing_agent_conflicts() {
+        let root = tempfile::tempdir().unwrap();
+        let config_path = root.path().join("xpressclaw.yaml");
+        let mut config = Config::default();
+        config.proxy.enabled = false;
+        config.agents.push(AgentConfig {
+            name: "host-codex".into(),
+            backend: "codex".into(),
+            runner: NativeRunnerConfig {
+                kind: "codex".into(),
+                container_engine: ContainerEngineAccess::Host,
+                proxy: AgentProxyMode::Inherit,
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        let state = AppState::new(
+            Arc::new(config),
+            Arc::new(Database::open_memory().unwrap()),
+            None,
+            config_path.clone(),
+            true,
+        );
+        let app = Router::new()
+            .nest("/setup", routes())
+            .with_state(state.clone());
+
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri("/setup/defaults")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "proxy_enabled": true,
+                            "agent_defaults": {
+                                "proxy": "inherit",
+                                "container_engine": "none",
+                                "ssh_agent_forwarding": false
+                            }
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        let body = body_json(resp.into_body()).await;
+        assert!(body["error"].as_str().unwrap().contains("host-codex"));
+        assert!(!state.config().proxy.enabled);
     }
 }
