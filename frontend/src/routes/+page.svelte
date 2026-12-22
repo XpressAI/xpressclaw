@@ -626,13 +626,6 @@
 							<ImageAttachmentPreviews attachments={imagePreviews} onremove={(index) => (imageAttachments = imageAttachments.filter((_, itemIndex) => itemIndex !== index))} />
 
 							<div class="flex min-h-10 items-center gap-2 px-3 pb-2">
-								{#if composerMode === 'agent' || workflowGoalInput}
-									{#key composerMode + selectedWorkflow}<DictationButton bind:error={dictationError} disabled={sending} ontranscript={(text) => {
-										const draft = message.trimEnd() ? `${message.trimEnd()} ${text}` : text;
-										if (composerMode === 'workflow' && workflowGoalInput) setWorkflowInputValue('goal', workflowGoalInput, draft);
-										else message = draft;
-									}} />{/key}
-								{/if}
 								{#if composerMode === 'agent'}
 									<input bind:this={imageInput} type="file" accept={IMAGE_FILE_ACCEPT} multiple onchange={handleImageInput} class="hidden" />
 									<button type="button" onclick={() => imageInput?.click()} disabled={sending || Boolean(selectedConversation) || imageAttachments.length >= MAX_IMAGE_ATTACHMENTS} aria-label="Attach images" title={selectedConversation ? 'Attach files in the conversation before creating linked work' : 'Attach images (you can also paste)'}
@@ -660,6 +653,13 @@
 								{:else}
 									<span class="text-[11px] text-muted-foreground">{workflowInputEntries.length} input{workflowInputEntries.length === 1 ? '' : 's'}</span>
 									<div class="flex-1"></div>
+								{/if}
+								{#if composerMode === 'agent' || workflowGoalInput}
+									{#key composerMode + selectedWorkflow}<DictationButton bind:error={dictationError} disabled={sending} ontranscript={(text) => {
+										const draft = message.trimEnd() ? `${message.trimEnd()} ${text}` : text;
+										if (composerMode === 'workflow' && workflowGoalInput) setWorkflowInputValue('goal', workflowGoalInput, draft);
+										else message = draft;
+									}} />{/key}
 								{/if}
 								<button type="button" onclick={send} aria-label={composerMode === 'workflow' ? 'Run workflow' : 'Send work'} title={composerMode === 'workflow' ? 'Run workflow' : 'Send work'} disabled={!canSend}
 									class="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-primary text-primary-foreground transition-[background-color,transform] hover:bg-primary/90 enabled:active:scale-95 disabled:cursor-not-allowed disabled:opacity-30">

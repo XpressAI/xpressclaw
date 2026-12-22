@@ -139,6 +139,11 @@
 
 {#if $speechSettings?.enabled}
 	<div class="relative flex items-center gap-1">
+		<!-- The status sits before the button so the microphone stays beside Send while recording. -->
+		{#if phase !== 'idle'}
+			<span class="text-xs text-muted-foreground" role="status">{phase === 'recording' ? 'Recording…' : phase === 'permission' ? 'Microphone…' : 'Transcribing…'}</span>
+			<button type="button" onclick={cancel} aria-label="Cancel dictation" title="Cancel dictation" class="rounded p-1 text-muted-foreground hover:text-foreground"><X size={14} /></button>
+		{/if}
 		<button
 			type="button"
 			onclick={() => phase === 'recording' ? finish() : start()}
@@ -151,9 +156,5 @@
 			{:else if phase === 'permission' || phase === 'transcribing'}<LoaderCircle size={15} class="animate-spin" />
 			{:else}<Mic size={16} />{/if}
 		</button>
-		{#if phase !== 'idle'}
-			<span class="text-xs text-muted-foreground" role="status">{phase === 'recording' ? 'Recording…' : phase === 'permission' ? 'Microphone…' : 'Transcribing…'}</span>
-			<button type="button" onclick={cancel} aria-label="Cancel dictation" title="Cancel dictation" class="rounded p-1 text-muted-foreground hover:text-foreground"><X size={14} /></button>
-		{/if}
 	</div>
 {/if}

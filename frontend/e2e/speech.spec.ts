@@ -180,8 +180,21 @@ for (const [path, mime, extension] of [
 		await page.goto(path);
 		const draft = page.locator('textarea').first();
 		await draft.fill('Typed words');
-		await page.getByRole('button', { name: 'Dictate message' }).click();
+		// The microphone is the control immediately before Send in every composer,
+		// and it stays there while the recording status is shown.
+		const microphone = page.getByRole('button', { name: 'Dictate message' });
+		const sendButton = page.getByRole('button', { name: /^Send( message| work)?$/ });
+		const gapToSend = async (control: typeof microphone) => {
+			const [microphoneBox, sendBox] = [await control.boundingBox(), await sendButton.boundingBox()];
+			expect(Math.abs((microphoneBox!.y + microphoneBox!.height / 2) - (sendBox!.y + sendBox!.height / 2))).toBeLessThan(2);
+			return sendBox!.x - (microphoneBox!.x + microphoneBox!.width);
+		};
+		const idleGap = await gapToSend(microphone);
+		expect(idleGap).toBeGreaterThanOrEqual(0);
+		expect(idleGap).toBeLessThanOrEqual(16);
+		await microphone.click();
 		await expect(page.getByRole('status').filter({ hasText: 'Recording' })).toBeVisible();
+		expect(await gapToSend(page.getByRole('button', { name: 'Finish dictation' }))).toBe(idleGap);
 		await page.getByRole('button', { name: 'Finish dictation' }).click();
 		await expect(draft).toHaveValue('Typed words dictated words');
 		expect(uploads).toBe(1);
