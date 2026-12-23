@@ -787,12 +787,37 @@ impl TaskThreadManager {
                 return Ok(());
             }
         }
+        let active_pr_status: Option<String> = if attempt_status == "cancelled" {
+            conn.query_row(
+                "SELECT CASE
+                            WHEN EXISTS(
+                                SELECT 1 FROM task_pull_requests pr
+                                JOIN tasks t ON t.id = pr.task_id
+                                WHERE COALESCE(pr.thread_id, t.default_thread_id, pr.task_id) = ?1
+                                  AND pr.number > 0
+                                  AND pr.status = 'attention'
+                            ) THEN 'waiting_for_input'
+                            WHEN EXISTS(
+                                SELECT 1 FROM task_pull_requests pr
+                                JOIN tasks t ON t.id = pr.task_id
+                                WHERE COALESCE(pr.thread_id, t.default_thread_id, pr.task_id) = ?1
+                                  AND pr.number > 0
+                                  AND pr.status = 'waiting'
+                            ) THEN 'idle'
+                            ELSE NULL
+                        END",
+                [thread_id],
+                |row| row.get(0),
+            )?
+        } else {
+            None
+        };
         let thread_status = match attempt_status {
             "queued" => "queued",
             "preparing" | "running" | "review" => "in_progress",
             "waiting_for_input" => "waiting_for_input",
             "failed" => "blocked",
-            "cancelled" => "cancelled",
+            "cancelled" => active_pr_status.as_deref().unwrap_or("cancelled"),
             "completed" | "interrupted" => "idle",
             _ => return Ok(()),
         };
@@ -800,7 +825,8 @@ impl TaskThreadManager {
         conn.execute(
             "UPDATE task_threads
              SET status = CASE
-                     WHEN status IN ('completed', 'cancelled') AND ?1 = 'idle' THEN status
+                     WHEN status IN ('completed', 'cancelled')
+                          AND ?1 IN ('idle', 'waiting_for_input') THEN status
                      ELSE ?1
                  END,
                  active_attempt_id = ?2,
@@ -915,5 +941,122 @@ mod tests {
             .is_err());
 
         assert_eq!(threads.list(&task.id).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn cancelling_attempt_preserves_thread_owning_active_pr_monitor() {
+        let db = setup_db();
+        let board = TaskBoard::new(db.clone());
+        let threads = TaskThreadManager::new(db.clone());
+        let sessions = crate::sessions::SessionManager::new(db.clone());
+        let queue = crate::tasks::queue::TaskQueue::new(db.clone());
+
+        let task = board
+            .create(&CreateTask {
+                title: "Secondary thread PR task".into(),
+                agent_id: Some("planner".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        let secondary = threads
+            .create(
+                &task.id,
+                &CreateTaskThread {
+                    title: Some("Implementation".into()),
+                    agent_id: Some("coder".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let queued = queue
+            .enqueue_for_thread(&task.id, &secondary.id, "coder")
+            .unwrap();
+        let claimed = queue.claim("coder").unwrap().unwrap();
+        assert_eq!(claimed.id, queued.id);
+        let attempt_id = claimed.attempt_id.unwrap();
+
+        // Register an active PR monitor owned by the secondary thread.
+        db.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO task_pull_requests
+                    (task_id, agent_id, thread_id, owner, repo, number, url, status,
+                     started_at, expires_at, next_poll_at, poll_interval_seconds)
+                 VALUES (?1, 'coder', ?2, 'XpressAI', 'xpressclaw', 42,
+                         'https://github.com/XpressAI/xpressclaw/pull/42', 'waiting',
+                         CURRENT_TIMESTAMP, datetime('now', '+1 day'), CURRENT_TIMESTAMP, 60)",
+                rusqlite::params![task.id, secondary.id],
+            )
+        })
+        .unwrap();
+
+        // Cancelling only the live attempt must keep the secondary thread open
+        // so its PR monitor remains owned by `coder` rather than drifting to Main.
+        sessions
+            .transition_attempt(
+                &attempt_id,
+                "cancelled",
+                "Work cancelled by user",
+                None,
+                None,
+            )
+            .unwrap();
+        db.with_conn(|conn| {
+            conn.execute(
+                "UPDATE task_queue SET status = 'failed' WHERE id = ?1",
+                [claimed.id],
+            )
+        })
+        .unwrap();
+
+        let reloaded = threads.get(&secondary.id).unwrap();
+        assert_eq!(reloaded.status, "idle");
+        assert_eq!(reloaded.active_attempt_id, None);
+
+        let reviews = crate::workers::github_review::GithubReviewManager::new(db.clone());
+        assert_eq!(
+            reviews.gate(&task.id).unwrap(),
+            crate::workers::github_review::GithubReviewGate::Waiting
+        );
+        let (pr_agent, pr_thread, pr_status): (String, Option<String>, String) = db
+            .with_conn(|conn| {
+                conn.query_row(
+                    "SELECT agent_id, thread_id, status FROM task_pull_requests
+                     WHERE task_id = ?1 AND number = 42",
+                    [&task.id],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )
+            })
+            .unwrap();
+        assert_eq!(pr_agent, "coder");
+        assert_eq!(pr_thread.as_deref(), Some(secondary.id.as_str()));
+        assert_eq!(pr_status, "waiting");
+
+        // When the owned PR requires user attention, cancelling a follow-up
+        // attempt preserves the thread in `waiting_for_input`.
+        db.with_conn(|conn| {
+            conn.execute(
+                "UPDATE task_pull_requests SET status = 'attention'
+                 WHERE task_id = ?1 AND number = 42",
+                [&task.id],
+            )
+        })
+        .unwrap();
+        let queued2 = queue
+            .enqueue_for_thread(&task.id, &secondary.id, "coder")
+            .unwrap();
+        let claimed2 = queue.claim("coder").unwrap().unwrap();
+        assert_eq!(claimed2.id, queued2.id);
+        sessions
+            .transition_attempt(
+                claimed2.attempt_id.as_deref().unwrap(),
+                "cancelled",
+                "Work cancelled by user",
+                None,
+                None,
+            )
+            .unwrap();
+        let reloaded_attention = threads.get(&secondary.id).unwrap();
+        assert_eq!(reloaded_attention.status, "waiting_for_input");
+        assert_eq!(reloaded_attention.active_attempt_id, None);
     }
 }
