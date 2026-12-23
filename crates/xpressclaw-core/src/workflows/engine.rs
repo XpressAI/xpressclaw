@@ -1314,19 +1314,12 @@ impl WorkflowEngine {
                     .and_then(|c| c.get("origin"))
                     .and_then(Value::as_str)
                     == Some("workflow");
-                let review_clear = matches!(
-                    crate::workers::github_review::GithubReviewManager::new(self.db.clone())
-                        .gate(&root_task_id),
-                    Ok(crate::workers::github_review::GithubReviewGate::None
-                        | crate::workers::github_review::GithubReviewGate::Satisfied)
-                );
-                let subtasks_clear = board.subtasks_complete(&root_task_id).unwrap_or(false);
                 if is_workflow_owned
-                    && review_clear
-                    && subtasks_clear
                     && !matches!(task.status, TaskStatus::Completed | TaskStatus::Cancelled)
                 {
-                    let _ = board.update_status(&root_task_id, "completed", None);
+                    // Atomically enforce PR review gates, blocking subtasks, and
+                    // active sibling attempts before marking the root completed.
+                    let _ = board.complete_and_roll_up(&root_task_id, None);
                 }
             }
         }

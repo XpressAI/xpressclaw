@@ -1490,7 +1490,8 @@ impl TaskBoard {
                     [task_id],
                     |row| row.get(0),
                 )?;
-                if multi_thread {
+                if multi_thread && !Self::is_completed_workflow_root_on_conn(&transaction, task_id)?
+                {
                     transaction.commit()?;
                     return Ok(None);
                 }
@@ -1522,6 +1523,9 @@ impl TaskBoard {
                 "SELECT EXISTS(
                     SELECT 1 FROM work_attempts WHERE task_id = ?1
                     AND status IN ('queued', 'preparing', 'running', 'waiting_for_input', 'review')
+                ) OR EXISTS(
+                    SELECT 1 FROM task_queue WHERE task_id = ?1
+                    AND status IN ('queued', 'running')
                 )",
                 [task_id],
                 |row| row.get(0),
@@ -1558,6 +1562,37 @@ impl TaskBoard {
             transaction.commit()?;
             Ok(Some(task))
         })
+    }
+
+    /// Returns true when `task_id` is a workflow-created root task whose
+    /// workflow instance has already completed and has no active/waiting
+    /// workflow runs still attached.
+    pub fn is_completed_workflow_root(&self, task_id: &str) -> Result<bool> {
+        self.db
+            .with_conn(|conn| Self::is_completed_workflow_root_on_conn(conn, task_id))
+    }
+
+    fn is_completed_workflow_root_on_conn(
+        conn: &rusqlite::Connection,
+        task_id: &str,
+    ) -> Result<bool> {
+        let completed: Option<bool> = conn.query_row(
+            "SELECT json_extract(context, '$.origin') = 'workflow'
+                AND EXISTS (
+                    SELECT 1 FROM workflow_step_executions e
+                    JOIN workflow_instances i ON i.id = e.instance_id
+                    WHERE e.task_id = ?1 AND i.status = 'completed'
+                )
+                AND NOT EXISTS (
+                    SELECT 1 FROM workflow_step_executions e
+                    JOIN workflow_instances i ON i.id = e.instance_id
+                    WHERE e.task_id = ?1 AND i.status IN ('running', 'waiting')
+                )
+             FROM tasks WHERE id = ?1",
+            [task_id],
+            |row| row.get(0),
+        )?;
+        Ok(completed.unwrap_or(false))
     }
 
     /// Update the active workflow/pipeline stage label on a Task.

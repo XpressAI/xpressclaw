@@ -2522,25 +2522,17 @@ fn finalize_successful_task_attempt(
     } else if review_gate == crate::workers::github_review::GithubReviewGate::NeedsInput {
         board.update_status(task_id, "waiting_for_input", status_agent)?;
         Ok(Vec::new())
-    } else if multi_thread_task {
-        // Multi-thread tasks normally remain open until the user or an attached
-        // workflow completes the overall work item (ADR-050). However, if the
-        // task had monitored pull requests and every one is now approved/merged
-        // (for instance when PR approval landed while a sibling thread was still
-        // finishing), re-evaluate completion now that the last attempt retired.
-        let pr_satisfied = crate::workers::github_review::GithubReviewManager::new(db.clone())
-            .has_satisfied_pull_requests(task_id)?;
-        if pr_satisfied && board.subtasks_complete(task_id)? {
-            board.complete_and_roll_up_with(task_id, None, |completed| {
-                advance_workflow(db, &completed.id, "completed", output);
-                Ok(())
-            })
-        } else {
-            board.update_status(task_id, "in_progress", None)?;
-            Ok(Vec::new())
-        }
+    } else if multi_thread_task
+        && !board.is_completed_workflow_root(task_id)?
+        && !crate::workers::github_review::GithubReviewManager::new(db.clone())
+            .has_satisfied_pull_requests(task_id)?
+    {
+        // Multi-thread tasks remain open until the user, an attached workflow,
+        // or satisfied PR review gates complete the overall work item (ADR-050).
+        board.update_status(task_id, "in_progress", None)?;
+        Ok(Vec::new())
     } else if board.subtasks_complete(task_id)? {
-        board.complete_and_roll_up_with(task_id, Some(agent_id), |completed| {
+        board.complete_and_roll_up_with(task_id, status_agent, |completed| {
             advance_workflow(db, &completed.id, "completed", output);
             Ok(())
         })
