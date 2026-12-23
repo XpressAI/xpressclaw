@@ -1186,8 +1186,9 @@ fn finalize_if_satisfied(
         }
 
         transaction.execute(
-            "INSERT INTO task_messages (task_id, role, content) VALUES (?1, 'assistant', ?2)",
-            rusqlite::params![item.task_id, message],
+            "INSERT INTO task_messages (task_id, thread_id, role, content)
+             VALUES (?1, COALESCE(?2, (SELECT default_thread_id FROM tasks WHERE id = ?1), ?1), 'assistant', ?3)",
+            rusqlite::params![item.task_id, item.thread_id, message],
         )?;
         let changed = transaction.execute(
             "UPDATE tasks SET status = 'completed', updated_at = ?1, completed_at = ?1
@@ -1199,6 +1200,12 @@ fn finalize_if_satisfied(
                 "review completion lost ownership of the task status transition".into(),
             ));
         }
+        crate::tasks::threads::TaskThreadManager::close_open_threads_in_transaction(
+            &transaction,
+            &item.task_id,
+            "completed",
+            &completed_at,
+        )?;
         transaction.commit()?;
         Ok(Some((agent_id, parent_task_id)))
     })?;

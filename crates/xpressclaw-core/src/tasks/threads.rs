@@ -612,6 +612,22 @@ impl TaskThreadManager {
                             .into(),
                     ));
                 }
+                let has_active_pull_request: bool = tx.query_row(
+                    "SELECT EXISTS(
+                        SELECT 1 FROM task_pull_requests
+                        WHERE task_id = ?1
+                          AND COALESCE(thread_id, task_id) = ?2
+                          AND status IN ('waiting', 'attention')
+                     )",
+                    rusqlite::params![task_id, resolved_id],
+                    |row| row.get(0),
+                )?;
+                if has_active_pull_request {
+                    return Err(Error::Task(
+                        "cannot change or clear thread assignment while pull-request review monitoring is active"
+                            .into(),
+                    ));
+                }
             }
             tx.execute(
                 "UPDATE task_threads SET agent_id = ?1, updated_at = ?2 WHERE id = ?3",

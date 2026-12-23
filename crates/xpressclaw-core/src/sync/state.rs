@@ -23,8 +23,8 @@ use super::model::{
     PortableBudgetSettings, PortableConversation, PortableConversationMessage, PortableLlmSettings,
     PortableMemoryLink, PortableMemoryNote, PortableParticipant, PortableProject,
     PortableRateLimitSettings, PortableRunnerSettings, PortableSnapshot, PortableTask,
-    PortableTaskDependency, PortableTaskMessage, PortableWakeOnSettings, PortableWorkflow,
-    StoreDescriptor, CONVERSATION_MESSAGE_DELETED_AT_KEY, STORE_VERSION,
+    PortableTaskDependency, PortableTaskMessage, PortableTaskThread, PortableWakeOnSettings,
+    PortableWorkflow, StoreDescriptor, CONVERSATION_MESSAGE_DELETED_AT_KEY, STORE_VERSION,
 };
 
 #[cfg(test)]
@@ -280,7 +280,8 @@ fn export_transaction(
         connection,
         "SELECT id, title, description, status, priority, task_type, hidden,
                 agent_id, parent_task_id, conversation_id, created_at, updated_at,
-                completed_at, provenance, blocks_parent, start_after, backlog, position
+                completed_at, provenance, blocks_parent, start_after, backlog, position,
+                default_thread_id, stage
          FROM tasks
          WHERE project_id = ?1 AND hidden = 0 AND UPPER(task_type) <> 'IDLE'
            AND provenance != 'native_plan'
@@ -306,6 +307,9 @@ fn export_transaction(
                 start_after: row.get(15)?,
                 backlog: row.get(16)?,
                 position: row.get(17)?,
+                default_thread_id: row.get(18)?,
+                stage: row.get(19)?,
+                threads: Vec::new(),
             })
         },
     )?;
@@ -313,6 +317,46 @@ fn export_transaction(
         .iter()
         .map(|agent| agent.id.as_str())
         .collect::<std::collections::HashSet<_>>();
+    let raw_threads = query_records(
+        connection,
+        "SELECT th.task_id, th.id, th.title, th.kind, th.agent_id, th.status,
+                th.fork_source_thread_id, th.sort_order, th.created_at, th.updated_at,
+                th.completed_at
+         FROM task_threads th
+         JOIN tasks t ON t.id = th.task_id
+         WHERE t.project_id = ?1 AND t.hidden = 0 AND UPPER(t.task_type) <> 'IDLE'
+           AND t.provenance != 'native_plan'
+         ORDER BY th.task_id, th.sort_order, th.created_at, th.id",
+        [&manifest.project_id],
+        |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                PortableTaskThread {
+                    id: row.get(1)?,
+                    title: row.get(2)?,
+                    kind: row.get(3)?,
+                    agent_id: row.get(4)?,
+                    status: row.get(5)?,
+                    fork_source_thread_id: row.get(6)?,
+                    sort_order: row.get(7)?,
+                    created_at: row.get(8)?,
+                    updated_at: row.get(9)?,
+                    completed_at: row.get(10)?,
+                },
+            ))
+        },
+    )?;
+    let mut threads_by_task: HashMap<String, Vec<PortableTaskThread>> = HashMap::new();
+    for (task_id, mut thread) in raw_threads {
+        if thread
+            .agent_id
+            .as_deref()
+            .is_some_and(|agent_id| !portable_agent_ids.contains(agent_id))
+        {
+            thread.agent_id = None;
+        }
+        threads_by_task.entry(task_id).or_default().push(thread);
+    }
     for task in &mut tasks {
         if task
             .agent_id
@@ -320,6 +364,27 @@ fn export_transaction(
             .is_some_and(|agent_id| !portable_agent_ids.contains(agent_id))
         {
             task.agent_id = None;
+        }
+        if let Some(mut task_threads) = threads_by_task.remove(&task.id) {
+            let valid_ids: std::collections::HashSet<String> =
+                task_threads.iter().map(|t| t.id.clone()).collect();
+            for thread in &mut task_threads {
+                if thread
+                    .fork_source_thread_id
+                    .as_deref()
+                    .is_some_and(|src| !valid_ids.contains(src))
+                {
+                    thread.fork_source_thread_id = None;
+                }
+            }
+            if task
+                .default_thread_id
+                .as_deref()
+                .is_some_and(|tid| !valid_ids.contains(tid))
+            {
+                task.default_thread_id = task_threads.first().map(|t| t.id.clone());
+            }
+            task.threads = task_threads;
         }
     }
     let portable_task_ids = tasks
@@ -569,6 +634,7 @@ fn export_task_messages(
     struct LocalMessage {
         id: i64,
         task_id: String,
+        thread_id: Option<String>,
         agent_id: Option<String>,
         role: String,
         content: String,
@@ -580,7 +646,7 @@ fn export_task_messages(
     let messages = query_records(
         connection,
         "SELECT message.id, message.task_id, message.role, message.content, message.timestamp,
-                sync.record_id, sync.parent_record_id, message.agent_id
+                sync.record_id, sync.parent_record_id, message.agent_id, message.thread_id
          FROM task_messages message
          JOIN tasks task ON task.id = message.task_id
          LEFT JOIN task_message_sync sync ON sync.message_id = message.id
@@ -598,6 +664,7 @@ fn export_task_messages(
                 record_id: row.get(5)?,
                 parent_record_id: row.get(6)?,
                 agent_id: row.get(7)?,
+                thread_id: row.get(8)?,
             })
         },
     )?;
@@ -620,6 +687,7 @@ fn export_task_messages(
             record_id,
             parent_record_id,
             task_id: message.task_id,
+            thread_id: message.thread_id,
             agent_id: message.agent_id,
             role: message.role,
             content: message.content,
@@ -1262,12 +1330,17 @@ fn import_conversations(connection: &Connection, snapshot: &PortableSnapshot) ->
 
 fn import_tasks(connection: &Connection, snapshot: &PortableSnapshot) -> Result<()> {
     for task in &snapshot.tasks {
+        let default_thread_id = task
+            .default_thread_id
+            .as_deref()
+            .unwrap_or(task.id.as_str());
         connection.execute(
             "INSERT INTO tasks
                 (id, title, description, status, priority, agent_id, parent_task_id,
                  conversation_id, project_id, created_at, updated_at, completed_at,
-                 task_type, hidden, provenance, blocks_parent, start_after, backlog, position)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, NULL, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)
+                 task_type, hidden, provenance, blocks_parent, start_after, backlog, position,
+                 default_thread_id, stage)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, NULL, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20)
              ON CONFLICT(id) DO UPDATE SET
                 title = excluded.title,
                 description = excluded.description,
@@ -1284,7 +1357,9 @@ fn import_tasks(connection: &Connection, snapshot: &PortableSnapshot) -> Result<
                 blocks_parent = excluded.blocks_parent,
                 start_after = excluded.start_after,
                 backlog = excluded.backlog,
-                position = excluded.position",
+                position = excluded.position,
+                default_thread_id = COALESCE(excluded.default_thread_id, tasks.default_thread_id),
+                stage = excluded.stage",
             params![
                 task.id,
                 task.title,
@@ -1303,9 +1378,69 @@ fn import_tasks(connection: &Connection, snapshot: &PortableSnapshot) -> Result<
                 task.blocks_parent,
                 crate::tasks::planning::normalize_start_after(task.start_after.as_deref())?,
                 task.backlog,
-                task.position
+                task.position,
+                default_thread_id,
+                task.stage
             ],
         )?;
+        // Ensure a default thread exists even when importing a legacy snapshot
+        // that predates Task Threads.
+        let default_status = if task.status == "pending" {
+            "idle"
+        } else {
+            task.status.as_str()
+        };
+        connection.execute(
+            "INSERT OR IGNORE INTO task_threads
+                (id, task_id, title, kind, agent_id, status, sort_order,
+                 created_at, updated_at, completed_at)
+             VALUES (?1, ?2, 'Main', 'main', ?3, ?4, 0, ?5, ?6, ?7)",
+            params![
+                default_thread_id,
+                task.id,
+                task.agent_id,
+                default_status,
+                task.created_at,
+                task.updated_at,
+                task.completed_at
+            ],
+        )?;
+        for thread in &task.threads {
+            connection.execute(
+                "INSERT INTO task_threads
+                    (id, task_id, title, kind, agent_id, status, fork_source_thread_id,
+                     sort_order, created_at, updated_at, completed_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, NULL, ?7, ?8, ?9, ?10)
+                 ON CONFLICT(id) DO UPDATE SET
+                    title = excluded.title,
+                    kind = excluded.kind,
+                    agent_id = excluded.agent_id,
+                    status = excluded.status,
+                    sort_order = excluded.sort_order,
+                    updated_at = excluded.updated_at,
+                    completed_at = excluded.completed_at",
+                params![
+                    thread.id,
+                    task.id,
+                    thread.title,
+                    thread.kind,
+                    thread.agent_id,
+                    thread.status,
+                    thread.sort_order,
+                    thread.created_at,
+                    thread.updated_at,
+                    thread.completed_at
+                ],
+            )?;
+        }
+        for thread in &task.threads {
+            if thread.fork_source_thread_id.is_some() {
+                connection.execute(
+                    "UPDATE task_threads SET fork_source_thread_id = ?1 WHERE id = ?2",
+                    params![thread.fork_source_thread_id, thread.id],
+                )?;
+            }
+        }
     }
     for task in &snapshot.tasks {
         connection.execute(
@@ -1385,18 +1520,46 @@ fn import_task_messages(connection: &Connection, snapshot: &PortableSnapshot) ->
     }))?;
     for index in order {
         let message = &snapshot.task_messages[index];
-        let existing: Option<(i64, String, String, String, String, Option<String>)> = connection
+        struct ExistingTaskMessage {
+            id: i64,
+            task_id: String,
+            thread_id: Option<String>,
+            role: String,
+            content: String,
+            created_at: String,
+            agent_id: Option<String>,
+        }
+        let existing: Option<ExistingTaskMessage> = connection
             .query_row(
-                "SELECT message.id, message.task_id, message.role, message.content, message.timestamp, message.agent_id
+                "SELECT message.id, message.task_id, message.thread_id, message.role,
+                        message.content, message.timestamp, message.agent_id
                  FROM task_message_sync sync
                  JOIN task_messages message ON message.id = sync.message_id
                  WHERE sync.record_id = ?1",
                 [&message.record_id],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?)),
+                |row| {
+                    Ok(ExistingTaskMessage {
+                        id: row.get(0)?,
+                        task_id: row.get(1)?,
+                        thread_id: row.get(2)?,
+                        role: row.get(3)?,
+                        content: row.get(4)?,
+                        created_at: row.get(5)?,
+                        agent_id: row.get(6)?,
+                    })
+                },
             )
             .optional()?;
         let already_existed = existing.is_some();
-        let message_id = if let Some((id, task_id, role, content, created_at, agent_id)) = existing
+        let message_id = if let Some(ExistingTaskMessage {
+            id,
+            task_id,
+            thread_id,
+            role,
+            content,
+            created_at,
+            agent_id,
+        }) = existing
         {
             if task_id != message.task_id
                 || role != message.role
@@ -1406,27 +1569,38 @@ fn import_task_messages(connection: &Connection, snapshot: &PortableSnapshot) ->
                     .as_ref()
                     .zip(message.agent_id.as_ref())
                     .is_some_and(|(local, incoming)| local != incoming)
+                || thread_id
+                    .as_ref()
+                    .zip(message.thread_id.as_ref())
+                    .is_some_and(|(local, incoming)| local != incoming)
             {
                 return Err(Error::Sync(format!(
                     "immutable task message record '{}' differs from the local copy",
                     message.record_id
                 )));
             }
-            // Older stores omitted authors. Enrich unknown local authors, but
-            // never erase a known author when fetching such a legacy record.
+            // Older stores omitted authors and threads. Enrich unknown local
+            // values, but never erase a known value when fetching a legacy record.
             if agent_id.is_none() && message.agent_id.is_some() {
                 connection.execute(
                     "UPDATE task_messages SET agent_id = ?1 WHERE id = ?2",
                     params![message.agent_id, id],
                 )?;
             }
+            if thread_id.is_none() && message.thread_id.is_some() {
+                connection.execute(
+                    "UPDATE task_messages SET thread_id = ?1 WHERE id = ?2",
+                    params![message.thread_id, id],
+                )?;
+            }
             id
         } else {
             connection.execute(
-                "INSERT INTO task_messages (task_id, role, content, timestamp, agent_id)
-                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                "INSERT INTO task_messages (task_id, thread_id, role, content, timestamp, agent_id)
+                 VALUES (?1, COALESCE(?2, (SELECT default_thread_id FROM tasks WHERE id = ?1), ?1), ?3, ?4, ?5, ?6)",
                 params![
                     message.task_id,
+                    message.thread_id,
                     message.role,
                     message.content,
                     message.created_at,

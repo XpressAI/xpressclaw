@@ -159,6 +159,25 @@ pub struct PortableWakeOnSettings {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
+pub struct PortableTaskThread {
+    pub id: String,
+    pub title: String,
+    pub kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_id: Option<String>,
+    pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fork_source_thread_id: Option<String>,
+    #[serde(default)]
+    pub sort_order: i32,
+    pub created_at: String,
+    pub updated_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub completed_at: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
 pub struct PortableTask {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub start_after: Option<String>,
@@ -186,6 +205,12 @@ pub struct PortableTask {
     pub provenance: String,
     #[serde(default = "default_true")]
     pub blocks_parent: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_thread_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stage: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub threads: Vec<PortableTaskThread>,
     pub created_at: String,
     pub updated_at: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -218,6 +243,8 @@ pub struct PortableTaskMessage {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent_record_id: Option<String>,
     pub task_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thread_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent_id: Option<String>,
     pub role: String,
@@ -443,6 +470,15 @@ impl PortableSnapshot {
     fn normalize(&mut self) {
         self.agents.sort_by(|left, right| left.id.cmp(&right.id));
         self.tasks.sort_by(|left, right| left.id.cmp(&right.id));
+        for task in &mut self.tasks {
+            task.threads.sort_by(|left, right| {
+                (left.sort_order, &left.created_at, &left.id).cmp(&(
+                    right.sort_order,
+                    &right.created_at,
+                    &right.id,
+                ))
+            });
+        }
         self.task_dependencies.sort_by(|left, right| {
             (&left.task_id, &left.depends_on_id).cmp(&(&right.task_id, &right.depends_on_id))
         });
@@ -614,6 +650,53 @@ impl PortableSnapshot {
             if let Some(completed_at) = task.completed_at.as_deref() {
                 validate_timestamp("task completed_at", completed_at)?;
             }
+            validate_optional_text("task stage", task.stage.as_deref(), 500)?;
+        }
+        unique_ids(
+            "task thread",
+            self.tasks
+                .iter()
+                .flat_map(|task| task.threads.iter().map(|thread| &thread.id)),
+        )?;
+        let mut threads_by_task: HashMap<&str, HashSet<&str>> = HashMap::new();
+        for task in &self.tasks {
+            let mut task_threads = HashSet::new();
+            for thread in &task.threads {
+                task_threads.insert(thread.id.as_str());
+                validate_text("task thread title", &thread.title, 500, false)?;
+                validate_text("task thread kind", &thread.kind, 100, false)?;
+                validate_text("task thread status", &thread.status, 100, false)?;
+                validate_optional_reference(
+                    "task thread Agent",
+                    &thread.id,
+                    thread.agent_id.as_ref(),
+                    &agent_ids,
+                )?;
+                validate_timestamp("task thread created_at", &thread.created_at)?;
+                validate_timestamp("task thread updated_at", &thread.updated_at)?;
+                if let Some(completed_at) = thread.completed_at.as_deref() {
+                    validate_timestamp("task thread completed_at", completed_at)?;
+                }
+            }
+            for thread in &task.threads {
+                if let Some(source_id) = thread.fork_source_thread_id.as_deref() {
+                    if !task_threads.contains(source_id) {
+                        return Err(Error::Sync(format!(
+                            "task thread '{}' references unknown fork source '{}'",
+                            thread.id, source_id
+                        )));
+                    }
+                }
+            }
+            if let Some(default_tid) = task.default_thread_id.as_deref() {
+                if !task_threads.is_empty() && !task_threads.contains(default_tid) {
+                    return Err(Error::Sync(format!(
+                        "task '{}' default_thread_id '{}' is not in task threads",
+                        task.id, default_tid
+                    )));
+                }
+            }
+            threads_by_task.insert(task.id.as_str(), task_threads);
         }
         validate_parent_cycles(
             "task",
@@ -781,6 +864,18 @@ impl PortableSnapshot {
             &task_ids,
         )?;
         for message in &self.task_messages {
+            if let Some(thread_id) = message.thread_id.as_deref() {
+                let valid_thread = thread_id == message.task_id
+                    || threads_by_task
+                        .get(message.task_id.as_str())
+                        .is_some_and(|threads| threads.contains(thread_id));
+                if !valid_thread {
+                    return Err(Error::Sync(format!(
+                        "task message '{}' references unknown thread '{}'",
+                        message.record_id, thread_id
+                    )));
+                }
+            }
             validate_optional_reference(
                 "task message Agent",
                 &message.record_id,
