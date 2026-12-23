@@ -143,6 +143,7 @@ pub struct ElicitationResponseInput {
 pub struct PullRequestInput {
     pub url: Option<String>,
     pub agent_id: String,
+    pub thread_id: Option<String>,
     pub registration_id: Option<String>,
     pub registration_key: Option<String>,
     #[serde(default)]
@@ -250,9 +251,10 @@ async fn register_pull_request(
             let registration_id = registration_id(&request)?;
             let registration_key = registration_key(&request)?;
             let (registration_id, reused) = manager
-                .begin_registration(
+                .begin_registration_for_thread(
                     &id,
                     &request.agent_id,
+                    request.thread_id.as_deref(),
                     &access.repository(),
                     registration_id,
                     registration_key,
@@ -277,9 +279,10 @@ async fn register_pull_request(
                 )
             })?;
             let pull_request = manager
-                .register_pending(
+                .register_pending_for_thread(
                     &id,
                     &request.agent_id,
+                    request.thread_id.as_deref(),
                     &access.repository(),
                     url,
                     registration_id,
@@ -292,9 +295,10 @@ async fn register_pull_request(
             let registration_id = registration_id(&request)?;
             let registration_key = registration_key(&request)?;
             manager
-                .cancel_registration(
+                .cancel_registration_for_thread(
                     &id,
                     &request.agent_id,
+                    request.thread_id.as_deref(),
                     &access.repository(),
                     registration_id,
                     registration_key,

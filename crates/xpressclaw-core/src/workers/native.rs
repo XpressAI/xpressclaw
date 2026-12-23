@@ -1111,6 +1111,7 @@ async fn execute_conversation_turn_once(
             workspace: repository.container_bootstrap.clone(),
             active_repository: repository.active.then(|| repository.container_root.clone()),
             task_id: None,
+            thread_id: None,
             review_lifecycle: false,
         }));
     }
@@ -1962,6 +1963,13 @@ async fn execute_item_once(runtime: NativeAttemptRuntime, item: QueueItem) -> Re
             workspace: repository.container_bootstrap.clone(),
             active_repository: repository.active.then(|| repository.container_root.clone()),
             task_id: control_task_id.clone(),
+            thread_id: control_task_id.as_ref().map(|_| {
+                item.thread_id.clone().unwrap_or_else(|| {
+                    task.default_thread_id
+                        .clone()
+                        .unwrap_or_else(|| task.id.clone())
+                })
+            }),
             review_lifecycle: github_review_lifecycle,
         }));
     } else if github.is_some() && !bundled_control_tools {
@@ -5901,6 +5909,7 @@ mod tests {
             workspace: runtime.container_bootstrap,
             active_repository: Some(runtime.container_root),
             task_id: Some("task".into()),
+            thread_id: None,
             review_lifecycle: true,
         });
         let McpServer::Stdio(github) = github else {

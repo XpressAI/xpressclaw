@@ -836,12 +836,13 @@ impl TaskQueue {
         task_id: &str,
         message: &str,
     ) -> Result<Option<(String, Option<QueueItem>)>> {
-        self.enqueue_review_follow_up_for_agent(task_id, None, message)
+        self.enqueue_review_follow_up_for_thread(task_id, None, None, message)
     }
 
-    pub(crate) fn enqueue_review_follow_up_for_agent(
+    pub(crate) fn enqueue_review_follow_up_for_thread(
         &self,
         task_id: &str,
+        preferred_thread_id: Option<&str>,
         preferred_agent_id: Option<&str>,
         message: &str,
     ) -> Result<Option<(String, Option<QueueItem>)>> {
@@ -879,25 +880,55 @@ impl TaskQueue {
                 return Ok::<_, Error>(None);
             }
             let default_thread_id = default_thread_id.unwrap_or_else(|| task_id.to_string());
-            let preferred_thread = preferred_agent_id
+            let explicit_thread = preferred_thread_id
                 .map(str::trim)
                 .filter(|value| !value.is_empty())
-                .and_then(|preferred| {
+                .and_then(|tid| {
                     transaction
                         .query_row(
-                            "SELECT id FROM task_threads
-                             WHERE task_id = ?1 AND agent_id = ?2 AND status NOT IN ('cancelled')
-                             ORDER BY CASE WHEN id = ?3 THEN 0 ELSE 1 END,
-                                      created_at DESC, id DESC
-                             LIMIT 1",
-                            rusqlite::params![task_id, preferred, default_thread_id],
-                            |row| row.get::<_, String>(0),
+                            "SELECT id, agent_id FROM task_threads
+                             WHERE id = ?1 AND task_id = ?2 AND status NOT IN ('cancelled')",
+                            rusqlite::params![tid, task_id],
+                            |row| Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?)),
                         )
                         .optional()
                         .ok()
                         .flatten()
-                        .map(|thread_id| (preferred.to_string(), thread_id))
+                        .and_then(|(id, thread_agent)| {
+                            let agent = if id == default_thread_id {
+                                task_agent_id
+                                    .clone()
+                                    .filter(|a| !a.trim().is_empty())
+                                    .or_else(|| thread_agent.filter(|a| !a.trim().is_empty()))
+                            } else {
+                                thread_agent
+                                    .filter(|a| !a.trim().is_empty())
+                                    .or_else(|| task_agent_id.clone().filter(|a| !a.trim().is_empty()))
+                            }?;
+                            Some((agent, id))
+                        })
                 });
+            let preferred_thread = explicit_thread.or_else(|| {
+                preferred_agent_id
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty())
+                    .and_then(|preferred| {
+                        transaction
+                            .query_row(
+                                "SELECT id FROM task_threads
+                                 WHERE task_id = ?1 AND agent_id = ?2 AND status NOT IN ('cancelled')
+                                 ORDER BY CASE WHEN id = ?3 THEN 0 ELSE 1 END,
+                                          created_at DESC, id DESC
+                                 LIMIT 1",
+                                rusqlite::params![task_id, preferred, default_thread_id],
+                                |row| row.get::<_, String>(0),
+                            )
+                            .optional()
+                            .ok()
+                            .flatten()
+                            .map(|thread_id| (preferred.to_string(), thread_id))
+                    })
+            });
             let (agent_id, thread_id) = if let Some((agent_id, thread_id)) = preferred_thread {
                 (agent_id, thread_id)
             } else {

@@ -2169,12 +2169,23 @@ fn synchronize_pull_request_agent(
     agent_id: &str,
     agent_repository: Option<(&str, &str)>,
 ) -> Result<Option<String>> {
+    let (previous_agent_id, default_thread_id): (Option<String>, Option<String>) = conn.query_row(
+        "SELECT agent_id, default_thread_id FROM tasks WHERE id = ?1",
+        [task_id],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    let default_thread_id = default_thread_id.unwrap_or_else(|| task_id.to_string());
+    if previous_agent_id.as_deref() == Some(agent_id) {
+        return Ok(None);
+    }
     let has_active_pull_request: bool = conn.query_row(
         "SELECT EXISTS(
             SELECT 1 FROM task_pull_requests
-            WHERE task_id = ?1 AND status IN ('waiting', 'attention')
+            WHERE task_id = ?1
+              AND COALESCE(thread_id, task_id) = ?2
+              AND status IN ('waiting', 'attention')
          )",
-        [task_id],
+        rusqlite::params![task_id, default_thread_id],
         |row| row.get(0),
     )?;
     if !has_active_pull_request {
@@ -2185,17 +2196,15 @@ fn synchronize_pull_request_agent(
             "cannot unassign a task while pull-request review monitoring is active".into(),
         ));
     }
-    let previous_agent_id: String = conn.query_row(
-        "SELECT agent_id FROM tasks WHERE id = ?1",
-        [task_id],
-        |row| row.get(0),
-    )?;
+    let previous_agent_id = previous_agent_id.unwrap_or_default();
     let running_dispatch: bool = conn.query_row(
         "SELECT EXISTS(
             SELECT 1 FROM task_queue
-            WHERE task_id = ?1 AND status = 'running'
+            WHERE task_id = ?1
+              AND COALESCE(thread_id, task_id) = ?2
+              AND status = 'running'
          )",
-        [task_id],
+        rusqlite::params![task_id, default_thread_id],
         |row| row.get(0),
     )?;
     if previous_agent_id != agent_id && running_dispatch {
@@ -2212,10 +2221,12 @@ fn synchronize_pull_request_agent(
         let incompatible_repository: bool = conn.query_row(
             "SELECT EXISTS(
                 SELECT 1 FROM task_pull_requests
-                WHERE task_id = ?1 AND status IN ('waiting', 'attention')
-                  AND (owner != ?2 COLLATE NOCASE OR repo != ?3 COLLATE NOCASE)
+                WHERE task_id = ?1
+                  AND COALESCE(thread_id, task_id) = ?2
+                  AND status IN ('waiting', 'attention')
+                  AND (owner != ?3 COLLATE NOCASE OR repo != ?4 COLLATE NOCASE)
              )",
-            rusqlite::params![task_id, owner, repo],
+            rusqlite::params![task_id, default_thread_id, owner, repo],
             |row| row.get(0),
         )?;
         if incompatible_repository {
@@ -2247,37 +2258,50 @@ fn synchronize_pull_request_agent(
     )?;
     conn.execute(
         "UPDATE task_pull_requests SET agent_id = ?1
-         WHERE task_id = ?2 AND status IN ('waiting', 'attention')",
-        rusqlite::params![agent_id, task_id],
+         WHERE task_id = ?2
+           AND COALESCE(thread_id, task_id) = ?3
+           AND status IN ('waiting', 'attention')",
+        rusqlite::params![agent_id, task_id, default_thread_id],
     )?;
     conn.execute(
         "UPDATE session_events SET session_id = ?1
          WHERE attempt_id IN (
             SELECT attempt_id FROM task_queue
-            WHERE task_id = ?2 AND status = 'queued' AND attempt_id IS NOT NULL
+            WHERE task_id = ?2
+              AND COALESCE(thread_id, task_id) = ?3
+              AND status = 'queued'
+              AND attempt_id IS NOT NULL
          )",
-        rusqlite::params![agent_id, task_id],
+        rusqlite::params![agent_id, task_id, default_thread_id],
     )?;
     conn.execute(
         "UPDATE attempt_artifacts SET session_id = ?1
          WHERE attempt_id IN (
             SELECT attempt_id FROM task_queue
-            WHERE task_id = ?2 AND status = 'queued' AND attempt_id IS NOT NULL
+            WHERE task_id = ?2
+              AND COALESCE(thread_id, task_id) = ?3
+              AND status = 'queued'
+              AND attempt_id IS NOT NULL
          )",
-        rusqlite::params![agent_id, task_id],
+        rusqlite::params![agent_id, task_id, default_thread_id],
     )?;
     conn.execute(
         "UPDATE work_attempts SET session_id = ?1
          WHERE id IN (
             SELECT attempt_id FROM task_queue
-            WHERE task_id = ?2 AND status = 'queued' AND attempt_id IS NOT NULL
+            WHERE task_id = ?2
+              AND COALESCE(thread_id, task_id) = ?3
+              AND status = 'queued'
+              AND attempt_id IS NOT NULL
          ) AND status = 'queued'",
-        rusqlite::params![agent_id, task_id],
+        rusqlite::params![agent_id, task_id, default_thread_id],
     )?;
     conn.execute(
         "UPDATE task_queue SET agent_id = ?1
-         WHERE task_id = ?2 AND status = 'queued'",
-        rusqlite::params![agent_id, task_id],
+         WHERE task_id = ?2
+           AND COALESCE(thread_id, task_id) = ?3
+           AND status = 'queued'",
+        rusqlite::params![agent_id, task_id, default_thread_id],
     )?;
     conn.execute(
         "UPDATE tasks SET session_id = ?1 WHERE id = ?2",

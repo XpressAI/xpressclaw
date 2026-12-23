@@ -35,6 +35,7 @@ ALTER TABLE work_attempts ADD COLUMN thread_id TEXT REFERENCES task_threads(id) 
 ALTER TABLE task_queue ADD COLUMN thread_id TEXT REFERENCES task_threads(id) ON DELETE CASCADE;
 ALTER TABLE session_events ADD COLUMN thread_id TEXT REFERENCES task_threads(id) ON DELETE SET NULL;
 ALTER TABLE workflow_step_executions ADD COLUMN thread_id TEXT REFERENCES task_threads(id) ON DELETE SET NULL;
+ALTER TABLE task_pull_requests ADD COLUMN thread_id TEXT REFERENCES task_threads(id) ON DELETE SET NULL;
 
 CREATE INDEX idx_task_messages_thread ON task_messages(thread_id, id);
 CREATE INDEX idx_work_attempts_thread ON work_attempts(thread_id, created_at DESC);
@@ -90,3 +91,8 @@ SET thread_id = task_id
 WHERE thread_id IS NULL
   AND task_id IS NOT NULL
   AND EXISTS (SELECT 1 FROM task_threads t WHERE t.id = workflow_step_executions.task_id);
+
+UPDATE task_pull_requests
+SET thread_id = task_id
+WHERE thread_id IS NULL
+  AND EXISTS (SELECT 1 FROM task_threads t WHERE t.id = task_pull_requests.task_id);
