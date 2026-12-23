@@ -49,6 +49,8 @@ pub(super) fn recovery_grant_sql() -> String {
           AND outcome.outcome=n.child_status
         WHERE n.parent_task_id=t.id AND r.response_attempt_id=q.attempt_id
           AND t.agent_id=q.agent_id AND n.parent_agent_id=q.agent_id AND candidate.session_id=q.agent_id
+          AND COALESCE(q.thread_id, q.task_id)=COALESCE(t.default_thread_id, t.id)
+          AND COALESCE(candidate.thread_id, candidate.task_id)=COALESCE(t.default_thread_id, t.id)
           AND NOT EXISTS (SELECT 1 FROM connect_work w WHERE w.kind='task_turn' AND w.local_id=t.id)
     )"
     )
@@ -163,8 +165,8 @@ pub(super) fn reconcile_in_transaction(tx: &Transaction<'_>) -> Result<()> {
         tx.execute("INSERT INTO task_delegation_responses(response_attempt_id,notification_id) VALUES(?1,?2)", params![response,notification_id])?;
         tx.execute(
             "INSERT INTO session_events
-             (session_id, attempt_id, task_id, source_type, source_id, event_type, summary, payload)
-             VALUES (?1, ?2, ?3, 'task', ?3, ?6, ?4, ?5)",
+             (session_id, attempt_id, task_id, thread_id, source_type, source_id, event_type, summary, payload)
+             VALUES (?1, ?2, ?3, COALESCE((SELECT default_thread_id FROM tasks WHERE id=?3), ?3), 'task', ?3, ?6, ?4, ?5)",
             params![
                 owner,
                 response,
@@ -188,7 +190,9 @@ pub(super) fn reconcile_in_transaction(tx: &Transaction<'_>) -> Result<()> {
         JOIN ({OUTCOMES}) outcome ON outcome.child_id=n.child_task_id
           AND outcome.parent_id=t.id AND outcome.attempt_id=n.child_attempt_id AND outcome.outcome=n.child_status
         JOIN task_queue q ON q.task_id=t.id AND q.agent_id=t.agent_id AND q.status='queued'
+          AND COALESCE(q.thread_id, q.task_id)=COALESCE(t.default_thread_id, t.id)
         JOIN work_attempts a ON a.id=q.attempt_id AND a.session_id=t.agent_id AND a.status='queued'
+          AND COALESCE(a.thread_id, a.task_id)=COALESCE(t.default_thread_id, t.id)
         WHERE t.status NOT IN ('completed','cancelled')
           AND NOT EXISTS (SELECT 1 FROM connect_work w WHERE w.kind='task_turn' AND w.local_id=t.id)
           AND NOT EXISTS (SELECT 1 FROM workflow_step_executions e WHERE e.continuation_attempt_id=a.id)"), [])?;
@@ -946,6 +950,7 @@ mod tests {
             ALTER TABLE task_queue DROP COLUMN thread_id;
             ALTER TABLE session_events DROP COLUMN thread_id;
             ALTER TABLE workflow_step_executions DROP COLUMN thread_id;
+            ALTER TABLE task_pull_requests DROP COLUMN thread_id;
             ALTER TABLE tasks DROP COLUMN default_thread_id;
             ALTER TABLE tasks DROP COLUMN stage;
             DROP TABLE task_threads;

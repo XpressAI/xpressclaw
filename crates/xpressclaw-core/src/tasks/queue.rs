@@ -647,6 +647,7 @@ impl TaskQueue {
         Self::adopt_waiting_workflow_continuation_in_transaction(
             transaction,
             task_id,
+            thread_id,
             &response_attempt_id,
         )?;
         // Reopen a terminal or parked task in the same commit that makes its
@@ -674,6 +675,7 @@ impl TaskQueue {
     fn adopt_waiting_workflow_continuation_in_transaction(
         transaction: &rusqlite::Transaction<'_>,
         task_id: &str,
+        thread_id: &str,
         response_attempt_id: &str,
     ) -> Result<()> {
         let waiting = transaction
@@ -686,13 +688,14 @@ impl TaskQueue {
                    ON attempt.id = execution.continuation_attempt_id
                  JOIN tasks task ON task.id = execution.task_id
                  WHERE execution.task_id = ?1
+                   AND COALESCE(execution.thread_id, task.default_thread_id, task.id) = ?2
                    AND execution.status = 'running'
                    AND instance.status = 'running'
                    AND task.status = 'waiting_for_input'
                    AND attempt.status = 'completed'
                  ORDER BY execution.started_at ASC, execution.rowid ASC
                  LIMIT 1",
-                [task_id],
+                rusqlite::params![task_id, thread_id],
                 |row| {
                     Ok((
                         row.get::<_, String>(0)?,
@@ -728,16 +731,23 @@ impl TaskQueue {
     ) -> Result<String> {
         Self::ensure_locally_scheduled(transaction, task_id)?;
         ensure_task_project_accepts_work(transaction, task_id)?;
+        let default_thread_id =
+            crate::tasks::threads::TaskThreadManager::ensure_default_thread_in_transaction(
+                transaction,
+                task_id,
+            )?;
         let queued: Option<String> = transaction
             .query_row(
                 "SELECT q.attempt_id FROM task_queue q
              JOIN work_attempts a ON a.id=q.attempt_id
              WHERE q.task_id=?1 AND q.agent_id=?2 AND a.session_id=?2
+               AND COALESCE(q.thread_id, q.task_id)=?3
+               AND COALESCE(a.thread_id, a.task_id)=?3
                AND q.status='queued' AND a.status='queued'
                AND NOT EXISTS (SELECT 1 FROM workflow_step_executions e
                    WHERE e.continuation_attempt_id=q.attempt_id)
              ORDER BY q.id DESC LIMIT 1",
-                rusqlite::params![task_id, agent_id],
+                rusqlite::params![task_id, agent_id, default_thread_id],
                 |row| row.get(0),
             )
             .optional()?;
