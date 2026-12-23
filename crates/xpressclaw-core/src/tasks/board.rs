@@ -89,6 +89,12 @@ pub struct Task {
     /// Hidden tasks (e.g. idle tasks) are excluded from default list views.
     #[serde(default)]
     pub hidden: bool,
+    /// Primary execution thread inside this Task (ADR-050).
+    #[serde(default)]
+    pub default_thread_id: Option<String>,
+    /// Optional active workflow/pipeline stage label (e.g. Plan, Implement, QA, Review).
+    #[serde(default)]
+    pub stage: Option<String>,
 }
 
 impl Task {
@@ -378,6 +384,10 @@ impl TaskBoard {
                 req.backlog,
             ],
         )?;
+        crate::tasks::threads::TaskThreadManager::ensure_default_thread_in_transaction(
+            transaction,
+            &id,
+        )?;
         Ok(id)
     }
 
@@ -413,6 +423,10 @@ impl TaskBoard {
                  VALUES (?1, ?2, ?3, 'pending', 0, ?4, 'IDLE', 1, ?5, ?6,
                          (SELECT project_id FROM agents WHERE id = ?4))",
                 rusqlite::params![id, title, description, agent_id, now, now],
+            )?;
+            crate::tasks::threads::TaskThreadManager::ensure_default_thread_in_transaction(
+                &transaction,
+                &id,
             )?;
             transaction.commit()?;
             Ok::<_, Error>(())
@@ -836,6 +850,15 @@ impl TaskBoard {
                 rusqlite::params![status, now, task_id],
             )?;
 
+            if matches!(parsed, TaskStatus::Completed | TaskStatus::Cancelled) {
+                crate::tasks::threads::TaskThreadManager::close_open_threads_in_transaction(
+                    &transaction,
+                    task_id,
+                    status,
+                    &now,
+                )?;
+            }
+
             // Release the external review gate in the same transaction as
             // cancellation so a stale poll cannot revive it after a reopen.
             if parsed == TaskStatus::Cancelled {
@@ -861,6 +884,11 @@ impl TaskBoard {
                     transaction.execute(
                         "UPDATE tasks SET agent_id = ?1 WHERE id = ?2",
                         rusqlite::params![aid, task_id],
+                    )?;
+                    transaction.execute(
+                        "UPDATE task_threads SET agent_id = ?1, updated_at = ?2
+                         WHERE id = (SELECT COALESCE(default_thread_id, id) FROM tasks WHERE id = ?3)",
+                        rusqlite::params![aid, now, task_id],
                     )?;
                     if let Some(previous) = previous {
                         refresh_logical_session_status(&transaction, &previous)?;
@@ -1406,6 +1434,12 @@ impl TaskBoard {
                 transaction.commit()?;
                 return Ok(None);
             }
+            crate::tasks::threads::TaskThreadManager::close_open_threads_in_transaction(
+                &transaction,
+                task_id,
+                "completed",
+                &now,
+            )?;
             let task = transaction.query_row(
                 "SELECT * FROM tasks WHERE id = ?1",
                 [task_id],
@@ -1413,6 +1447,140 @@ impl TaskBoard {
             )??;
             transaction.commit()?;
             Ok(Some(task))
+        })
+    }
+
+    /// Update the active workflow/pipeline stage label on a Task.
+    pub fn set_stage(&self, task_id: &str, stage: Option<&str>) -> Result<()> {
+        let normalized = stage.map(str::trim).filter(|value| !value.is_empty());
+        let now = Utc::now()
+            .naive_utc()
+            .format("%Y-%m-%d %H:%M:%S")
+            .to_string();
+        let updated = self.db.with_conn(|conn| {
+            conn.execute(
+                "UPDATE tasks SET stage = ?1, updated_at = ?2 WHERE id = ?3",
+                rusqlite::params![normalized, now, task_id],
+            )
+            .map_err(Error::from)
+        })?;
+        if updated == 0 {
+            return Err(Error::TaskNotFound {
+                id: task_id.to_string(),
+            });
+        }
+        Ok(())
+    }
+
+    /// Close all non-terminal local descendant subtasks beneath `task_id` and
+    /// retire any open attempts/queued turns on `task_id` itself when a user
+    /// explicitly overrides completion on the Task (ADR-050). Returns
+    /// `(closed_child_ids, attempts_to_interrupt)` so the caller can release
+    /// live workers and elicitations cleanly before completing `task_id`.
+    pub fn force_prepare_completion(&self, task_id: &str) -> Result<(Vec<String>, Vec<String>)> {
+        let now = Utc::now()
+            .naive_utc()
+            .format("%Y-%m-%d %H:%M:%S")
+            .to_string();
+        self.db.with_conn(|conn| {
+            let transaction = rusqlite::Transaction::new_unchecked(
+                conn,
+                rusqlite::TransactionBehavior::Immediate,
+            )?;
+            let mut stmt = transaction.prepare(
+                "WITH RECURSIVE descendants(id) AS (
+                     SELECT id FROM tasks WHERE parent_task_id = ?1
+                     UNION ALL
+                     SELECT t.id FROM tasks t
+                     JOIN descendants d ON t.parent_task_id = d.id
+                 )
+                 SELECT t.id FROM tasks t
+                 JOIN descendants d ON d.id = t.id
+                 WHERE t.provenance != 'native_plan'
+                   AND t.status NOT IN ('completed', 'cancelled')
+                   AND NOT EXISTS (
+                       SELECT 1 FROM connect_work w
+                       WHERE w.kind = 'task_turn' AND w.local_id = t.id
+                   )",
+            )?;
+            let child_ids: Vec<String> = stmt
+                .query_map([task_id], |row| row.get(0))?
+                .collect::<std::result::Result<_, _>>()?;
+            drop(stmt);
+
+            let mut attempts_to_interrupt = Vec::new();
+            let mut collect_and_cancel_attempts = |target_task_id: &str,
+                                                   reason: &str,
+                                                   queue_reason: &str|
+             -> Result<()> {
+                let mut astmt = transaction.prepare(
+                    "SELECT id, status FROM work_attempts
+                     WHERE task_id = ?1
+                       AND status IN ('queued', 'preparing', 'running', 'waiting_for_input', 'review')",
+                )?;
+                let open_attempts: Vec<(String, String)> = astmt
+                    .query_map([target_task_id], |row| Ok((row.get(0)?, row.get(1)?)))?
+                    .collect::<std::result::Result<_, _>>()?;
+                drop(astmt);
+                for (attempt_id, status) in open_attempts {
+                    if status != "queued" {
+                        attempts_to_interrupt.push(attempt_id.clone());
+                    }
+                    transaction.execute(
+                        "UPDATE work_attempts
+                         SET status = 'cancelled',
+                             error_message = COALESCE(error_message, ?1),
+                             completed_at = COALESCE(completed_at, ?2)
+                         WHERE id = ?3",
+                        rusqlite::params![reason, now, attempt_id],
+                    )?;
+                }
+                transaction.execute(
+                    "UPDATE task_queue
+                     SET status = 'failed',
+                         completed_at = CURRENT_TIMESTAMP,
+                         harness_response = ?1
+                     WHERE task_id = ?2 AND status = 'queued'",
+                    rusqlite::params![queue_reason, target_task_id],
+                )?;
+                Ok(())
+            };
+
+            for child_id in &child_ids {
+                collect_and_cancel_attempts(
+                    child_id,
+                    "Completed via parent task",
+                    "completed via parent task",
+                )?;
+                transaction.execute(
+                    "UPDATE tasks
+                     SET status = 'completed',
+                         parent_review_required = 0,
+                         completed_at = COALESCE(completed_at, ?1),
+                         active_attempt_id = NULL,
+                         updated_at = ?1
+                     WHERE id = ?2",
+                    rusqlite::params![now, child_id],
+                )?;
+                crate::tasks::threads::TaskThreadManager::close_open_threads_in_transaction(
+                    &transaction,
+                    child_id,
+                    "completed",
+                    &now,
+                )?;
+            }
+
+            collect_and_cancel_attempts(task_id, "Completed by user", "completed by user")?;
+            transaction.execute(
+                "UPDATE tasks SET active_attempt_id = NULL, updated_at = ?1 WHERE id = ?2",
+                rusqlite::params![now, task_id],
+            )?;
+            transaction.execute(
+                "UPDATE task_threads SET active_attempt_id = NULL, updated_at = ?1 WHERE task_id = ?2",
+                rusqlite::params![now, task_id],
+            )?;
+            transaction.commit()?;
+            Ok((child_ids, attempts_to_interrupt))
         })
     }
 
@@ -2197,6 +2365,8 @@ pub(super) fn row_to_task(row: &rusqlite::Row) -> Result<Task> {
             .get::<_, String>("task_type")
             .unwrap_or_else(|_| "normal".to_string()),
         hidden: row.get::<_, i32>("hidden").unwrap_or(0) != 0,
+        default_thread_id: row.get("default_thread_id").unwrap_or(None),
+        stage: row.get("stage").unwrap_or(None),
     })
 }
 

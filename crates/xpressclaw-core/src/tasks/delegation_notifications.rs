@@ -936,7 +936,21 @@ mod tests {
         board.update_status(&child.id, "completed", None).unwrap();
         db.conn()
             .execute_batch(
-                "DROP TABLE task_delegation_automatic_responses;
+                "PRAGMA foreign_keys = OFF;
+            DROP INDEX idx_task_messages_thread;
+            DROP INDEX idx_work_attempts_thread;
+            DROP INDEX idx_task_queue_thread;
+            DROP INDEX idx_session_events_thread;
+            ALTER TABLE task_messages DROP COLUMN thread_id;
+            ALTER TABLE work_attempts DROP COLUMN thread_id;
+            ALTER TABLE task_queue DROP COLUMN thread_id;
+            ALTER TABLE session_events DROP COLUMN thread_id;
+            ALTER TABLE workflow_step_executions DROP COLUMN thread_id;
+            ALTER TABLE tasks DROP COLUMN default_thread_id;
+            ALTER TABLE tasks DROP COLUMN stage;
+            DROP TABLE task_threads;
+            PRAGMA foreign_keys = ON;
+            DROP TABLE task_delegation_automatic_responses;
             DROP TABLE task_directories;
             ALTER TABLE workflows DROP COLUMN quota_deferred_until;
             ALTER TABLE workflows DROP COLUMN quota_deferred_reason;

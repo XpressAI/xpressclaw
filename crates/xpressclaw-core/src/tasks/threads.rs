@@ -1,0 +1,770 @@
+//! First-class Task Threads (ADR-050).
+//!
+//! A Task represents one durable Work Item on the board; a TaskThread represents
+//! one ACP execution conversation inside that Task (with its own agent, runner,
+//! native ACP session, messages, work attempts, and optional model overrides).
+
+use std::sync::Arc;
+
+use chrono::Utc;
+use rusqlite::OptionalExtension;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use uuid::Uuid;
+
+use crate::db::Database;
+use crate::error::{Error, Result};
+use crate::projects::ensure_project_accepts_work;
+use crate::tasks::queue::TaskQueue;
+
+pub const THREAD_KIND_MAIN: &str = "main";
+pub const THREAD_KIND_THREAD: &str = "thread";
+pub const THREAD_KIND_FORK: &str = "fork";
+pub const THREAD_KIND_WORKFLOW_STEP: &str = "workflow_step";
+
+const VALID_THREAD_KINDS: &[&str] = &[
+    THREAD_KIND_MAIN,
+    THREAD_KIND_THREAD,
+    THREAD_KIND_FORK,
+    THREAD_KIND_WORKFLOW_STEP,
+];
+
+const VALID_THREAD_STATUSES: &[&str] = &[
+    "idle",
+    "queued",
+    "in_progress",
+    "waiting_for_input",
+    "blocked",
+    "completed",
+    "cancelled",
+];
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TaskThread {
+    pub id: String,
+    pub task_id: String,
+    pub title: String,
+    pub kind: String,
+    pub agent_id: Option<String>,
+    pub status: String,
+    pub fork_source_thread_id: Option<String>,
+    pub workflow_step_execution_id: Option<String>,
+    pub session_config: Option<Value>,
+    pub context: Option<Value>,
+    pub active_attempt_id: Option<String>,
+    pub sort_order: i64,
+    pub created_at: String,
+    pub updated_at: String,
+    pub completed_at: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct CreateTaskThread {
+    pub title: Option<String>,
+    pub kind: Option<String>,
+    pub agent_id: Option<String>,
+    pub fork_source_thread_id: Option<String>,
+    pub workflow_step_execution_id: Option<String>,
+    pub session_config: Option<Value>,
+    pub context: Option<Value>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct UpdateTaskThread {
+    pub title: Option<String>,
+    pub status: Option<String>,
+    pub agent_id: Option<String>,
+    pub session_config: Option<Value>,
+    pub context: Option<Value>,
+}
+
+pub struct TaskThreadManager {
+    db: Arc<Database>,
+}
+
+impl TaskThreadManager {
+    pub fn new(db: Arc<Database>) -> Self {
+        Self { db }
+    }
+
+    /// Ensure `task_id` has a default `main` thread row (returning its ID).
+    /// Existing rows created via `TaskBoard::create` or Migration V60 already
+    /// have one; this helper also heals rows inserted directly in tests.
+    pub(crate) fn ensure_default_thread_in_transaction(
+        tx: &rusqlite::Transaction<'_>,
+        task_id: &str,
+    ) -> Result<String> {
+        struct TaskSeedRow {
+            default_thread_id: Option<String>,
+            agent_id: Option<String>,
+            status: String,
+            active_attempt_id: Option<String>,
+            created_at: String,
+            updated_at: String,
+            completed_at: Option<String>,
+        }
+        let task_row = tx
+            .query_row(
+                "SELECT default_thread_id, agent_id, status, active_attempt_id,
+                        created_at, updated_at, completed_at
+                 FROM tasks WHERE id = ?1",
+                [task_id],
+                |row| {
+                    Ok(TaskSeedRow {
+                        default_thread_id: row.get(0)?,
+                        agent_id: row.get(1)?,
+                        status: row.get(2)?,
+                        active_attempt_id: row.get(3)?,
+                        created_at: row.get(4)?,
+                        updated_at: row.get(5)?,
+                        completed_at: row.get(6)?,
+                    })
+                },
+            )
+            .optional()?;
+
+        let Some(TaskSeedRow {
+            default_thread_id,
+            agent_id,
+            status,
+            active_attempt_id,
+            created_at,
+            updated_at,
+            completed_at,
+        }) = task_row
+        else {
+            return Err(Error::TaskNotFound {
+                id: task_id.to_string(),
+            });
+        };
+
+        if let Some(existing_id) = default_thread_id.as_deref() {
+            let exists: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM task_threads WHERE id = ?1 AND task_id = ?2)",
+                rusqlite::params![existing_id, task_id],
+                |row| row.get(0),
+            )?;
+            if exists {
+                return Ok(existing_id.to_string());
+            }
+        }
+
+        let thread_status = if status == "pending" {
+            "idle"
+        } else {
+            status.as_str()
+        };
+        tx.execute(
+            "INSERT OR IGNORE INTO task_threads (
+                 id, task_id, title, kind, agent_id, status, active_attempt_id,
+                 sort_order, created_at, updated_at, completed_at
+             ) VALUES (?1, ?2, 'Main', 'main', ?3, ?4, ?5, 0, ?6, ?7, ?8)",
+            rusqlite::params![
+                task_id,
+                task_id,
+                agent_id,
+                thread_status,
+                active_attempt_id,
+                created_at,
+                updated_at,
+                completed_at,
+            ],
+        )?;
+        tx.execute(
+            "UPDATE tasks SET default_thread_id = ?1 WHERE id = ?2 AND default_thread_id IS NULL",
+            rusqlite::params![task_id, task_id],
+        )?;
+        Ok(task_id.to_string())
+    }
+
+    /// Resolve an optional requested `thread_id` for `task_id`, validating
+    /// ownership when explicit or falling back to `default_thread_id`.
+    pub(crate) fn resolve_thread_id_in_transaction(
+        tx: &rusqlite::Transaction<'_>,
+        task_id: &str,
+        requested_thread_id: Option<&str>,
+    ) -> Result<String> {
+        let Some(thread_id) = requested_thread_id
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+        else {
+            return Self::ensure_default_thread_in_transaction(tx, task_id);
+        };
+        if thread_id == task_id {
+            return Self::ensure_default_thread_in_transaction(tx, task_id);
+        }
+        let exists: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM task_threads WHERE id = ?1 AND task_id = ?2)",
+            rusqlite::params![thread_id, task_id],
+            |row| row.get(0),
+        )?;
+        if !exists {
+            return Err(Error::TaskNotFound {
+                id: format!("{task_id}/threads/{thread_id}"),
+            });
+        }
+        Ok(thread_id.to_string())
+    }
+
+    /// Resolve a `thread_id` on a read connection without requiring a write tx.
+    pub(crate) fn resolve_thread_id_read(
+        conn: &rusqlite::Connection,
+        task_id: &str,
+        requested_thread_id: Option<&str>,
+    ) -> Result<String> {
+        if let Some(thread_id) = requested_thread_id
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+        {
+            let exists: bool = conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM task_threads WHERE id = ?1 AND task_id = ?2)",
+                rusqlite::params![thread_id, task_id],
+                |row| row.get(0),
+            )?;
+            if exists {
+                return Ok(thread_id.to_string());
+            }
+            if thread_id == task_id {
+                let task_exists: bool = conn.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM tasks WHERE id = ?1)",
+                    [task_id],
+                    |row| row.get(0),
+                )?;
+                if task_exists {
+                    return Ok(task_id.to_string());
+                }
+            }
+            return Err(Error::TaskNotFound {
+                id: format!("{task_id}/threads/{thread_id}"),
+            });
+        }
+
+        let default_id: Option<Option<String>> = conn
+            .query_row(
+                "SELECT default_thread_id FROM tasks WHERE id = ?1",
+                [task_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        match default_id {
+            None => Err(Error::TaskNotFound {
+                id: task_id.to_string(),
+            }),
+            Some(Some(id)) => Ok(id),
+            Some(None) => Ok(task_id.to_string()),
+        }
+    }
+
+    pub fn resolve_default_thread_id(&self, task_id: &str) -> Result<String> {
+        let conn = self.db.conn();
+        let tx =
+            rusqlite::Transaction::new_unchecked(&conn, rusqlite::TransactionBehavior::Immediate)?;
+        let id = Self::ensure_default_thread_in_transaction(&tx, task_id)?;
+        tx.commit()?;
+        Ok(id)
+    }
+
+    pub fn list(&self, task_id: &str) -> Result<Vec<TaskThread>> {
+        let conn = self.db.conn();
+        let tx =
+            rusqlite::Transaction::new_unchecked(&conn, rusqlite::TransactionBehavior::Immediate)?;
+        let _ = Self::ensure_default_thread_in_transaction(&tx, task_id)?;
+        let threads = {
+            let mut stmt = tx.prepare(
+                "SELECT id, task_id, title, kind, agent_id, status,
+                        fork_source_thread_id, workflow_step_execution_id,
+                        session_config, context, active_attempt_id, sort_order,
+                        created_at, updated_at, completed_at
+                 FROM task_threads
+                 WHERE task_id = ?1
+                 ORDER BY sort_order ASC, created_at ASC, rowid ASC",
+            )?;
+            let rows = stmt
+                .query_map([task_id], row_to_thread)?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            rows
+        };
+        tx.commit()?;
+        Ok(threads)
+    }
+
+    pub fn get(&self, thread_id: &str) -> Result<TaskThread> {
+        self.db.with_conn(|conn| {
+            conn.query_row(
+                "SELECT id, task_id, title, kind, agent_id, status,
+                        fork_source_thread_id, workflow_step_execution_id,
+                        session_config, context, active_attempt_id, sort_order,
+                        created_at, updated_at, completed_at
+                 FROM task_threads WHERE id = ?1",
+                [thread_id],
+                row_to_thread,
+            )
+            .optional()?
+            .ok_or_else(|| Error::TaskNotFound {
+                id: thread_id.to_string(),
+            })
+        })
+    }
+
+    pub fn get_for_task(&self, task_id: &str, thread_id: &str) -> Result<TaskThread> {
+        let conn = self.db.conn();
+        let tx =
+            rusqlite::Transaction::new_unchecked(&conn, rusqlite::TransactionBehavior::Immediate)?;
+        let resolved = Self::resolve_thread_id_in_transaction(&tx, task_id, Some(thread_id))?;
+        let thread = tx
+            .query_row(
+                "SELECT id, task_id, title, kind, agent_id, status,
+                        fork_source_thread_id, workflow_step_execution_id,
+                        session_config, context, active_attempt_id, sort_order,
+                        created_at, updated_at, completed_at
+                 FROM task_threads WHERE id = ?1 AND task_id = ?2",
+                rusqlite::params![resolved, task_id],
+                row_to_thread,
+            )
+            .optional()?
+            .ok_or_else(|| Error::TaskNotFound {
+                id: format!("{task_id}/threads/{thread_id}"),
+            })?;
+        tx.commit()?;
+        Ok(thread)
+    }
+
+    pub fn create(&self, task_id: &str, req: &CreateTaskThread) -> Result<TaskThread> {
+        let conn = self.db.conn();
+        let tx =
+            rusqlite::Transaction::new_unchecked(&conn, rusqlite::TransactionBehavior::Immediate)?;
+        let thread = Self::create_in_transaction(&tx, task_id, req)?;
+        tx.commit()?;
+        Ok(thread)
+    }
+
+    pub(crate) fn create_in_transaction(
+        tx: &rusqlite::Transaction<'_>,
+        task_id: &str,
+        req: &CreateTaskThread,
+    ) -> Result<TaskThread> {
+        TaskQueue::ensure_locally_scheduled(tx, task_id)?;
+        let _ = Self::ensure_default_thread_in_transaction(tx, task_id)?;
+
+        let (task_project_id, task_agent_id): (Option<String>, Option<String>) = tx
+            .query_row(
+                "SELECT project_id, agent_id FROM tasks WHERE id = ?1",
+                [task_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?
+            .ok_or_else(|| Error::TaskNotFound {
+                id: task_id.to_string(),
+            })?;
+
+        if let Some(project_id) = task_project_id.as_deref() {
+            ensure_project_accepts_work(tx, project_id)?;
+        }
+
+        let kind = req
+            .kind
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .unwrap_or(THREAD_KIND_THREAD);
+        if !VALID_THREAD_KINDS.contains(&kind) {
+            return Err(Error::Task(format!("invalid thread kind: {kind}")));
+        }
+
+        let agent_id = req
+            .agent_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_string)
+            .or(task_agent_id);
+
+        if let Some(agent_id) = agent_id.as_deref() {
+            let agent_project: Option<Option<String>> = tx
+                .query_row(
+                    "SELECT project_id FROM agents WHERE id = ?1",
+                    [agent_id],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            let Some(agent_project) = agent_project else {
+                return Err(Error::AgentNotFound {
+                    name: agent_id.to_string(),
+                });
+            };
+            if let (Some(tp), Some(ap)) = (task_project_id.as_deref(), agent_project.as_deref()) {
+                if tp != ap {
+                    return Err(Error::Task(format!(
+                        "Agent '{agent_id}' belongs to a different Project than this task"
+                    )));
+                }
+            }
+        }
+
+        if let Some(source_id) = req
+            .fork_source_thread_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        {
+            let source_exists: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM task_threads WHERE id = ?1 AND task_id = ?2)",
+                rusqlite::params![source_id, task_id],
+                |row| row.get(0),
+            )?;
+            if !source_exists {
+                return Err(Error::TaskNotFound {
+                    id: format!("{task_id}/threads/{source_id}"),
+                });
+            }
+        }
+
+        let next_order: i64 = tx.query_row(
+            "SELECT COALESCE(MAX(sort_order), -1) + 1 FROM task_threads WHERE task_id = ?1",
+            [task_id],
+            |row| row.get(0),
+        )?;
+
+        let title = req
+            .title
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("Thread {}", next_order + 1));
+
+        let id = Uuid::new_v4().to_string();
+        let now = Utc::now()
+            .naive_utc()
+            .format("%Y-%m-%d %H:%M:%S")
+            .to_string();
+        let session_config_json = req
+            .session_config
+            .as_ref()
+            .map(serde_json::to_string)
+            .transpose()?;
+        let context_json = req
+            .context
+            .as_ref()
+            .map(serde_json::to_string)
+            .transpose()?;
+
+        tx.execute(
+            "INSERT INTO task_threads (
+                 id, task_id, title, kind, agent_id, status,
+                 fork_source_thread_id, workflow_step_execution_id,
+                 session_config, context, sort_order, created_at, updated_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, 'idle', ?6, ?7, ?8, ?9, ?10, ?11, ?11)",
+            rusqlite::params![
+                id,
+                task_id,
+                title,
+                kind,
+                agent_id,
+                req.fork_source_thread_id,
+                req.workflow_step_execution_id,
+                session_config_json,
+                context_json,
+                next_order,
+                now,
+            ],
+        )?;
+        tx.execute(
+            "UPDATE tasks SET updated_at = ?1 WHERE id = ?2",
+            rusqlite::params![now, task_id],
+        )?;
+
+        tx.query_row(
+            "SELECT id, task_id, title, kind, agent_id, status,
+                    fork_source_thread_id, workflow_step_execution_id,
+                    session_config, context, active_attempt_id, sort_order,
+                    created_at, updated_at, completed_at
+             FROM task_threads WHERE id = ?1",
+            [&id],
+            row_to_thread,
+        )
+        .map_err(Error::from)
+    }
+
+    pub fn update(
+        &self,
+        task_id: &str,
+        thread_id: &str,
+        req: &UpdateTaskThread,
+    ) -> Result<TaskThread> {
+        let conn = self.db.conn();
+        let tx =
+            rusqlite::Transaction::new_unchecked(&conn, rusqlite::TransactionBehavior::Immediate)?;
+        TaskQueue::ensure_locally_scheduled(&tx, task_id)?;
+        let resolved_id = Self::resolve_thread_id_in_transaction(&tx, task_id, Some(thread_id))?;
+
+        let (task_project_id, default_thread_id): (Option<String>, Option<String>) = tx.query_row(
+            "SELECT project_id, default_thread_id FROM tasks WHERE id = ?1",
+            [task_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+
+        if let Some(status) = req.status.as_deref() {
+            if !VALID_THREAD_STATUSES.contains(&status) {
+                return Err(Error::Task(format!("invalid thread status: {status}")));
+            }
+        }
+
+        if let Some(agent_id) = req
+            .agent_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+        {
+            let agent_project: Option<Option<String>> = tx
+                .query_row(
+                    "SELECT project_id FROM agents WHERE id = ?1",
+                    [agent_id],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            let Some(agent_project) = agent_project else {
+                return Err(Error::AgentNotFound {
+                    name: agent_id.to_string(),
+                });
+            };
+            if let (Some(tp), Some(ap)) = (task_project_id.as_deref(), agent_project.as_deref()) {
+                if tp != ap {
+                    return Err(Error::Task(format!(
+                        "Agent '{agent_id}' belongs to a different Project than this task"
+                    )));
+                }
+            }
+        }
+
+        let now = Utc::now()
+            .naive_utc()
+            .format("%Y-%m-%d %H:%M:%S")
+            .to_string();
+
+        if let Some(title) = req
+            .title
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        {
+            tx.execute(
+                "UPDATE task_threads SET title = ?1, updated_at = ?2 WHERE id = ?3",
+                rusqlite::params![title, now, resolved_id],
+            )?;
+        }
+        if let Some(status) = req.status.as_deref() {
+            tx.execute(
+                "UPDATE task_threads
+                 SET status = ?1,
+                     completed_at = CASE WHEN ?1 = 'completed' THEN ?2 ELSE NULL END,
+                     active_attempt_id = CASE WHEN ?1 IN ('completed', 'cancelled') THEN NULL ELSE active_attempt_id END,
+                     updated_at = ?2
+                 WHERE id = ?3",
+                rusqlite::params![status, now, resolved_id],
+            )?;
+        }
+        if let Some(agent_id) = req.agent_id.as_deref() {
+            let trimmed = agent_id.trim();
+            let agent_val = (!trimmed.is_empty()).then_some(trimmed);
+            tx.execute(
+                "UPDATE task_threads SET agent_id = ?1, updated_at = ?2 WHERE id = ?3",
+                rusqlite::params![agent_val, now, resolved_id],
+            )?;
+            if default_thread_id.as_deref() == Some(resolved_id.as_str()) {
+                tx.execute(
+                    "UPDATE tasks SET agent_id = ?1, updated_at = ?2 WHERE id = ?3",
+                    rusqlite::params![agent_val, now, task_id],
+                )?;
+            }
+        }
+        if let Some(session_config) = req.session_config.as_ref() {
+            let encoded = serde_json::to_string(session_config)?;
+            tx.execute(
+                "UPDATE task_threads SET session_config = ?1, updated_at = ?2 WHERE id = ?3",
+                rusqlite::params![encoded, now, resolved_id],
+            )?;
+        }
+        if let Some(context) = req.context.as_ref() {
+            let encoded = serde_json::to_string(context)?;
+            tx.execute(
+                "UPDATE task_threads SET context = ?1, updated_at = ?2 WHERE id = ?3",
+                rusqlite::params![encoded, now, resolved_id],
+            )?;
+        }
+
+        let updated = tx.query_row(
+            "SELECT id, task_id, title, kind, agent_id, status,
+                    fork_source_thread_id, workflow_step_execution_id,
+                    session_config, context, active_attempt_id, sort_order,
+                    created_at, updated_at, completed_at
+             FROM task_threads WHERE id = ?1",
+            [&resolved_id],
+            row_to_thread,
+        )?;
+        tx.commit()?;
+        Ok(updated)
+    }
+
+    /// Close all non-terminal threads under `task_id` when a user marks the
+    /// parent Task completed or cancelled, ensuring no dangling blocked or
+    /// needs-attention threads remain.
+    pub(crate) fn close_open_threads_in_transaction(
+        tx: &rusqlite::Transaction<'_>,
+        task_id: &str,
+        terminal_status: &str,
+        now: &str,
+    ) -> Result<()> {
+        tx.execute(
+            "UPDATE task_threads
+             SET status = ?1,
+                 active_attempt_id = NULL,
+                 completed_at = CASE WHEN ?1 = 'completed' THEN COALESCE(completed_at, ?2) ELSE completed_at END,
+                 updated_at = ?2
+             WHERE task_id = ?3 AND status NOT IN ('completed', 'cancelled')",
+            rusqlite::params![terminal_status, now, task_id],
+        )?;
+        Ok(())
+    }
+
+    /// Update a thread's durable status to reflect a work-attempt lifecycle
+    /// transition.
+    pub(crate) fn sync_thread_status_in_transaction(
+        tx: &rusqlite::Transaction<'_>,
+        thread_id: &str,
+        attempt_status: &str,
+        attempt_id: Option<&str>,
+    ) -> Result<()> {
+        let thread_status = match attempt_status {
+            "queued" => "queued",
+            "preparing" | "running" | "review" => "in_progress",
+            "waiting_for_input" => "waiting_for_input",
+            "failed" => "blocked",
+            "cancelled" => "cancelled",
+            "completed" | "interrupted" => "idle",
+            _ => return Ok(()),
+        };
+        let active_attempt = match attempt_status {
+            "queued" | "preparing" | "running" | "waiting_for_input" | "review" => attempt_id,
+            _ => None,
+        };
+        tx.execute(
+            "UPDATE task_threads
+             SET status = CASE
+                     WHEN status IN ('completed', 'cancelled') AND ?1 = 'idle' THEN status
+                     ELSE ?1
+                 END,
+                 active_attempt_id = ?2,
+                 updated_at = CURRENT_TIMESTAMP
+             WHERE id = ?3",
+            rusqlite::params![thread_status, active_attempt, thread_id],
+        )?;
+        Ok(())
+    }
+}
+
+fn row_to_thread(row: &rusqlite::Row<'_>) -> rusqlite::Result<TaskThread> {
+    let session_config_raw: Option<String> = row.get(8)?;
+    let context_raw: Option<String> = row.get(9)?;
+    Ok(TaskThread {
+        id: row.get(0)?,
+        task_id: row.get(1)?,
+        title: row.get(2)?,
+        kind: row.get(3)?,
+        agent_id: row.get(4)?,
+        status: row.get(5)?,
+        fork_source_thread_id: row.get(6)?,
+        workflow_step_execution_id: row.get(7)?,
+        session_config: session_config_raw
+            .as_deref()
+            .and_then(|raw| serde_json::from_str(raw).ok()),
+        context: context_raw
+            .as_deref()
+            .and_then(|raw| serde_json::from_str(raw).ok()),
+        active_attempt_id: row.get(10)?,
+        sort_order: row.get(11)?,
+        created_at: row.get(12)?,
+        updated_at: row.get(13)?,
+        completed_at: row.get(14)?,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tasks::board::{CreateTask, TaskBoard};
+
+    fn setup_db() -> Arc<Database> {
+        let db = Arc::new(Database::open_memory().unwrap());
+        db.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO projects (id, name) VALUES ('proj-1', 'Core'), ('proj-2', 'Other')",
+                [],
+            )?;
+            conn.execute(
+                "INSERT INTO agents (id, name, backend, config, project_id)
+                 VALUES ('planner', 'Planner', 'native', '{}', 'proj-1'),
+                        ('coder', 'Coder', 'native', '{}', 'proj-1'),
+                        ('other', 'Other', 'native', '{}', 'proj-2')",
+                [],
+            )?;
+            Ok::<_, rusqlite::Error>(())
+        })
+        .unwrap();
+        db
+    }
+
+    #[test]
+    fn task_creation_auto_creates_default_main_thread_and_supports_multi_agent_threads() {
+        let db = setup_db();
+        let board = TaskBoard::new(db.clone());
+        let threads = TaskThreadManager::new(db.clone());
+
+        let task = board
+            .create(&CreateTask {
+                title: "Multi-thread design".into(),
+                agent_id: Some("planner".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(task.default_thread_id.as_deref(), Some(task.id.as_str()));
+
+        let listed = threads.list(&task.id).unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].id, task.id);
+        assert_eq!(listed[0].title, "Main");
+        assert_eq!(listed[0].kind, THREAD_KIND_MAIN);
+        assert_eq!(listed[0].agent_id.as_deref(), Some("planner"));
+
+        // Add an Implementer thread targeting a different agent in the same project.
+        let impl_thread = threads
+            .create(
+                &task.id,
+                &CreateTaskThread {
+                    title: Some("Implement".into()),
+                    agent_id: Some("coder".into()),
+                    session_config: Some(serde_json::json!({ "model": "opus-5.6" })),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(impl_thread.title, "Implement");
+        assert_eq!(impl_thread.kind, THREAD_KIND_THREAD);
+        assert_eq!(impl_thread.agent_id.as_deref(), Some("coder"));
+        assert_eq!(impl_thread.sort_order, 1);
+
+        // Reject an agent from another project.
+        assert!(threads
+            .create(
+                &task.id,
+                &CreateTaskThread {
+                    title: Some("Cross-project".into()),
+                    agent_id: Some("other".into()),
+                    ..Default::default()
+                },
+            )
+            .is_err());
+
+        assert_eq!(threads.list(&task.id).unwrap().len(), 2);
+    }
+}

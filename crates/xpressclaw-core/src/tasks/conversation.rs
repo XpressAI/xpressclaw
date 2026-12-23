@@ -29,6 +29,9 @@ pub struct TaskMessageAttachment {
 pub struct TaskMessage {
     pub id: i64,
     pub task_id: String,
+    /// Execution thread inside the Task that owns this message (ADR-050).
+    #[serde(default)]
+    pub thread_id: Option<String>,
     /// Agent that produced this reply; retained when the Task is reassigned.
     #[serde(default)]
     pub agent_id: Option<String>,
@@ -75,6 +78,7 @@ pub struct TaskConversation {
 }
 
 struct MessageExtras<'a> {
+    thread_id: Option<&'a str>,
     image_attachments: &'a [DecodedImageAttachment],
     published_files: &'a [PublishedFileAttachment],
     attempt_id: Option<&'a str>,
@@ -100,6 +104,27 @@ impl TaskConversation {
         self.add_message_with_attachments(task_id, role, content, &[])
     }
 
+    pub fn add_message_for_thread(
+        &self,
+        task_id: &str,
+        thread_id: &str,
+        role: &str,
+        content: &str,
+    ) -> Result<TaskMessage> {
+        self.add_message_with_attachments_and_visualizations(
+            task_id,
+            role,
+            content,
+            MessageExtras {
+                thread_id: Some(thread_id),
+                image_attachments: &[],
+                published_files: &[],
+                attempt_id: None,
+                visualizations: &[],
+            },
+        )
+    }
+
     pub fn add_message_with_attachments(
         &self,
         task_id: &str,
@@ -112,6 +137,7 @@ impl TaskConversation {
             role,
             content,
             MessageExtras {
+                thread_id: None,
                 image_attachments: attachments,
                 published_files: &[],
                 attempt_id: None,
@@ -131,16 +157,38 @@ impl TaskConversation {
         content: &str,
         attachments: &[DecodedImageAttachment],
     ) -> Result<(TaskMessage, Option<QueueItem>)> {
+        self.add_user_message_for_thread_with_attachments_and_enqueue(
+            task_id,
+            None,
+            agent_id,
+            content,
+            attachments,
+        )
+    }
+
+    pub fn add_user_message_for_thread_with_attachments_and_enqueue(
+        &self,
+        task_id: &str,
+        thread_id: Option<&str>,
+        agent_id: Option<&str>,
+        content: &str,
+        attachments: &[DecodedImageAttachment],
+    ) -> Result<(TaskMessage, Option<QueueItem>)> {
         let conn = self.db.conn();
         let tx =
             rusqlite::Transaction::new_unchecked(&conn, rusqlite::TransactionBehavior::Immediate)?;
         TaskQueue::ensure_locally_scheduled(&tx, task_id)?;
+        let resolved_thread_id =
+            crate::tasks::threads::TaskThreadManager::resolve_thread_id_in_transaction(
+                &tx, task_id, thread_id,
+            )?;
         let message = Self::insert_message_in_transaction(
             &tx,
             task_id,
             "user",
             content,
             MessageExtras {
+                thread_id: Some(&resolved_thread_id),
                 image_attachments: attachments,
                 published_files: &[],
                 attempt_id: None,
@@ -149,9 +197,10 @@ impl TaskConversation {
         )?;
         let continuation = agent_id
             .map(|agent_id| {
-                TaskQueue::enqueue_continuation_for_message_in_transaction(
+                TaskQueue::enqueue_continuation_for_thread_message_in_transaction(
                     &tx,
                     task_id,
+                    &resolved_thread_id,
                     agent_id,
                     message.id,
                     &message.timestamp,
@@ -179,6 +228,7 @@ impl TaskConversation {
             "assistant",
             content,
             MessageExtras {
+                thread_id: None,
                 image_attachments: &[],
                 published_files,
                 attempt_id: Some(attempt_id),
@@ -222,6 +272,26 @@ impl TaskConversation {
         if let Some(project_id) = project_id.as_deref() {
             ensure_project_accepts_work(tx, project_id)?;
         }
+        let explicit_or_attempt_thread: Option<String> = match extras.thread_id {
+            Some(tid) => Some(tid.to_string()),
+            None => match extras.attempt_id {
+                Some(attempt_id) => tx
+                    .query_row(
+                        "SELECT thread_id FROM work_attempts WHERE id = ?1 AND task_id = ?2",
+                        rusqlite::params![attempt_id, task_id],
+                        |row| row.get::<_, Option<String>>(0),
+                    )
+                    .optional()?
+                    .flatten(),
+                None => None,
+            },
+        };
+        let resolved_thread_id =
+            crate::tasks::threads::TaskThreadManager::resolve_thread_id_in_transaction(
+                tx,
+                task_id,
+                explicit_or_attempt_thread.as_deref(),
+            )?;
         let agent_id: Option<String> = if role != "assistant" {
             None
         } else if let Some(attempt_id) = extras.attempt_id {
@@ -235,14 +305,18 @@ impl TaskConversation {
             .optional()?
         } else {
             tx.query_row(
-                "SELECT agent_id FROM tasks WHERE id = ?1",
-                [task_id],
+                "SELECT COALESCE(
+                     (SELECT agent_id FROM task_threads WHERE id = ?1),
+                     (SELECT agent_id FROM tasks WHERE id = ?2)
+                 )",
+                rusqlite::params![&resolved_thread_id, task_id],
                 |row| row.get(0),
             )?
         };
         tx.execute(
-            "INSERT INTO task_messages (task_id, role, content, agent_id) VALUES (?1, ?2, ?3, ?4)",
-            rusqlite::params![task_id, role, content, agent_id],
+            "INSERT INTO task_messages (task_id, thread_id, role, content, agent_id)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            rusqlite::params![task_id, &resolved_thread_id, role, content, agent_id],
         )?;
 
         let id = tx.last_insert_rowid();
@@ -292,10 +366,18 @@ impl TaskConversation {
                 size: attachment.data.len(),
             });
         }
-        let (task_id, role, content, timestamp) = tx.query_row(
-            "SELECT task_id, role, content, timestamp FROM task_messages WHERE id = ?1",
+        let (task_id, thread_id, role, content, timestamp) = tx.query_row(
+            "SELECT task_id, thread_id, role, content, timestamp FROM task_messages WHERE id = ?1",
             [id],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                ))
+            },
         )?;
         let stored_visualizations =
             store_task_message_visualizations(tx, id, extras.attempt_id, extras.visualizations)?;
@@ -303,6 +385,7 @@ impl TaskConversation {
         Ok(TaskMessage {
             id,
             task_id,
+            thread_id,
             agent_id,
             role,
             content,
@@ -327,6 +410,7 @@ impl TaskConversation {
             role,
             content,
             MessageExtras {
+                thread_id: None,
                 image_attachments: &[],
                 published_files: &[],
                 attempt_id: None,
@@ -348,7 +432,7 @@ impl TaskConversation {
             rusqlite::Transaction::new_unchecked(&conn, rusqlite::TransactionBehavior::Immediate)?;
         let attempt = tx
             .query_row(
-                "SELECT attempt.session_id, attempt.runner
+                "SELECT attempt.session_id, attempt.runner, attempt.thread_id
                  FROM work_attempts attempt
                  JOIN task_queue queue
                    ON queue.id = ?1 AND queue.attempt_id = attempt.id
@@ -361,13 +445,25 @@ impl TaskConversation {
                     completion.attempt_id,
                     completion.task_id
                 ],
-                |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, Option<String>>(2)?,
+                    ))
+                },
             )
             .optional()?;
-        let Some((session_id, runner)) = attempt else {
+        let Some((session_id, runner, attempt_thread_id)) = attempt else {
             tx.commit()?;
             return Ok(None);
         };
+        let resolved_thread_id =
+            crate::tasks::threads::TaskThreadManager::resolve_thread_id_in_transaction(
+                &tx,
+                completion.task_id,
+                attempt_thread_id.as_deref(),
+            )?;
 
         let message = Self::insert_message_in_transaction(
             &tx,
@@ -375,6 +471,7 @@ impl TaskConversation {
             "assistant",
             completion.content,
             MessageExtras {
+                thread_id: Some(&resolved_thread_id),
                 image_attachments: &[],
                 published_files: completion.published_files,
                 attempt_id: Some(completion.attempt_id),
@@ -410,6 +507,12 @@ impl TaskConversation {
              WHERE id = ?1 AND active_attempt_id = ?2",
             rusqlite::params![completion.task_id, completion.attempt_id],
         )?;
+        crate::tasks::threads::TaskThreadManager::sync_thread_status_in_transaction(
+            &tx,
+            &resolved_thread_id,
+            "completed",
+            None,
+        )?;
         tx.execute(
             "UPDATE logical_sessions
              SET status = CASE
@@ -438,13 +541,14 @@ impl TaskConversation {
         )?;
         tx.execute(
             "INSERT INTO session_events
-             (session_id, attempt_id, task_id, source_type, source_id,
+             (session_id, attempt_id, task_id, thread_id, source_type, source_id,
               event_type, summary, payload)
-             VALUES (?1, ?2, ?3, 'runner', ?4, 'attempt_completed', ?5, ?6)",
+             VALUES (?1, ?2, ?3, ?4, 'runner', ?5, 'attempt_completed', ?6, ?7)",
             rusqlite::params![
                 session_id,
                 completion.attempt_id,
                 completion.task_id,
+                &resolved_thread_id,
                 runner,
                 completion.completion_summary,
                 json!({ "status": "completed", "error": null }).to_string(),
@@ -472,15 +576,36 @@ impl TaskConversation {
         task_id: &str,
         after_id: Option<i64>,
     ) -> Result<Vec<TaskMessage>> {
+        self.get_messages_after_for_thread(task_id, None, after_id)
+    }
+
+    pub fn get_messages_after_for_thread(
+        &self,
+        task_id: &str,
+        thread_id: Option<&str>,
+        after_id: Option<i64>,
+    ) -> Result<Vec<TaskMessage>> {
         let pivot = after_id.unwrap_or(0);
         let conn = self.db.conn();
+        let resolved_thread = match crate::tasks::threads::TaskThreadManager::resolve_thread_id_read(
+            &conn, task_id, thread_id,
+        ) {
+            Ok(id) => id,
+            Err(Error::TaskNotFound { .. }) if thread_id.is_none() => task_id.to_string(),
+            Err(error) => return Err(error),
+        };
         let mut stmt = conn.prepare(
-            "SELECT id, task_id, agent_id, role, content, timestamp
-             FROM task_messages WHERE task_id = ?1 AND id > ?2 ORDER BY id ASC",
+            "SELECT id, task_id, thread_id, agent_id, role, content, timestamp
+             FROM task_messages
+             WHERE task_id = ?1 AND COALESCE(thread_id, task_id) = ?2 AND id > ?3
+             ORDER BY id ASC",
         )?;
 
         let mut messages: Vec<TaskMessage> = stmt
-            .query_map(rusqlite::params![task_id, pivot], row_to_task_message)?
+            .query_map(
+                rusqlite::params![task_id, resolved_thread, pivot],
+                row_to_task_message,
+            )?
             .collect::<std::result::Result<_, _>>()?;
         drop(stmt);
 
@@ -500,6 +625,17 @@ impl TaskConversation {
         before_id: Option<i64>,
         limit: i64,
     ) -> Result<TaskMessagePage> {
+        self.get_messages_page_for_thread(task_id, None, after_id, before_id, limit)
+    }
+
+    pub fn get_messages_page_for_thread(
+        &self,
+        task_id: &str,
+        thread_id: Option<&str>,
+        after_id: Option<i64>,
+        before_id: Option<i64>,
+        limit: i64,
+    ) -> Result<TaskMessagePage> {
         if after_id.is_some() && before_id.is_some() {
             return Err(Error::Task(
                 "task messages accept either 'after_id' or 'before_id', not both".to_string(),
@@ -508,33 +644,44 @@ impl TaskConversation {
         let limit = limit.max(1);
         let fetch_limit = limit.saturating_add(1);
         let conn = self.db.conn();
+        let resolved_thread = match crate::tasks::threads::TaskThreadManager::resolve_thread_id_read(
+            &conn, task_id, thread_id,
+        ) {
+            Ok(id) => id,
+            Err(Error::TaskNotFound { .. }) if thread_id.is_none() => task_id.to_string(),
+            Err(error) => return Err(error),
+        };
         let total: i64 = conn.query_row(
-            "SELECT COUNT(*) FROM task_messages WHERE task_id = ?1",
-            [task_id],
+            "SELECT COUNT(*) FROM task_messages
+             WHERE task_id = ?1 AND COALESCE(thread_id, task_id) = ?2",
+            rusqlite::params![task_id, &resolved_thread],
             |row| row.get(0),
         )?;
 
         let (sql, pivot, descending) = if let Some(after) = after_id {
             (
-                "SELECT id, task_id, agent_id, role, content, timestamp
-                 FROM task_messages WHERE task_id = ?1 AND id > ?2
-                 ORDER BY id ASC LIMIT ?3",
+                "SELECT id, task_id, thread_id, agent_id, role, content, timestamp
+                 FROM task_messages
+                 WHERE task_id = ?1 AND COALESCE(thread_id, task_id) = ?2 AND id > ?3
+                 ORDER BY id ASC LIMIT ?4",
                 after,
                 false,
             )
         } else if let Some(before) = before_id {
             (
-                "SELECT id, task_id, agent_id, role, content, timestamp
-                 FROM task_messages WHERE task_id = ?1 AND id < ?2
-                 ORDER BY id DESC LIMIT ?3",
+                "SELECT id, task_id, thread_id, agent_id, role, content, timestamp
+                 FROM task_messages
+                 WHERE task_id = ?1 AND COALESCE(thread_id, task_id) = ?2 AND id < ?3
+                 ORDER BY id DESC LIMIT ?4",
                 before,
                 true,
             )
         } else {
             (
-                "SELECT id, task_id, agent_id, role, content, timestamp
-                 FROM task_messages WHERE task_id = ?1 AND id > ?2
-                 ORDER BY id DESC LIMIT ?3",
+                "SELECT id, task_id, thread_id, agent_id, role, content, timestamp
+                 FROM task_messages
+                 WHERE task_id = ?1 AND COALESCE(thread_id, task_id) = ?2 AND id > ?3
+                 ORDER BY id DESC LIMIT ?4",
                 -1,
                 true,
             )
@@ -543,7 +690,7 @@ impl TaskConversation {
         let mut stmt = conn.prepare(sql)?;
         let mut messages: Vec<TaskMessage> = stmt
             .query_map(
-                rusqlite::params![task_id, pivot, fetch_limit],
+                rusqlite::params![task_id, &resolved_thread, pivot, fetch_limit],
                 row_to_task_message,
             )?
             .collect::<std::result::Result<_, _>>()?;
@@ -568,12 +715,27 @@ impl TaskConversation {
     }
 
     pub fn latest_assistant_content(&self, task_id: &str) -> Result<Option<String>> {
+        self.latest_assistant_content_for_thread(task_id, None)
+    }
+
+    pub fn latest_assistant_content_for_thread(
+        &self,
+        task_id: &str,
+        thread_id: Option<&str>,
+    ) -> Result<Option<String>> {
         let conn = self.db.conn();
+        let resolved_thread = match crate::tasks::threads::TaskThreadManager::resolve_thread_id_read(
+            &conn, task_id, thread_id,
+        ) {
+            Ok(id) => id,
+            Err(Error::TaskNotFound { .. }) if thread_id.is_none() => task_id.to_string(),
+            Err(error) => return Err(error),
+        };
         conn.query_row(
             "SELECT content FROM task_messages
-             WHERE task_id = ?1 AND role = 'assistant'
+             WHERE task_id = ?1 AND COALESCE(thread_id, task_id) = ?2 AND role = 'assistant'
              ORDER BY id DESC LIMIT 1",
-            [task_id],
+            rusqlite::params![task_id, resolved_thread],
             |row| row.get(0),
         )
         .optional()
@@ -666,10 +828,36 @@ impl TaskConversation {
         through_message_id: Option<i64>,
         attempt_id: Option<&str>,
     ) -> Result<Vec<PromptTaskMessage>> {
+        self.get_user_messages_for_attempt_in_thread(
+            task_id,
+            None,
+            after_message_id,
+            since,
+            through_message_id,
+            attempt_id,
+        )
+    }
+
+    pub(crate) fn get_user_messages_for_attempt_in_thread(
+        &self,
+        task_id: &str,
+        thread_id: Option<&str>,
+        after_message_id: Option<i64>,
+        since: Option<&str>,
+        through_message_id: Option<i64>,
+        attempt_id: Option<&str>,
+    ) -> Result<Vec<PromptTaskMessage>> {
         let conn = self.db.conn();
+        let resolved_thread = match crate::tasks::threads::TaskThreadManager::resolve_thread_id_read(
+            &conn, task_id, thread_id,
+        ) {
+            Ok(id) => id,
+            Err(Error::TaskNotFound { .. }) if thread_id.is_none() => task_id.to_string(),
+            Err(error) => return Err(error),
+        };
         let mut stmt = conn.prepare(
             "SELECT id, content FROM task_messages
-             WHERE task_id = ?1 AND role = 'user'
+             WHERE task_id = ?1 AND COALESCE(thread_id, task_id) = ?6 AND role = 'user'
                AND (
                    (?2 IS NOT NULL AND id > ?2)
                    OR (?2 IS NULL AND (?3 IS NULL OR timestamp >= ?3))
@@ -687,7 +875,8 @@ impl TaskConversation {
                     after_message_id,
                     since,
                     through_message_id,
-                    attempt_id
+                    attempt_id,
+                    resolved_thread
                 ],
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )?
@@ -746,10 +935,11 @@ fn row_to_task_message(row: &rusqlite::Row<'_>) -> rusqlite::Result<TaskMessage>
     Ok(TaskMessage {
         id: row.get(0)?,
         task_id: row.get(1)?,
-        agent_id: row.get(2)?,
-        role: row.get(3)?,
-        content: row.get(4)?,
-        timestamp: row.get(5)?,
+        thread_id: row.get(2)?,
+        agent_id: row.get(3)?,
+        role: row.get(4)?,
+        content: row.get(5)?,
+        timestamp: row.get(6)?,
         attachments: Vec::new(),
         visualizations: Vec::new(),
     })

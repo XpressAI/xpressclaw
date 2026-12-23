@@ -14,6 +14,9 @@ use xpressclaw_core::tasks::attachments::{
 use xpressclaw_core::tasks::board::{CreateTask, Task, TaskBoard, UpdateTask};
 use xpressclaw_core::tasks::conversation::TaskConversation;
 use xpressclaw_core::tasks::queue::TaskQueue;
+use xpressclaw_core::tasks::threads::{
+    CreateTaskThread, TaskThreadManager, UpdateTaskThread, THREAD_KIND_FORK, THREAD_KIND_THREAD,
+};
 use xpressclaw_core::visualizations::VisualizationManager;
 use xpressclaw_core::workers::acp::{
     AcpElicitationResponseError, AcpInterruptMode, CreateElicitationResponse,
@@ -58,6 +61,7 @@ pub struct MessagesParams {
     pub after_id: Option<i64>,
     pub before_id: Option<i64>,
     pub limit: Option<i64>,
+    pub thread_id: Option<String>,
     #[serde(default)]
     pub paginated: bool,
 }
@@ -66,6 +70,27 @@ pub struct MessagesParams {
 pub struct StatusUpdate {
     pub status: String,
     pub agent_id: Option<String>,
+    /// User-override completion: closes remaining non-terminal subtasks/threads
+    /// when marking the parent task completed (ADR-050).
+    #[serde(default)]
+    pub force: bool,
+}
+
+#[derive(Deserialize)]
+pub struct CreateThreadInput {
+    pub title: Option<String>,
+    pub kind: Option<String>,
+    pub agent_id: Option<String>,
+    pub session_mode: Option<String>,
+    pub session_config: Option<Value>,
+    pub prompt: Option<String>,
+    pub handoff_from_thread_id: Option<String>,
+}
+
+#[derive(Deserialize)]
+pub struct ForkThreadInput {
+    pub title: Option<String>,
+    pub prompt: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -79,6 +104,7 @@ pub struct ForkTaskRequest {
 pub struct MessageInput {
     pub role: String,
     pub content: String,
+    pub thread_id: Option<String>,
     #[serde(default)]
     pub attachments: Vec<ImageAttachmentInput>,
     #[serde(default)]
@@ -100,6 +126,7 @@ pub struct ActivityParams {
     pub after: Option<i64>,
     pub before: Option<i64>,
     pub limit: Option<i64>,
+    pub thread_id: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -143,6 +170,12 @@ pub fn routes() -> Router<AppState> {
         )
         .route("/{id}/status", patch(update_task_status))
         .route("/{id}/fork", post(fork_task))
+        .route(
+            "/{id}/threads",
+            get(list_task_threads).post(create_task_thread),
+        )
+        .route("/{id}/threads/{thread_id}", patch(update_task_thread))
+        .route("/{id}/threads/{thread_id}/fork", post(fork_task_thread))
         .route("/{id}/messages", get(get_messages).post(add_message))
         .route(
             "/{id}/messages/{message_id}/attachments/{attachment_id}",
@@ -159,7 +192,7 @@ pub fn routes() -> Router<AppState> {
         )
         .route(
             "/{id}/config",
-            get(super::task_controls::get).post(super::task_controls::set),
+            get(super::task_controls::get_route).post(super::task_controls::set_route),
         )
         .route("/{id}/pull-requests", post(register_pull_request))
         .route(
@@ -640,7 +673,327 @@ async fn get_task(
     result["activity_status"] = json!(board
         .activity_status(&task)
         .unwrap_or_else(|_| task.status.as_str().to_string()));
+    result["threads"] = json!(TaskThreadManager::new(state.db.clone())
+        .list(&id)
+        .unwrap_or_default());
     Ok(Json(result))
+}
+
+async fn list_task_threads(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let threads = TaskThreadManager::new(state.db.clone())
+        .list(&id)
+        .map_err(|e| match &e {
+            xpressclaw_core::error::Error::TaskNotFound { .. } => (
+                StatusCode::NOT_FOUND,
+                Json(json!({ "error": e.to_string() })),
+            ),
+            _ => internal_error(e),
+        })?;
+    let sessions = SessionManager::new(state.db.clone());
+    let config = state.config();
+    let enriched: Vec<Value> = threads
+        .into_iter()
+        .map(|thread| {
+            let can_fork = thread
+                .agent_id
+                .as_deref()
+                .map(|agent_id| {
+                    let runner = config
+                        .agents
+                        .iter()
+                        .find(|agent| agent.name == agent_id)
+                        .and_then(|agent| native::resolve_runner_kind(agent).ok());
+                    sessions
+                        .has_forkable_thread_session(&thread.id, agent_id, runner.as_deref())
+                        .unwrap_or(false)
+                })
+                .unwrap_or(false);
+            let mut value = json!(thread);
+            value["can_fork"] = json!(can_fork);
+            value
+        })
+        .collect();
+    Ok(Json(json!({ "threads": enriched })))
+}
+
+async fn create_task_thread(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(req): Json<CreateThreadInput>,
+) -> Result<(StatusCode, Json<Value>), (StatusCode, Json<Value>)> {
+    let board = TaskBoard::new(state.db.clone());
+    let task = board.get(&id).map_err(|e| match &e {
+        xpressclaw_core::error::Error::TaskNotFound { .. } => (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": e.to_string() })),
+        ),
+        _ => internal_error(e),
+    })?;
+    board
+        .ensure_locally_managed(&id)
+        .map_err(task_write_error)?;
+
+    let mut context = serde_json::Map::new();
+    context.insert("origin".into(), json!("task_thread"));
+    if let Some(mode) = req
+        .session_mode
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        context.insert("session_mode".into(), json!(mode));
+    } else {
+        // New cross-agent or parallel threads start a clean ACP session unless
+        // explicitly forked or set to continue.
+        context.insert("session_mode".into(), json!("new"));
+    }
+
+    let handoff_context = if let Some(source_thread_id) = req
+        .handoff_from_thread_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        let source_thread = TaskThreadManager::new(state.db.clone())
+            .get_for_task(&id, source_thread_id)
+            .map_err(|e| match &e {
+                xpressclaw_core::error::Error::TaskNotFound { .. } => (
+                    StatusCode::NOT_FOUND,
+                    Json(json!({ "error": e.to_string() })),
+                ),
+                _ => internal_error(e),
+            })?;
+        context.insert("handoff_from_thread_id".into(), json!(source_thread.id));
+        context.insert(
+            "handoff_from_thread_title".into(),
+            json!(source_thread.title),
+        );
+        TaskConversation::new(state.db.clone())
+            .latest_assistant_content_for_thread(&id, Some(&source_thread.id))
+            .map_err(internal_error)?
+            .map(|summary| (source_thread.title, summary))
+    } else {
+        None
+    };
+
+    let thread = TaskThreadManager::new(state.db.clone())
+        .create(
+            &id,
+            &CreateTaskThread {
+                title: req.title,
+                kind: req.kind.or_else(|| Some(THREAD_KIND_THREAD.to_string())),
+                agent_id: req.agent_id,
+                fork_source_thread_id: None,
+                workflow_step_execution_id: None,
+                session_config: req.session_config,
+                context: Some(Value::Object(context)),
+            },
+        )
+        .map_err(|e| match &e {
+            xpressclaw_core::error::Error::TaskNotFound { .. }
+            | xpressclaw_core::error::Error::AgentNotFound { .. } => (
+                StatusCode::NOT_FOUND,
+                Json(json!({ "error": e.to_string() })),
+            ),
+            _ => task_write_error(e),
+        })?;
+
+    let user_prompt = req
+        .prompt
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    let combined_prompt = match (handoff_context, user_prompt) {
+        (Some((source_title, summary)), Some(prompt)) => Some(format!(
+            "Context handed off from thread \"{source_title}\":\n\n{summary}\n\n---\n\n{prompt}"
+        )),
+        (Some((source_title, summary)), None) => Some(format!(
+            "Continue from thread \"{source_title}\":\n\n{summary}"
+        )),
+        (None, Some(prompt)) => Some(prompt.to_string()),
+        (None, None) => None,
+    };
+
+    let mut message = None;
+    let mut queued = false;
+    if let Some(prompt_text) = combined_prompt {
+        let conv = TaskConversation::new(state.db.clone());
+        let agent_for_dispatch = thread.agent_id.as_deref().filter(|_| !task.backlog);
+        if let Some(agent_id) = agent_for_dispatch {
+            SessionManager::new(state.db.clone())
+                .ensure(agent_id, Some(agent_id))
+                .map_err(internal_error)?;
+        }
+        let (msg, continuation) = conv
+            .add_user_message_for_thread_with_attachments_and_enqueue(
+                &id,
+                Some(&thread.id),
+                agent_for_dispatch,
+                &prompt_text,
+                &[],
+            )
+            .map_err(internal_error)?;
+        message = Some(msg);
+        queued = continuation.is_some();
+    }
+
+    let refreshed = TaskThreadManager::new(state.db.clone())
+        .get_for_task(&id, &thread.id)
+        .map_err(internal_error)?;
+    Ok((
+        StatusCode::CREATED,
+        Json(json!({
+            "thread": refreshed,
+            "message": message,
+            "queued": queued,
+        })),
+    ))
+}
+
+async fn update_task_thread(
+    State(state): State<AppState>,
+    Path((id, thread_id)): Path<(String, String)>,
+    Json(req): Json<UpdateTaskThread>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let updated = TaskThreadManager::new(state.db.clone())
+        .update(&id, &thread_id, &req)
+        .map_err(|e| match &e {
+            xpressclaw_core::error::Error::TaskNotFound { .. }
+            | xpressclaw_core::error::Error::AgentNotFound { .. } => (
+                StatusCode::NOT_FOUND,
+                Json(json!({ "error": e.to_string() })),
+            ),
+            _ => task_write_error(e),
+        })?;
+    Ok(Json(json!(updated)))
+}
+
+async fn fork_task_thread(
+    State(state): State<AppState>,
+    Path((id, thread_id)): Path<(String, String)>,
+    Json(req): Json<ForkThreadInput>,
+) -> Result<(StatusCode, Json<Value>), (StatusCode, Json<Value>)> {
+    let board = TaskBoard::new(state.db.clone());
+    let task = board.get(&id).map_err(|e| match &e {
+        xpressclaw_core::error::Error::TaskNotFound { .. } => (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": e.to_string() })),
+        ),
+        _ => internal_error(e),
+    })?;
+    board
+        .ensure_locally_managed(&id)
+        .map_err(task_write_error)?;
+
+    let threads = TaskThreadManager::new(state.db.clone());
+    let source = threads
+        .get_for_task(&id, &thread_id)
+        .map_err(|e| match &e {
+            xpressclaw_core::error::Error::TaskNotFound { .. } => (
+                StatusCode::NOT_FOUND,
+                Json(json!({ "error": e.to_string() })),
+            ),
+            _ => internal_error(e),
+        })?;
+
+    let agent_id = source
+        .agent_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| {
+            (
+                StatusCode::CONFLICT,
+                Json(json!({
+                    "error": "Assign this thread to an Agent before forking its session."
+                })),
+            )
+        })?
+        .to_string();
+
+    let runner = state
+        .config()
+        .agents
+        .iter()
+        .find(|agent| agent.name == agent_id)
+        .and_then(|agent| native::resolve_runner_kind(agent).ok());
+    let has_forkable = SessionManager::new(state.db.clone())
+        .has_forkable_thread_session(&source.id, &agent_id, runner.as_deref())
+        .map_err(internal_error)?;
+    if !has_forkable {
+        return Err((
+            StatusCode::CONFLICT,
+            Json(json!({
+                "error": "This thread does not have a saved agent session to fork yet."
+            })),
+        ));
+    }
+
+    let prompt = req
+        .prompt
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| bad_request("Enter a prompt for the forked thread."))?
+        .to_string();
+
+    let title = req
+        .title
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(ToString::to_string)
+        .unwrap_or_else(|| {
+            if source.title.starts_with("Fork: ") {
+                source.title.clone()
+            } else {
+                format!("Fork: {}", source.title)
+            }
+        });
+
+    let created = threads
+        .create(
+            &id,
+            &CreateTaskThread {
+                title: Some(title),
+                kind: Some(THREAD_KIND_FORK.to_string()),
+                agent_id: Some(agent_id.clone()),
+                fork_source_thread_id: Some(source.id.clone()),
+                workflow_step_execution_id: None,
+                session_config: source.session_config.clone(),
+                context: Some(json!({
+                    "origin": "task_thread_fork",
+                    "fork_source_thread_id": source.id,
+                    "fork_source_thread_title": source.title,
+                })),
+            },
+        )
+        .map_err(task_write_error)?;
+
+    let (message, continuation) = TaskConversation::new(state.db.clone())
+        .add_user_message_for_thread_with_attachments_and_enqueue(
+            &id,
+            Some(&created.id),
+            (!task.backlog).then_some(agent_id.as_str()),
+            &prompt,
+            &[],
+        )
+        .map_err(internal_error)?;
+
+    let refreshed = threads
+        .get_for_task(&id, &created.id)
+        .map_err(internal_error)?;
+    Ok((
+        StatusCode::CREATED,
+        Json(json!({
+            "thread": refreshed,
+            "message": message,
+            "queued": continuation.is_some(),
+        })),
+    ))
 }
 
 async fn update_task(
@@ -737,11 +1090,25 @@ async fn update_task_status(
             ),
         ));
     }
-    if req.status == "completed" && !board.subtasks_complete(&id).map_err(internal_error)? {
-        return Err((
-            StatusCode::CONFLICT,
-            Json(json!({ "error": "all subtasks must be completed first" })),
-        ));
+    if req.status == "completed" {
+        if req.force {
+            let (closed_children, attempts_to_interrupt) = board
+                .force_prepare_completion(&id)
+                .map_err(internal_error)?;
+            state.elicitations.cancel_task(&id);
+            for child_id in closed_children {
+                state.elicitations.cancel_task(&child_id);
+            }
+            for attempt_id in attempts_to_interrupt {
+                let _ = state.interrupt_attempt(&attempt_id).await;
+            }
+        }
+        if !board.subtasks_complete(&id).map_err(internal_error)? {
+            return Err((
+                StatusCode::CONFLICT,
+                Json(json!({ "error": "all subtasks must be completed first" })),
+            ));
+        }
     }
     if req.status == "completed" {
         // A task parked on an ACP elicitation still owns a live attempt even
@@ -946,16 +1313,29 @@ async fn get_messages(
         ));
     }
     let conv = TaskConversation::new(state.db.clone());
+    let thread_id = params.thread_id.as_deref();
     if params.paginated || params.limit.is_some() || params.before_id.is_some() {
         let limit = params.limit.unwrap_or(80).clamp(1, 500);
         let page = conv
-            .get_messages_page(&id, params.after_id, params.before_id, limit)
-            .map_err(internal_error)?;
+            .get_messages_page_for_thread(&id, thread_id, params.after_id, params.before_id, limit)
+            .map_err(|error| match &error {
+                xpressclaw_core::error::Error::TaskNotFound { .. } => (
+                    StatusCode::NOT_FOUND,
+                    Json(json!({ "error": error.to_string() })),
+                ),
+                _ => internal_error(error),
+            })?;
         return Ok(Json(json!(page)));
     }
     let messages = conv
-        .get_messages_after(&id, params.after_id)
-        .map_err(internal_error)?;
+        .get_messages_after_for_thread(&id, thread_id, params.after_id)
+        .map_err(|error| match &error {
+            xpressclaw_core::error::Error::TaskNotFound { .. } => (
+                StatusCode::NOT_FOUND,
+                Json(json!({ "error": error.to_string() })),
+            ),
+            _ => internal_error(error),
+        })?;
     Ok(Json(json!(messages)))
 }
 
@@ -1065,15 +1445,31 @@ async fn get_activity(
             ),
             _ => internal_error(error),
         })?;
-    let activity = SessionManager::new(state.db.clone())
-        .task_activity_feed(
-            &id,
-            params.after,
-            params.before,
-            params.limit.unwrap_or(250).clamp(1, 500),
-            20,
-        )
-        .map_err(internal_error)?;
+    let sessions = SessionManager::new(state.db.clone());
+    let limit = params.limit.unwrap_or(250).clamp(1, 500);
+    let activity = if let Some(thread_id) = params
+        .thread_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        TaskThreadManager::new(state.db.clone())
+            .get_for_task(&id, thread_id)
+            .map_err(|error| match &error {
+                xpressclaw_core::error::Error::TaskNotFound { .. } => (
+                    StatusCode::NOT_FOUND,
+                    Json(json!({ "error": error.to_string() })),
+                ),
+                _ => internal_error(error),
+            })?;
+        sessions
+            .thread_activity_feed(&id, thread_id, params.after, params.before, limit, 20)
+            .map_err(internal_error)?
+    } else {
+        sessions
+            .task_activity_feed(&id, params.after, params.before, limit, 20)
+            .map_err(internal_error)?
+    };
     let mut result = json!(activity);
     result["delegated_work"] =
         json!(xpressclaw_core::tasks::delegation::list(&state.db, &id).map_err(internal_error)?);
@@ -1196,22 +1592,55 @@ async fn add_message(
         content.clone()
     };
 
+    let thread = if let Some(thread_id) = req
+        .thread_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        Some(
+            TaskThreadManager::new(state.db.clone())
+                .get_for_task(&id, thread_id)
+                .map_err(|error| match &error {
+                    xpressclaw_core::error::Error::TaskNotFound { .. } => (
+                        StatusCode::NOT_FOUND,
+                        Json(json!({ "error": error.to_string() })),
+                    ),
+                    _ => internal_error(error),
+                })?,
+        )
+    } else {
+        None
+    };
+    let target_agent_id = thread
+        .as_ref()
+        .and_then(|t| t.agent_id.clone())
+        .or_else(|| task.agent_id.clone());
+    let target_thread_id = thread.as_ref().map(|t| t.id.as_str());
+
     let sessions = SessionManager::new(state.db.clone());
-    let active_attempt = if let Some(agent_id) = task.agent_id.as_ref().filter(|_| !task.backlog) {
+    let active_attempt = if let Some(agent_id) = target_agent_id.as_ref().filter(|_| !task.backlog)
+    {
         sessions
             .ensure(agent_id, Some(agent_id))
             .map_err(internal_error)?;
-        sessions
-            .task_activity(&id, None, None, 1, 50)
-            .map_err(internal_error)?
-            .attempts
-            .into_iter()
-            .find(|attempt| {
-                matches!(
-                    attempt.status.as_str(),
-                    "preparing" | "running" | "waiting_for_input" | "review"
-                )
-            })
+        let attempts = if let Some(tid) = target_thread_id {
+            sessions
+                .thread_activity_feed(&id, tid, None, None, 1, 50)
+                .map_err(internal_error)?
+                .attempts
+        } else {
+            sessions
+                .task_activity(&id, None, None, 1, 50)
+                .map_err(internal_error)?
+                .attempts
+        };
+        attempts.into_iter().find(|attempt| {
+            matches!(
+                attempt.status.as_str(),
+                "preparing" | "running" | "waiting_for_input" | "review"
+            )
+        })
     } else {
         None
     };
@@ -1220,16 +1649,17 @@ async fn add_message(
         .is_some_and(|attempt| attempt.status == "waiting_for_input");
     let conv = TaskConversation::new(state.db.clone());
     let (msg, continuation) = conv
-        .add_user_message_with_attachments_and_enqueue(
+        .add_user_message_for_thread_with_attachments_and_enqueue(
             &id,
-            task.agent_id.as_deref(),
+            target_thread_id,
+            target_agent_id.as_deref(),
             &content,
             &attachments,
         )
         .map_err(internal_error)?;
 
     let mut delivery = "stored";
-    if let Some(agent_id) = task.agent_id.as_ref().filter(|_| !task.backlog) {
+    if let Some(agent_id) = target_agent_id.as_ref().filter(|_| !task.backlog) {
         sessions
             .append_event(
                 agent_id,
@@ -4451,5 +4881,199 @@ flows:
             .await
             .unwrap();
         assert_eq!(empty_prompt.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn task_threads_api_supports_multi_agent_handoff_in_task_fork_and_isolation() {
+        let (app, db) = test_app_with_db();
+        db.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO agents (id, name, backend, config)
+                 VALUES ('coder', 'Coder', 'native', '{}')",
+                [],
+            )
+        })
+        .unwrap();
+        let board = TaskBoard::new(db.clone());
+        let sessions = SessionManager::new(db.clone());
+        sessions.ensure("atlas", Some("Atlas")).unwrap();
+        sessions.ensure("coder", Some("Coder")).unwrap();
+
+        let task = board
+            .create(&CreateTask {
+                title: "Multi-thread task".into(),
+                agent_id: Some("atlas".into()),
+                ..Default::default()
+            })
+            .unwrap();
+
+        // Seed Main thread with an assistant reply and a saved native session.
+        TaskConversation::new(db.clone())
+            .add_message(
+                &task.id,
+                "assistant",
+                "Design spec: add task_threads table.",
+            )
+            .unwrap();
+        let main_item = TaskQueue::new(db.clone())
+            .enqueue(&task.id, "atlas")
+            .unwrap();
+        let main_attempt = main_item.attempt_id.as_deref().unwrap();
+        db.with_conn(|conn| {
+            conn.execute(
+                "UPDATE work_attempts SET runner = 'codex', status = 'completed' WHERE id = ?1",
+                [main_attempt],
+            )
+        })
+        .unwrap();
+        sessions
+            .set_native_session(main_attempt, "main-acp-session")
+            .unwrap();
+
+        // GET /tasks/{id}/threads shows Main with can_fork = true
+        let list_resp = app
+            .clone()
+            .oneshot(
+                Request::get(format!("/tasks/{}/threads", task.id))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(list_resp.status(), StatusCode::OK);
+        let list_body = body_json(list_resp.into_body()).await;
+        assert_eq!(list_body["threads"].as_array().unwrap().len(), 1);
+        assert_eq!(list_body["threads"][0]["id"], task.id);
+        assert_eq!(list_body["threads"][0]["can_fork"], true);
+
+        // POST /tasks/{id}/threads creates a cross-agent handoff thread targeting 'coder'
+        let handoff_resp = app
+            .clone()
+            .oneshot(
+                Request::post(format!("/tasks/{}/threads", task.id))
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "title": "Implement",
+                            "agent_id": "coder",
+                            "handoff_from_thread_id": task.id,
+                            "prompt": "Implement the schema migration.",
+                            "session_config": { "model": "opus-5.6" }
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(handoff_resp.status(), StatusCode::CREATED);
+        let handoff_body = body_json(handoff_resp.into_body()).await;
+        let impl_thread_id = handoff_body["thread"]["id"].as_str().unwrap().to_string();
+        assert_ne!(impl_thread_id, task.id);
+        assert_eq!(handoff_body["thread"]["agent_id"], "coder");
+        assert_eq!(handoff_body["queued"], true);
+        assert!(handoff_body["message"]["content"]
+            .as_str()
+            .unwrap()
+            .contains("Design spec: add task_threads table."));
+
+        // Messages on Main thread stay isolated from Implement thread
+        let main_msgs_resp = app
+            .clone()
+            .oneshot(
+                Request::get(format!("/tasks/{}/messages?thread_id={}", task.id, task.id))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let main_msgs = body_json(main_msgs_resp.into_body()).await;
+        assert_eq!(main_msgs.as_array().unwrap().len(), 1);
+
+        let impl_msgs_resp = app
+            .clone()
+            .oneshot(
+                Request::get(format!(
+                    "/tasks/{}/messages?thread_id={}",
+                    task.id, impl_thread_id
+                ))
+                .body(Body::empty())
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+        let impl_msgs = body_json(impl_msgs_resp.into_body()).await;
+        assert_eq!(impl_msgs.as_array().unwrap().len(), 1);
+        assert_eq!(impl_msgs[0]["thread_id"], impl_thread_id);
+
+        // POST /tasks/{id}/threads/{main}/fork creates an in-task fork thread
+        let fork_resp = app
+            .clone()
+            .oneshot(
+                Request::post(format!("/tasks/{}/threads/{}/fork", task.id, task.id))
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "title": "Fork: Alternate schema",
+                            "prompt": "Compare normalized vs denormalized threads."
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(fork_resp.status(), StatusCode::CREATED);
+        let fork_body = body_json(fork_resp.into_body()).await;
+        assert_eq!(fork_body["thread"]["kind"], "fork");
+        assert_eq!(fork_body["thread"]["fork_source_thread_id"], task.id);
+        assert_eq!(fork_body["thread"]["agent_id"], "atlas");
+
+        // PATCH /tasks/{id}/status with force: true closes open threads and blocking subtasks
+        let child = board
+            .create(&CreateTask {
+                title: "Blocked QA subtask".into(),
+                agent_id: Some("coder".into()),
+                parent_task_id: Some(task.id.clone()),
+                ..Default::default()
+            })
+            .unwrap();
+        board
+            .update_status(&child.id, "blocked", Some("coder"))
+            .unwrap();
+
+        let blocked_complete = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PATCH")
+                    .uri(format!("/tasks/{}/status", task.id))
+                    .header("content-type", "application/json")
+                    .body(Body::from(json!({ "status": "completed" }).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(blocked_complete.status(), StatusCode::CONFLICT);
+
+        let forced_complete = app
+            .oneshot(
+                Request::builder()
+                    .method("PATCH")
+                    .uri(format!("/tasks/{}/status", task.id))
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({ "status": "completed", "force": true }).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(forced_complete.status(), StatusCode::OK);
+        assert_eq!(board.get(&task.id).unwrap().status, TaskStatus::Completed);
+        assert_eq!(board.get(&child.id).unwrap().status, TaskStatus::Completed);
+        for thread in TaskThreadManager::new(db).list(&task.id).unwrap() {
+            assert_eq!(thread.status, "completed");
+        }
     }
 }

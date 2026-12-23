@@ -1761,10 +1761,11 @@ async fn execute_item_once(runtime: NativeAttemptRuntime, item: QueueItem) -> Re
     let connected = connected_command.is_some();
     let kind = resolve_runner_kind(agent)?;
     let session_start = session_start(&db, &item, &kind)?;
-    let requested_session_config = requested_session_config(
+    let requested_session_config = requested_session_config_for_thread(
         &db,
         agent,
         &item.task_id,
+        item.thread_id.as_deref(),
         &kind,
         picker_preferences.as_ref(),
     )?;
@@ -2364,6 +2365,14 @@ fn finalize_successful_task_attempt(
     }
     let review_gate =
         crate::workers::github_review::GithubReviewManager::new(db.clone()).gate(task_id)?;
+    let multi_thread_task: bool = db.with_conn(|conn| {
+        conn.query_row(
+            "SELECT COUNT(*) > 1 FROM task_threads WHERE task_id = ?1",
+            [task_id],
+            |row| row.get(0),
+        )
+        .map_err(Error::from)
+    })?;
     if response_active {
         board.update_status(task_id, "in_progress", Some(agent_id))?;
         Ok(Vec::new())
@@ -2375,6 +2384,11 @@ fn finalize_successful_task_attempt(
         Ok(Vec::new())
     } else if review_gate == crate::workers::github_review::GithubReviewGate::NeedsInput {
         board.update_status(task_id, "waiting_for_input", Some(agent_id))?;
+        Ok(Vec::new())
+    } else if multi_thread_task {
+        // Multi-thread tasks remain open until the user or an attached workflow
+        // completes the overall work item (ADR-050).
+        board.update_status(task_id, "in_progress", None)?;
         Ok(Vec::new())
     } else if board.subtasks_complete(task_id)? {
         board.complete_and_roll_up_with(task_id, Some(agent_id), |completed| {
@@ -2698,6 +2712,11 @@ fn build_prompt(db: &Arc<Database>, item: &QueueItem, attempt_id: &str) -> Resul
     }
     let recovery = crate::tasks::delegation_notifications::prompt(db, &item.task_id, attempt_id)?;
     let task = TaskBoard::new(db.clone()).get(&item.task_id)?;
+    let thread_id = item
+        .thread_id
+        .as_deref()
+        .or(task.default_thread_id.as_deref())
+        .unwrap_or(&item.task_id);
     let (previous_trigger_message_id, previous_started, trigger_message_id) =
         db.with_conn(|conn| {
             let trigger_message_id = conn.query_row(
@@ -2708,7 +2727,9 @@ fn build_prompt(db: &Arc<Database>, item: &QueueItem, attempt_id: &str) -> Resul
             let previous = conn
                 .query_row(
                     "SELECT trigger_message_id, started_at FROM work_attempts
-                     WHERE task_id = ?1 AND id != ?2 AND started_at IS NOT NULL
+                     WHERE task_id = ?1
+                       AND COALESCE(thread_id, task_id) = ?5
+                       AND id != ?2 AND started_at IS NOT NULL
                        AND (?4 OR NOT (status = 'interrupted' AND native_session_id IS NULL))
                        AND (?3 IS NULL OR trigger_message_id IS NULL OR trigger_message_id < ?3)
                      ORDER BY trigger_message_id DESC, created_at DESC, rowid DESC LIMIT 1",
@@ -2716,7 +2737,8 @@ fn build_prompt(db: &Arc<Database>, item: &QueueItem, attempt_id: &str) -> Resul
                         item.task_id,
                         attempt_id,
                         trigger_message_id,
-                        recovery.is_some()
+                        recovery.is_some(),
+                        thread_id
                     ],
                     |row| Ok((row.get::<_, Option<i64>>(0)?, row.get::<_, String>(1)?)),
                 )
@@ -2730,13 +2752,15 @@ fn build_prompt(db: &Arc<Database>, item: &QueueItem, attempt_id: &str) -> Resul
                 trigger_message_id,
             ))
         })?;
-    let pending_user_messages = TaskConversation::new(db.clone()).get_user_messages_for_attempt(
-        &item.task_id,
-        previous_trigger_message_id,
-        previous_started.as_deref(),
-        trigger_message_id,
-        Some(attempt_id),
-    )?;
+    let pending_user_messages = TaskConversation::new(db.clone())
+        .get_user_messages_for_attempt_in_thread(
+            &item.task_id,
+            Some(thread_id),
+            previous_trigger_message_id,
+            previous_started.as_deref(),
+            trigger_message_id,
+            Some(attempt_id),
+        )?;
     if recovery.is_some() || !pending_user_messages.is_empty() {
         let guidance = pending_user_messages
             .iter()
@@ -2792,9 +2816,18 @@ fn build_prompt(db: &Arc<Database>, item: &QueueItem, attempt_id: &str) -> Resul
 fn session_start(db: &Arc<Database>, item: &QueueItem, runner: &str) -> Result<AcpSessionStart> {
     let board = TaskBoard::new(db.clone());
     let task = board.get(&item.task_id)?;
+    let thread_id = item
+        .thread_id
+        .as_deref()
+        .or(task.default_thread_id.as_deref())
+        .unwrap_or(&item.task_id);
+    let thread = crate::tasks::threads::TaskThreadManager::new(db.clone())
+        .get_for_task(&item.task_id, thread_id)
+        .ok();
+    let sessions = SessionManager::new(db.clone());
 
-    let task_session = SessionManager::new(db.clone())
-        .task_control_attempt(&item.task_id, &item.agent_id, runner, false)?
+    let thread_session = sessions
+        .thread_control_attempt(thread_id, &item.agent_id, runner, false)?
         .and_then(|attempt| attempt.native_session_id.map(|native| (attempt.id, native)));
 
     let project_session: Option<(String, String)> = db.with_conn(|conn| {
@@ -2811,15 +2844,26 @@ fn session_start(db: &Arc<Database>, item: &QueueItem, runner: &str) -> Result<A
         .optional()
         .map_err(Error::from)
     })?;
-    if let Some((task_attempt_id, task_session_id)) = task_session {
+    if let Some((thread_attempt_id, thread_session_id)) = thread_session {
         return if project_session
             .as_ref()
-            .is_some_and(|(project_attempt_id, _)| project_attempt_id != &task_attempt_id)
+            .is_some_and(|(project_attempt_id, _)| project_attempt_id != &thread_attempt_id)
         {
-            Ok(AcpSessionStart::Fork(task_session_id))
+            Ok(AcpSessionStart::Fork(thread_session_id))
         } else {
-            Ok(AcpSessionStart::Resume(task_session_id))
+            Ok(AcpSessionStart::Resume(thread_session_id))
         };
+    }
+
+    if let Some(fork_source_thread_id) = thread
+        .as_ref()
+        .and_then(|t| t.fork_source_thread_id.as_deref())
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+    {
+        let source_session =
+            sessions.thread_fork_source_session(fork_source_thread_id, &item.agent_id, runner)?;
+        return Ok(source_session.map_or(AcpSessionStart::New, AcpSessionStart::Fork));
     }
 
     if let Some(fork_source_task_id) = task
@@ -2830,12 +2874,19 @@ fn session_start(db: &Arc<Database>, item: &QueueItem, runner: &str) -> Result<A
         .map(str::trim)
         .filter(|id| !id.is_empty())
     {
-        let source_session = SessionManager::new(db.clone()).task_fork_source_session(
-            fork_source_task_id,
-            &item.agent_id,
-            runner,
-        )?;
+        let source_session =
+            sessions.task_fork_source_session(fork_source_task_id, &item.agent_id, runner)?;
         return Ok(source_session.map_or(AcpSessionStart::New, AcpSessionStart::Fork));
+    }
+
+    let thread_start_new = thread
+        .as_ref()
+        .and_then(|t| t.context.as_ref())
+        .and_then(|context| context.get("session_mode"))
+        .and_then(Value::as_str)
+        == Some("new");
+    if thread_start_new {
+        return Ok(AcpSessionStart::New);
     }
 
     let dependency_session: Option<String> = db.with_conn(|conn| {
@@ -3856,10 +3907,22 @@ struct RequestedSessionConfig {
 /// Merge defaults, task requirements, frozen explicit picker preferences, and
 /// legacy explicit message options newer than those preferences. Values stay keyed by opaque ACP option
 /// IDs; the adapter remains the source of truth for what each option means.
+#[cfg_attr(not(test), allow(dead_code))]
 fn requested_session_config(
     db: &Arc<Database>,
     agent: &AgentConfig,
     task_id: &str,
+    runner_kind: &str,
+    picker: Option<&crate::tasks::controls::ControlPreferences>,
+) -> Result<RequestedSessionConfig> {
+    requested_session_config_for_thread(db, agent, task_id, None, runner_kind, picker)
+}
+
+fn requested_session_config_for_thread(
+    db: &Arc<Database>,
+    agent: &AgentConfig,
+    task_id: &str,
+    thread_id: Option<&str>,
     runner_kind: &str,
     picker: Option<&crate::tasks::controls::ControlPreferences>,
 ) -> Result<RequestedSessionConfig> {
@@ -3875,6 +3938,18 @@ fn requested_session_config(
         for (key, value) in overrides {
             requested.insert(key.clone(), value.clone());
             optional_ids.remove(key);
+        }
+    }
+    if let Some(resolved_thread_id) = thread_id.or(task.default_thread_id.as_deref()) {
+        if let Ok(thread) = crate::tasks::threads::TaskThreadManager::new(db.clone())
+            .get_for_task(task_id, resolved_thread_id)
+        {
+            if let Some(overrides) = thread.session_config.as_ref().and_then(Value::as_object) {
+                for (key, value) in overrides {
+                    requested.insert(key.clone(), value.clone());
+                    optional_ids.remove(key);
+                }
+            }
         }
     }
 
@@ -9430,6 +9505,111 @@ flows:
                 AcpSessionStart::New
             );
         }
+    }
+
+    #[test]
+    fn in_task_threads_isolate_prompts_and_support_session_forking() {
+        use crate::tasks::board::CreateTask;
+        use crate::tasks::threads::{CreateTaskThread, TaskThreadManager, THREAD_KIND_FORK};
+
+        let db = Arc::new(Database::open_memory().unwrap());
+        add_test_agent(&db, "atlas");
+        let board = TaskBoard::new(db.clone());
+        let sessions = SessionManager::new(db.clone());
+        sessions.ensure("atlas", Some("Atlas")).unwrap();
+        let threads = TaskThreadManager::new(db.clone());
+        let conv = TaskConversation::new(db.clone());
+        let queue = TaskQueue::new(db.clone());
+
+        let task = board
+            .create(&CreateTask {
+                title: "Design and implement".into(),
+                agent_id: Some("atlas".into()),
+                ..Default::default()
+            })
+            .unwrap();
+
+        // Main thread completes Turn 1 with native session 'main-thread-acp'.
+        let (_, main_q) = conv
+            .add_user_message_for_thread_with_attachments_and_enqueue(
+                &task.id,
+                Some(&task.id),
+                Some("atlas"),
+                "Main thread question",
+                &[],
+            )
+            .unwrap();
+        let main_item = main_q.unwrap();
+        let main_attempt = main_item.attempt_id.as_deref().unwrap();
+        assert_eq!(
+            build_prompt(&db, &main_item, main_attempt).unwrap().content,
+            "Main thread question"
+        );
+        db.with_conn(|conn| {
+            conn.execute(
+                "UPDATE work_attempts SET runner = 'codex', status = 'completed',
+                    completed_at = '2026-01-01 00:00:01' WHERE id = ?1",
+                [main_attempt],
+            )
+        })
+        .unwrap();
+        sessions
+            .set_native_session(main_attempt, "main-thread-acp")
+            .unwrap();
+
+        // Fork thread inside the same task branches from Main's native session
+        // and only sees its own user prompt, not Main's.
+        let forked = threads
+            .create(
+                &task.id,
+                &CreateTaskThread {
+                    title: Some("Fork: Alternate approach".into()),
+                    kind: Some(THREAD_KIND_FORK.into()),
+                    agent_id: Some("atlas".into()),
+                    fork_source_thread_id: Some(task.id.clone()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let (_, fork_q) = conv
+            .add_user_message_for_thread_with_attachments_and_enqueue(
+                &task.id,
+                Some(&forked.id),
+                Some("atlas"),
+                "Explore option B",
+                &[],
+            )
+            .unwrap();
+        let fork_item = fork_q.unwrap();
+        let fork_attempt = fork_item.attempt_id.as_deref().unwrap();
+        assert_eq!(
+            session_start(&db, &fork_item, "codex").unwrap(),
+            AcpSessionStart::Fork("main-thread-acp".into())
+        );
+        assert_eq!(
+            build_prompt(&db, &fork_item, fork_attempt).unwrap().content,
+            "Explore option B"
+        );
+
+        // Fresh thread inside the same task starts a brand new ACP session.
+        let fresh = threads
+            .create(
+                &task.id,
+                &CreateTaskThread {
+                    title: Some("QA".into()),
+                    agent_id: Some("atlas".into()),
+                    context: Some(json!({ "session_mode": "new" })),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let fresh_item = queue
+            .enqueue_for_thread(&task.id, &fresh.id, "atlas")
+            .unwrap();
+        assert_eq!(
+            session_start(&db, &fresh_item, "codex").unwrap(),
+            AcpSessionStart::New
+        );
     }
 
     #[test]

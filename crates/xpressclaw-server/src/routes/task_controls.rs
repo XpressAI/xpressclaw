@@ -1,7 +1,7 @@
 //! Observations and explicit task preferences are separate. GET never mutates;
 //! POST saves only an explicit edit and may apply it to an existing idle session.
 use axum::{
-    extract::{Path, State},
+    extract::{Path, Query, State},
     http::StatusCode,
     Json,
 };
@@ -136,17 +136,40 @@ fn internal(error: impl std::fmt::Display) -> ApiError {
     )
 }
 
+#[derive(Debug, Default, Deserialize)]
+pub(super) struct ControlQuery {
+    pub thread_id: Option<String>,
+}
+
+pub(super) async fn get_route(
+    State(state): State<AppState>,
+    Path(task_id): Path<String>,
+    Query(query): Query<ControlQuery>,
+) -> Result<Json<ControlSnapshot>, ApiError> {
+    get_for_thread(state, task_id, query.thread_id.as_deref()).await
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
 pub(super) async fn get(
     State(state): State<AppState>,
     Path(task_id): Path<String>,
 ) -> Result<Json<ControlSnapshot>, ApiError> {
-    let Json(snapshot) = raw_get(State(state.clone()), Path(task_id.clone())).await?;
+    get_for_thread(state, task_id, None).await
+}
+
+async fn get_for_thread(
+    state: AppState,
+    task_id: String,
+    thread_id: Option<&str>,
+) -> Result<Json<ControlSnapshot>, ApiError> {
+    let Json(snapshot) = raw_get(State(state.clone()), Path(task_id.clone()), thread_id).await?;
     Ok(Json(decorate(&state, &task_id, snapshot)?))
 }
 
 async fn raw_get(
     State(state): State<AppState>,
     Path(task_id): Path<String>,
+    thread_id: Option<&str>,
 ) -> Result<Json<ControlSnapshot>, ApiError> {
     let task = TaskBoard::new(state.db.clone())
         .get(&task_id)
@@ -168,7 +191,30 @@ async fn raw_get(
         has_preferences: false,
         notice: String::new(),
     };
-    let Some(agent_id) = task.agent_id.as_deref() else {
+    let resolved_thread = if let Some(tid) = thread_id.map(str::trim).filter(|v| !v.is_empty()) {
+        Some(
+            xpressclaw_core::tasks::threads::TaskThreadManager::new(state.db.clone())
+                .get_for_task(&task_id, tid)
+                .map_err(|error| {
+                    (
+                        StatusCode::NOT_FOUND,
+                        Json(json!({"error": error.to_string()})),
+                    )
+                })?,
+        )
+    } else {
+        None
+    };
+    let target_thread_id = resolved_thread
+        .as_ref()
+        .map(|t| t.id.as_str())
+        .or(task.default_thread_id.as_deref())
+        .unwrap_or(task_id.as_str());
+    let agent_id_owned = resolved_thread
+        .as_ref()
+        .and_then(|t| t.agent_id.clone())
+        .or_else(|| task.agent_id.clone());
+    let Some(agent_id) = agent_id_owned.as_deref() else {
         return Ok(Json(snapshot));
     };
     let config = state.config();
@@ -187,7 +233,7 @@ async fn raw_get(
         snapshot.availability = Availability::Busy;
     }
     let Some(attempt) = sessions
-        .task_control_attempt(&task_id, agent_id, &runner, busy)
+        .thread_control_attempt(target_thread_id, agent_id, &runner, busy)
         .map_err(internal)?
     else {
         return Ok(Json(snapshot));
@@ -211,8 +257,8 @@ async fn raw_get(
         }
     }
     if let Some(event) = sessions
-        .task_control_event(
-            &task_id,
+        .thread_control_event(
+            target_thread_id,
             agent_id,
             &runner,
             &native_id,
@@ -232,7 +278,13 @@ async fn raw_get(
         snapshot.modes = event.payload.get("modes").cloned().unwrap_or(Value::Null);
         snapshot.event_id = Some(event.id);
         if let Some(mode) = sessions
-            .task_control_event(&task_id, agent_id, &runner, &native_id, "session_mode")
+            .thread_control_event(
+                target_thread_id,
+                agent_id,
+                &runner,
+                &native_id,
+                "session_mode",
+            )
             .map_err(internal)?
             .filter(|mode| mode.id > event.id)
         {
@@ -258,10 +310,29 @@ async fn raw_get(
     Ok(Json(snapshot))
 }
 
+pub(super) async fn set_route(
+    State(state): State<AppState>,
+    Path(task_id): Path<String>,
+    Query(query): Query<ControlQuery>,
+    Json(edit): Json<Edit>,
+) -> Result<Json<ControlSnapshot>, ApiError> {
+    set_for_thread(state, task_id, query.thread_id.as_deref(), edit).await
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
 pub(super) async fn set(
     State(state): State<AppState>,
     Path(task_id): Path<String>,
     Json(edit): Json<Edit>,
+) -> Result<Json<ControlSnapshot>, ApiError> {
+    set_for_thread(state, task_id, None, edit).await
+}
+
+async fn set_for_thread(
+    state: AppState,
+    task_id: String,
+    thread_id: Option<&str>,
+    edit: Edit,
 ) -> Result<Json<ControlSnapshot>, ApiError> {
     let _edit_guard = state.task_controls_lock.lock().await;
     TaskBoard::new(state.db.clone())
@@ -278,7 +349,7 @@ pub(super) async fn set(
             Json(json!({"error":"Control context changed; refresh and try again"})),
         )
     };
-    let Json(snapshot) = get(State(state.clone()), Path(task_id.clone())).await?;
+    let Json(snapshot) = get_for_thread(state.clone(), task_id.clone(), thread_id).await?;
     if snapshot.context.as_ref() != Some(&edit.context) || snapshot.revision != edit.revision {
         return Err(conflict());
     }
@@ -340,7 +411,7 @@ pub(super) async fn set(
         xpressclaw_core::error::Error::ConfigValidation(_) => conflict(),
         _ => internal(e),
     })?;
-    let Json(current) = raw_get(State(state.clone()), Path(task_id.clone())).await?;
+    let Json(current) = raw_get(State(state.clone()), Path(task_id.clone()), thread_id).await?;
     let mut failure = None;
     if !edit.reset
         && current.availability == Availability::Live
@@ -352,9 +423,13 @@ pub(super) async fn set(
                 .connected_process(&edit.context.agent_id, &edit.context.runner_kind)
                 .await
             {
+                let target_thread_id = thread_id
+                    .map(str::trim)
+                    .filter(|v| !v.is_empty())
+                    .unwrap_or(task_id.as_str());
                 if let Some(owner) = SessionManager::new(state.db.clone())
-                    .task_control_attempt(
-                        &task_id,
+                    .thread_control_attempt(
+                        target_thread_id,
                         &edit.context.agent_id,
                         &edit.context.runner_kind,
                         false,
@@ -386,7 +461,7 @@ pub(super) async fn set(
             }
         }
     }
-    let Json(mut snapshot) = get(State(state.clone()), Path(task_id)).await?;
+    let Json(mut snapshot) = get_for_thread(state.clone(), task_id, thread_id).await?;
     if edit.reset {
         snapshot.notice = "Task preferences cleared; agent defaults apply on the next turn.".into();
     }

@@ -953,6 +953,8 @@ mod tests {
                 parent_review_required: false,
                 task_type: "normal".into(),
                 hidden: false,
+                default_thread_id: None,
+                stage: None,
             },
             Task {
                 start_after: None,
@@ -978,6 +980,8 @@ mod tests {
                 parent_review_required: false,
                 task_type: "normal".into(),
                 hidden: false,
+                default_thread_id: None,
+                stage: None,
             },
             Task {
                 start_after: None,
@@ -1003,6 +1007,8 @@ mod tests {
                 parent_review_required: false,
                 task_type: "normal".into(),
                 hidden: false,
+                default_thread_id: None,
+                stage: None,
             },
         ];
 
@@ -1036,6 +1042,8 @@ mod tests {
             parent_review_required: false,
             task_type: "normal".into(),
             hidden: false,
+            default_thread_id: None,
+            stage: None,
         }];
 
         let current = current_subtask(&subtasks).unwrap();
@@ -1068,6 +1076,8 @@ mod tests {
             parent_review_required: false,
             task_type: "normal".into(),
             hidden: false,
+            default_thread_id: None,
+            stage: None,
         }];
 
         assert!(current_subtask(&subtasks).is_none());
