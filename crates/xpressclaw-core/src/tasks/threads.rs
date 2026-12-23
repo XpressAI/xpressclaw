@@ -587,6 +587,32 @@ impl TaskThreadManager {
         if let Some(agent_id) = req.agent_id.as_deref() {
             let trimmed = agent_id.trim();
             let agent_val = (!trimmed.is_empty()).then_some(trimmed);
+            let current_agent_id: Option<String> = tx.query_row(
+                "SELECT agent_id FROM task_threads WHERE id = ?1",
+                [&resolved_id],
+                |row| row.get(0),
+            )?;
+            if current_agent_id.as_deref() != agent_val {
+                let has_active_work: bool = tx.query_row(
+                    "SELECT EXISTS(
+                        SELECT 1 FROM task_queue
+                        WHERE task_id = ?1 AND COALESCE(thread_id, task_id) = ?2
+                          AND status IN ('queued', 'running')
+                     ) OR EXISTS(
+                        SELECT 1 FROM work_attempts
+                        WHERE task_id = ?1 AND COALESCE(thread_id, task_id) = ?2
+                          AND status IN ('queued', 'preparing', 'running', 'waiting_for_input')
+                     )",
+                    rusqlite::params![task_id, resolved_id],
+                    |row| row.get(0),
+                )?;
+                if has_active_work {
+                    return Err(Error::Task(
+                        "cannot reassign thread while work is active; stop or wait for the active turn first"
+                            .into(),
+                    ));
+                }
+            }
             tx.execute(
                 "UPDATE task_threads SET agent_id = ?1, updated_at = ?2 WHERE id = ?3",
                 rusqlite::params![agent_val, now, resolved_id],

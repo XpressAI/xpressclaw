@@ -364,10 +364,35 @@ impl AppState {
             } else {
                 "pending"
             };
+            let is_default_thread: bool = self
+                .db
+                .with_conn(|conn| {
+                    let attempt_thread: Option<String> = conn
+                        .query_row(
+                            "SELECT thread_id FROM work_attempts WHERE id = ?1",
+                            [attempt_id],
+                            |row| row.get(0),
+                        )
+                        .ok()
+                        .flatten();
+                    let default_thread: String = conn
+                        .query_row(
+                            "SELECT COALESCE(default_thread_id, id) FROM tasks WHERE id = ?1",
+                            [task_id],
+                            |row| row.get(0),
+                        )
+                        .unwrap_or_else(|_| task_id.to_string());
+                    Ok::<_, xpressclaw_core::error::Error>(
+                        attempt_thread
+                            .as_deref()
+                            .is_none_or(|tid| tid == default_thread),
+                    )
+                })
+                .unwrap_or(true);
             TaskBoard::new(self.db.clone()).update_status(
                 task_id,
                 status,
-                Some(&current.session_id),
+                is_default_thread.then_some(current.session_id.as_str()),
             )?;
         }
         sessions.refresh_status(&current.session_id)?;

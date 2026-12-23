@@ -1356,7 +1356,8 @@ impl TaskBoard {
         let mut current_id = Some(task_id.to_string());
 
         while let Some(id) = current_id {
-            let Some(task) = self.complete_if_ready(&id)? else {
+            let is_ancestor = id != task_id;
+            let Some(task) = self.complete_if_ready(&id, is_ancestor)? else {
                 break;
             };
             let parent_task_id = task.parent_task_id.clone();
@@ -1378,7 +1379,7 @@ impl TaskBoard {
 
     /// Complete one task only while every precondition and the nonterminal
     /// status still hold in the same transaction.
-    fn complete_if_ready(&self, task_id: &str) -> Result<Option<Task>> {
+    fn complete_if_ready(&self, task_id: &str, is_ancestor: bool) -> Result<Option<Task>> {
         let now = Utc::now()
             .naive_utc()
             .format("%Y-%m-%d %H:%M:%S")
@@ -1393,6 +1394,17 @@ impl TaskBoard {
             if matches!(status.as_str(), "completed" | "cancelled") {
                 transaction.commit()?;
                 return Ok(None);
+            }
+            if is_ancestor {
+                let multi_thread: bool = transaction.query_row(
+                    "SELECT COUNT(*) > 1 FROM task_threads WHERE task_id = ?1",
+                    [task_id],
+                    |row| row.get(0),
+                )?;
+                if multi_thread {
+                    transaction.commit()?;
+                    return Ok(None);
+                }
             }
             let pull_request_gate_satisfied: bool = transaction.query_row(
                 "SELECT NOT EXISTS(
