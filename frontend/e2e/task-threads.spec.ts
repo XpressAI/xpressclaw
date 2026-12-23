@@ -408,6 +408,7 @@ test('creates a cross-agent handoff thread, forks in-task, switches threads, and
 	await expect(page.locator('[data-task-thread-tab="thread-impl"]')).toHaveAttribute('aria-selected', 'true');
 	await expect(page.locator('[data-handoff-source-thread-link]')).toContainText('Handed off from Main');
 	await expect(page.getByText('Build the two-tier LRU cache.')).toBeVisible();
+	await expect(page.locator('[data-task-transcript]').getByText('Plan and implement caching')).toHaveCount(0);
 	expect(createThreadRequests).toEqual([
 		{
 			title: 'Implementer',

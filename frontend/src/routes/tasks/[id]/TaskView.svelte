@@ -416,7 +416,8 @@
 			)
 		);
 
-		if (task && taskPrompt && !hasEarlierMessages && !promptAlreadyPersisted) {
+		const isDefaultThread = !activeThreadId || !task || activeThreadId === (task.default_thread_id ?? task.id);
+		if (task && isDefaultThread && taskPrompt && !hasEarlierMessages && !promptAlreadyPersisted) {
 			items.push({
 				kind: 'message',
 				key: `task-prompt:${task.id}`,
@@ -1499,14 +1500,10 @@
 				? new URLSearchParams(window.location.search).get('thread')?.trim() || null
 				: null;
 			const desiredThreadId = activeThreadId ?? requestedThreadFromUrl;
-			const initialThreadParam = desiredThreadId && desiredThreadId !== id ? desiredThreadId : undefined;
-			const initialActivityThreadId = desiredThreadId ?? id;
 			const switchVersion = ++threadSwitchVersion;
-			const [loadedTask, loadedAgents, loadedMessagesPage, activity, subResult] = await Promise.all([
+			const [loadedTask, loadedAgents, subResult] = await Promise.all([
 				tasks.get(id),
 				agents.list().catch(() => []),
-				tasks.messagesPage(id, { limit: MESSAGE_PAGE_SIZE, thread_id: initialThreadParam }),
-				tasks.activity(id, { thread_id: initialActivityThreadId }),
 				tasks.subtasks(id).catch(() => ({ tasks: [] as Task[] })),
 			]);
 			if (disposed || taskId !== id || switchVersion !== threadSwitchVersion) return;
@@ -1518,6 +1515,9 @@
 				? desiredThreadId
 				: fallbackThreadId;
 			activeThreadId = resolvedThreadId;
+			if (requestedThreadFromUrl && resolvedThreadId !== requestedThreadFromUrl) {
+				syncThreadUrl(resolvedThreadId);
+			}
 			const resolvedDraftScope = messageDraftScope();
 			if (resolvedDraftScope !== loadedDraftScope) {
 				messageInput = loadComposerDraft(resolvedDraftScope);
@@ -1529,38 +1529,9 @@
 				? resolvedThreadId
 				: undefined;
 			const resolvedAgentId = (loadedThreads.find((thread) => thread.id === resolvedThreadId)?.agent_id) ?? loadedTask.agent_id;
-			if (resolvedParam !== initialThreadParam || resolvedThreadId !== initialActivityThreadId) {
-				await loadThreadData(id, resolvedParam, resolvedThreadId, resolvedAgentId, switchVersion);
-			} else {
-				resetHarnessControls(resolvedAgentId);
-				void refreshModelMenu(true);
-				messages = loadedMessagesPage.messages;
-				hasEarlierMessages = loadedMessagesPage.has_more_before;
-				totalMessageCount = Math.max(loadedMessagesPage.total, loadedMessagesPage.messages.length);
-				userLoadedEarlierMessages = false;
-				applyAttempts(activity.attempts);
-				delegatedWork = activity.delegated_work ?? [];
-				queueWait = activity.queue_wait ?? null;
-				activityEvents = activity.events;
-				hasEarlierActivity = activity.has_more_before;
-				prevMessageCount = messages.length;
-				lastActivityEventId = activityEvents.at(-1)?.id ?? 0;
-				oldestContiguousActivityId = activityEvents.at(0)?.id ?? null;
-				if (!isTaskOrDelegatesActive()) lastTerminalCheckAt = Date.now();
-				if (resolvedAgentId) {
-					void refreshWorkspaceGit(resolvedAgentId);
-					const events = await sessions.events(resolvedAgentId, {
-						eventType: 'available_commands',
-						limit: 1,
-					}).catch(() => []);
-					if (task?.id !== id || activeAgentId !== resolvedAgentId || switchVersion !== threadSwitchVersion) return;
-					sessionEvents = events;
-					lastCommandsEventId = events.at(-1)?.id ?? 0;
-					refreshHarnessControls(sessionEvents, resolvedAgentId);
-				} else {
-					sessionEvents = []; configOptions = []; availableCommands = []; workspaceGit = null;
-				}
-			}
+			await loadThreadData(id, resolvedParam, resolvedThreadId, resolvedAgentId, switchVersion);
+			if (disposed || taskId !== id || switchVersion !== threadSwitchVersion) return;
+			if (!isTaskOrDelegatesActive()) lastTerminalCheckAt = Date.now();
 			if (
 				(loadedTask.depends_on?.length ?? 0) > 0
 				|| (loadedTask.dependents?.length ?? 0) > 0
