@@ -146,14 +146,14 @@
       }),
     );
     cols.push({
-      id: "stage:__none__",
+      id: "synthetic:unstaged",
       label: "Unstaged",
       color: "#94a3b8",
       tasks: unstaged,
     });
     if (finished.length > 0 || status === "all" || status === "done") {
       cols.push({
-        id: "stage:__done__",
+        id: "synthetic:done",
         label: "Done",
         color: "#10b981",
         tasks: finished,
