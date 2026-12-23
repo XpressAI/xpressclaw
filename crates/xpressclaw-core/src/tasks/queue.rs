@@ -679,6 +679,19 @@ impl TaskQueue {
     ) -> Result<Option<QueueItem>> {
         Self::ensure_locally_scheduled(transaction, task_id)?;
         ensure_task_project_accepts_work(transaction, task_id)?;
+        // Capture whether the target thread was waiting for user input before
+        // enqueueing overwrites its status to `queued`, so a waiting workflow
+        // continuation is still adopted when a sibling thread keeps the task
+        // `in_progress`.
+        let thread_was_waiting: bool = transaction
+            .query_row(
+                "SELECT status = 'waiting_for_input' FROM task_threads
+                 WHERE id = ?1 AND task_id = ?2",
+                rusqlite::params![thread_id, task_id],
+                |row| row.get(0),
+            )
+            .optional()?
+            .unwrap_or(false);
         let queued_attempt_id =
             Self::coalescible_queued_attempt_for_thread(transaction, task_id, thread_id)?;
 
@@ -729,6 +742,7 @@ impl TaskQueue {
             task_id,
             thread_id,
             &response_attempt_id,
+            thread_was_waiting,
         )?;
         // Reopen a terminal or parked task in the same commit that makes its
         // response dispatchable. The route's earlier task snapshot may have
@@ -757,6 +771,7 @@ impl TaskQueue {
         task_id: &str,
         thread_id: &str,
         response_attempt_id: &str,
+        thread_was_waiting: bool,
     ) -> Result<()> {
         let waiting = transaction
             .query_row(
@@ -773,11 +788,11 @@ impl TaskQueue {
                    AND COALESCE(execution.thread_id, task.default_thread_id, task.id) = ?2
                    AND execution.status = 'running'
                    AND instance.status = 'running'
-                   AND (thread.status = 'waiting_for_input' OR task.status = 'waiting_for_input')
+                   AND (?3 OR thread.status = 'waiting_for_input' OR task.status = 'waiting_for_input')
                    AND attempt.status = 'completed'
                  ORDER BY execution.started_at ASC, execution.rowid ASC
                  LIMIT 1",
-                rusqlite::params![task_id, thread_id],
+                rusqlite::params![task_id, thread_id, thread_was_waiting],
                 |row| {
                     Ok((
                         row.get::<_, String>(0)?,
@@ -2780,5 +2795,102 @@ mod tests {
             attempt.response_queued_at.as_deref(),
             Some(second_message.timestamp.as_str())
         );
+    }
+
+    #[test]
+    fn adopts_waiting_workflow_continuation_when_task_is_in_progress_on_sibling_thread() {
+        let (db, queue) = setup();
+        let board = TaskBoard::new(db.clone());
+        let threads = crate::tasks::threads::TaskThreadManager::new(db.clone());
+        let sessions = SessionManager::new(db.clone());
+        let conversation = crate::tasks::conversation::TaskConversation::new(db.clone());
+
+        let task = board
+            .create(&CreateTask {
+                title: "Multi-thread workflow question".into(),
+                agent_id: Some("atlas".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        let main_thread_id = threads.resolve_default_thread_id(&task.id).unwrap();
+        let secondary = threads
+            .create(
+                &task.id,
+                &crate::tasks::threads::CreateTaskThread {
+                    title: Some("Side investigation".into()),
+                    agent_id: Some("atlas".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+
+        // Main's workflow continuation asked a question (`waiting_for_input`),
+        // while a sibling thread keeps the task itself `in_progress`.
+        sessions.ensure("atlas", None).unwrap();
+        db.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO workflows (id, name, yaml_content)
+                 VALUES ('wf-1', 'Test WF', 'name: Test WF')",
+                [],
+            )?;
+            conn.execute(
+                "INSERT INTO workflow_instances (id, workflow_id, status)
+                 VALUES ('inst-1', 'wf-1', 'running')",
+                [],
+            )?;
+            conn.execute(
+                "INSERT INTO work_attempts
+                    (id, session_id, task_id, thread_id, runner, status, result)
+                 VALUES ('question-attempt', 'atlas', ?1, ?2, 'codex', 'completed',
+                         'Which option do you prefer?')",
+                rusqlite::params![task.id, main_thread_id],
+            )?;
+            conn.execute(
+                "INSERT INTO workflow_step_executions
+                    (id, instance_id, flow_name, step_id, task_id, thread_id, status,
+                     continuation_attempt_id, started_at)
+                 VALUES ('exec-1', 'inst-1', 'main', 'step-1', ?1, ?2, 'running',
+                         'question-attempt', CURRENT_TIMESTAMP)",
+                rusqlite::params![task.id, main_thread_id],
+            )?;
+            conn.execute(
+                "UPDATE task_threads SET status = 'waiting_for_input' WHERE id = ?1",
+                [&main_thread_id],
+            )?;
+            conn.execute(
+                "UPDATE task_threads SET status = 'in_progress' WHERE id = ?1",
+                [&secondary.id],
+            )?;
+            conn.execute(
+                "UPDATE tasks SET status = 'in_progress' WHERE id = ?1",
+                [&task.id],
+            )?;
+            Ok::<_, rusqlite::Error>(())
+        })
+        .unwrap();
+
+        let reply = conversation
+            .add_message_for_thread(&task.id, &main_thread_id, "user", "Use option A")
+            .unwrap();
+        let queued = queue
+            .enqueue_continuation_for_thread_message(
+                &task.id,
+                &main_thread_id,
+                "atlas",
+                reply.id,
+                &reply.timestamp,
+            )
+            .unwrap()
+            .unwrap();
+        let adopted: Option<String> = db
+            .with_conn(|conn| {
+                conn.query_row(
+                    "SELECT continuation_attempt_id FROM workflow_step_executions WHERE id = 'exec-1'",
+                    [],
+                    |row| row.get(0),
+                )
+            })
+            .unwrap();
+        assert_eq!(adopted, queued.attempt_id);
     }
 }
