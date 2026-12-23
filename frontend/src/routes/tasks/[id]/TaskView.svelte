@@ -4,6 +4,7 @@
 	import DictationButton from '$lib/components/DictationButton.svelte';
 	import ReadAloud from '$lib/components/ReadAloud.svelte';
 	import { onMount, onDestroy } from 'svelte';
+	import yaml from 'js-yaml';
 	import { Check, GitFork, Layers, PanelRightClose, PanelRightOpen, Play, Plus, Settings, Square, Trash2, X } from '@lucide/svelte';
 	import ContextMenu from '$lib/components/ContextMenu.svelte';
 	import TaskPlanningActions from '$lib/components/planning/TaskActions.svelte';
@@ -2371,6 +2372,106 @@
 		}
 	}
 
+	interface SavedWorkflowInputSpec {
+		type?: 'string' | 'number' | 'boolean' | 'json' | 'agent';
+		required?: boolean;
+		default?: unknown;
+		description?: string;
+	}
+
+	let pipelineWorkflowInputs = $state<Record<string, string>>({});
+
+	function parseSavedWorkflowInputs(yamlContent: string | undefined): Array<[string, SavedWorkflowInputSpec]> {
+		if (!yamlContent) return [];
+		try {
+			const parsed = yaml.load(yamlContent) as { inputs?: Record<string, SavedWorkflowInputSpec> } | null;
+			if (!parsed?.inputs || typeof parsed.inputs !== 'object') return [];
+			return Object.entries(parsed.inputs);
+		} catch {
+			return [];
+		}
+	}
+
+	let selectedPipelineWorkflow = $derived(availableWorkflows.find((wf) => wf.id === pipelineWorkflowId) ?? null);
+	let selectedPipelineWorkflowInputs = $derived(parseSavedWorkflowInputs(selectedPipelineWorkflow?.yaml_content));
+
+	function formatSavedWorkflowDefault(value: unknown, type: SavedWorkflowInputSpec['type']): string {
+		if (value === undefined || value === null) return '';
+		if (type === 'json') {
+			try {
+				return JSON.stringify(value, null, 2);
+			} catch {
+				return '';
+			}
+		}
+		return String(value);
+	}
+
+	function seedSavedWorkflowInputs(workflowId: string) {
+		const wf = availableWorkflows.find((item) => item.id === workflowId);
+		const entries = parseSavedWorkflowInputs(wf?.yaml_content);
+		const seeded: Record<string, string> = {};
+		let agentIdx = 0;
+		for (const [name, spec] of entries) {
+			if (spec.default !== undefined && spec.default !== null) {
+				seeded[name] = formatSavedWorkflowDefault(spec.default, spec.type);
+			} else if (spec.type === 'agent') {
+				seeded[name] = defaultStageAgent(agentIdx++);
+			} else if (name === 'goal' && (spec.type ?? 'string') === 'string' && task) {
+				seeded[name] = task.description?.trim() || task.title;
+			} else if (spec.type === 'boolean') {
+				seeded[name] = '';
+			} else {
+				seeded[name] = '';
+			}
+		}
+		pipelineWorkflowInputs = seeded;
+	}
+
+	function savedWorkflowInputLabel(name: string): string {
+		const label = name.replaceAll('_', ' ');
+		return `${label.slice(0, 1).toUpperCase()}${label.slice(1)}`;
+	}
+
+	function collectSavedWorkflowInputs(): Record<string, unknown> | null {
+		const values: Record<string, unknown> = {};
+		for (const [name, spec] of selectedPipelineWorkflowInputs) {
+			const value = pipelineWorkflowInputs[name] ?? '';
+			const raw = value.trim();
+			if (!raw) {
+				if (spec.required && spec.default === undefined) {
+					pipelineError = `${savedWorkflowInputLabel(name)} is required.`;
+					return null;
+				}
+				continue;
+			}
+			if (spec.type === 'number') {
+				const num = Number(raw);
+				if (!Number.isFinite(num)) {
+					pipelineError = `${savedWorkflowInputLabel(name)} must be a valid number.`;
+					return null;
+				}
+				values[name] = num;
+			} else if (spec.type === 'boolean') {
+				if (raw !== 'true' && raw !== 'false') {
+					pipelineError = `${savedWorkflowInputLabel(name)} must be Yes or No.`;
+					return null;
+				}
+				values[name] = raw === 'true';
+			} else if (spec.type === 'json') {
+				try {
+					values[name] = JSON.parse(value);
+				} catch {
+					pipelineError = `${savedWorkflowInputLabel(name)} must be valid JSON.`;
+					return null;
+				}
+			} else {
+				values[name] = value;
+			}
+		}
+		return values;
+	}
+
 	async function openPipelineDialog() {
 		if (!task || platformManaged) return;
 		pipelineError = '';
@@ -2388,6 +2489,9 @@
 			availableWorkflows = all.filter((wf) => !wf.project_id || wf.project_id === projectId);
 			if (!pipelineWorkflowId && availableWorkflows.length > 0) {
 				pipelineWorkflowId = availableWorkflows[0].id;
+			}
+			if (pipelineWorkflowId) {
+				seedSavedWorkflowInputs(pipelineWorkflowId);
 			}
 		} catch {
 			availableWorkflows = [];
@@ -2411,10 +2515,16 @@
 		if (!task || platformManaged || pipelineSaving) return;
 		pipelineError = '';
 		const handoffThreadId = pipelineHandoff && activeThread ? activeThread.id : undefined;
+		let collectedWorkflowInputs: Record<string, unknown> | undefined;
 		if (pipelineMode === 'workflow') {
 			if (!pipelineWorkflowId) {
 				pipelineError = 'Select a saved workflow to run.';
 				return;
+			}
+			const parsed = collectSavedWorkflowInputs();
+			if (!parsed) return;
+			if (Object.keys(parsed).length > 0) {
+				collectedWorkflowInputs = parsed;
 			}
 		} else {
 			if (pipelineStages.length === 0) {
@@ -2436,6 +2546,7 @@
 					? {
 						workflow_id: pipelineWorkflowId,
 						handoff_thread_id: handoffThreadId,
+						...(collectedWorkflowInputs ? { inputs: collectedWorkflowInputs } : {}),
 					}
 					: {
 						pipeline_name: pipelineName.trim() || undefined,
@@ -3186,6 +3297,7 @@
 								<div class="text-xs text-muted-foreground">No saved workflows available for this project. Switch to Stage pipeline to build one inline.</div>
 							{:else}
 								<select id={viewId + '-saved-workflow'} bind:value={pipelineWorkflowId}
+									onchange={() => seedSavedWorkflowInputs(pipelineWorkflowId)}
 									class="w-full rounded-md border border-input bg-background px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-ring">
 									{#each availableWorkflows as wf}
 										<option value={wf.id}>{wf.name}</option>
@@ -3193,6 +3305,81 @@
 								</select>
 							{/if}
 						</div>
+						{#if selectedPipelineWorkflowInputs.length > 0}
+							<div class="space-y-2.5 rounded-lg border border-border/70 bg-secondary/20 p-3" data-saved-workflow-inputs>
+								<div class="text-[11px] font-medium uppercase tracking-wide text-muted-foreground">Workflow inputs</div>
+								{#each selectedPipelineWorkflowInputs as [name, spec] (name)}
+									<div>
+										<label class="mb-1 block text-xs text-muted-foreground" for={`${viewId}-wf-input-${name}`}>
+											{savedWorkflowInputLabel(name)}{#if spec.required && spec.default === undefined}<span class="text-destructive"> *</span>{/if}
+										</label>
+										{#if spec.type === 'agent'}
+											<select
+												id={`${viewId}-wf-input-${name}`}
+												aria-label={`Workflow input ${name}`}
+												value={pipelineWorkflowInputs[name] ?? ''}
+												onchange={(event) => { pipelineWorkflowInputs = { ...pipelineWorkflowInputs, [name]: event.currentTarget.value }; }}
+												required={Boolean(spec.required && spec.default === undefined)}
+												class="w-full rounded-md border border-input bg-background px-2.5 py-1.5 text-xs focus:outline-none focus:ring-1 focus:ring-ring"
+											>
+												<option value="">Select agent</option>
+												{#each agentList as agent}
+													<option value={agent.id}>{agent.title || agent.name}</option>
+												{/each}
+											</select>
+										{:else if spec.type === 'boolean'}
+											<select
+												id={`${viewId}-wf-input-${name}`}
+												aria-label={`Workflow input ${name}`}
+												value={pipelineWorkflowInputs[name] ?? ''}
+												onchange={(event) => { pipelineWorkflowInputs = { ...pipelineWorkflowInputs, [name]: event.currentTarget.value }; }}
+												required={Boolean(spec.required && spec.default === undefined)}
+												class="w-full rounded-md border border-input bg-background px-2.5 py-1.5 text-xs focus:outline-none focus:ring-1 focus:ring-ring"
+											>
+												<option value="">{spec.default !== undefined ? `Default (${String(spec.default)})` : 'Select value'}</option>
+												<option value="true">Yes</option>
+												<option value="false">No</option>
+											</select>
+										{:else if spec.type === 'number'}
+											<input
+												id={`${viewId}-wf-input-${name}`}
+												type="number"
+												step="any"
+												aria-label={`Workflow input ${name}`}
+												value={pipelineWorkflowInputs[name] ?? ''}
+												oninput={(event) => { pipelineWorkflowInputs = { ...pipelineWorkflowInputs, [name]: event.currentTarget.value }; }}
+												required={Boolean(spec.required && spec.default === undefined)}
+												placeholder={spec.description || ''}
+												class="w-full rounded-md border border-input bg-background px-2.5 py-1.5 text-xs focus:outline-none focus:ring-1 focus:ring-ring"
+											/>
+										{:else if spec.type === 'json'}
+											<textarea
+												id={`${viewId}-wf-input-${name}`}
+												rows="3"
+												aria-label={`Workflow input ${name}`}
+												value={pipelineWorkflowInputs[name] ?? ''}
+												oninput={(event) => { pipelineWorkflowInputs = { ...pipelineWorkflowInputs, [name]: event.currentTarget.value }; }}
+												required={Boolean(spec.required && spec.default === undefined)}
+												placeholder={spec.description || '{}'}
+												class="w-full rounded-md border border-input bg-background px-2.5 py-1.5 font-mono text-xs focus:outline-none focus:ring-1 focus:ring-ring resize-y"
+											></textarea>
+										{:else}
+											<input
+												id={`${viewId}-wf-input-${name}`}
+												type="text"
+												aria-label={`Workflow input ${name}`}
+												value={pipelineWorkflowInputs[name] ?? ''}
+												oninput={(event) => { pipelineWorkflowInputs = { ...pipelineWorkflowInputs, [name]: event.currentTarget.value }; }}
+												required={Boolean(spec.required && spec.default === undefined)}
+												placeholder={spec.description || ''}
+												class="w-full rounded-md border border-input bg-background px-2.5 py-1.5 text-xs focus:outline-none focus:ring-1 focus:ring-ring"
+											/>
+										{/if}
+										{#if spec.description}<p class="mt-0.5 text-[11px] text-muted-foreground">{spec.description}</p>{/if}
+									</div>
+								{/each}
+							</div>
+						{/if}
 					{/if}
 
 					{#if activeThread}

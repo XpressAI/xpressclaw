@@ -408,18 +408,46 @@ impl WorkflowEngine {
                 };
                 let mut attached_attempts = Vec::new();
                 for (thread_id, attempt_id) in linked_rows {
-                    if let Some(aid) = attempt_id.as_deref() {
-                        if let Some(cancelled) = sessions.cancel_workflow_attempt_in_transaction(
-                            &transaction,
-                            aid,
-                            None,
-                            &current_task_status,
-                            summary,
-                        )? {
-                            attached_attempts.push(cancelled);
-                        }
-                    }
                     if let Some(tid) = thread_id.as_deref() {
+                        let active_attempt_ids: Vec<String> = {
+                            let mut stmt = transaction.prepare(
+                                "SELECT id FROM work_attempts
+                                 WHERE task_id = ?1 AND COALESCE(thread_id, task_id) = ?2
+                                   AND status IN ('queued', 'preparing', 'running', 'waiting_for_input', 'review')",
+                            )?;
+                            let rows = stmt
+                                .query_map(rusqlite::params![attached_id, tid], |row| row.get(0))?
+                                .collect::<std::result::Result<Vec<_>, _>>()?;
+                            rows
+                        };
+                        for aid in active_attempt_ids {
+                            if let Some(cancelled) = sessions
+                                .cancel_workflow_thread_attempt_in_transaction(
+                                    &transaction,
+                                    &aid,
+                                    tid,
+                                    &current_task_status,
+                                    summary,
+                                )?
+                            {
+                                attached_attempts.push(cancelled);
+                            }
+                        }
+                        if let Some(aid) = attempt_id.as_deref() {
+                            if !attached_attempts.iter().any(|a| a.id == aid) {
+                                if let Some(cancelled) = sessions
+                                    .cancel_workflow_thread_attempt_in_transaction(
+                                        &transaction,
+                                        aid,
+                                        tid,
+                                        &current_task_status,
+                                        summary,
+                                    )?
+                                {
+                                    attached_attempts.push(cancelled);
+                                }
+                            }
+                        }
                         transaction.execute(
                             "UPDATE task_threads
                              SET status = 'cancelled', active_attempt_id = NULL,
@@ -2301,8 +2329,12 @@ impl WorkflowEngine {
             "cancelled" => "failed",
             _ => "failed",
         };
-        let source_task_cancelled =
-            task_status == "cancelled" && instance.source_task_id.as_deref() == Some(task_id);
+        let attached_root_cancelled = task_status == "cancelled"
+            && var_store.get(ATTACHED_TASK_VAR).and_then(Value::as_bool) == Some(true)
+            && var_store.get(ROOT_TASK_ID_VAR).and_then(Value::as_str) == Some(task_id);
+        let source_task_cancelled = (task_status == "cancelled"
+            && instance.source_task_id.as_deref() == Some(task_id))
+            || attached_root_cancelled;
         let persisted_step_status = if source_task_cancelled {
             "cancelled"
         } else {
@@ -2506,6 +2538,9 @@ impl WorkflowEngine {
         }
 
         if source_task_cancelled {
+            if attached_root_cancelled {
+                let _ = TaskBoard::new(self.db.clone()).set_stage(task_id, None);
+            }
             return self.cancel_source_task_instance(&instance, task_output);
         }
 
@@ -7667,6 +7702,18 @@ flows:
                 && m.content.contains("Agreed spec: two-tier LRU with SWR.")));
 
         // JSON object responses from a stage must still resolve in the next stage's handoff.
+        db.conn()
+            .execute(
+                "UPDATE task_queue SET status = 'completed' WHERE thread_id = ?1",
+                [&first_tid],
+            )
+            .unwrap();
+        db.conn()
+            .execute(
+                "UPDATE work_attempts SET status = 'completed' WHERE thread_id = ?1",
+                [&first_tid],
+            )
+            .unwrap();
         engine
             .on_task_completed(&task.id, "completed", r#"{"plan":"3 steps"}"#)
             .unwrap();
@@ -7710,9 +7757,30 @@ flows:
         assert!(!no_handoff_msgs
             .iter()
             .any(|m| m.content.contains("Agreed spec: two-tier LRU with SWR.")));
-        engine
+        // Simulate a running attempt on the attached stage thread and verify
+        // cancel_instance cancels it and returns it for container cleanup.
+        db.conn()
+            .execute(
+                "UPDATE work_attempts SET status = 'running' WHERE thread_id = ?1",
+                [&no_handoff_tid],
+            )
+            .unwrap();
+        let cancellation = engine
             .cancel_instance(&cancelled_inst_id, "User cancelled pipeline")
             .unwrap();
+        assert_eq!(cancellation.owned_tasks.len(), 1);
+        assert_eq!(cancellation.owned_tasks[0].0, task.id);
+        assert_eq!(cancellation.owned_tasks[0].1.len(), 1);
+        assert_eq!(cancellation.owned_tasks[0].1[0].status, "cancelled");
+        let cancelled_attempt_status: String = db
+            .conn()
+            .query_row(
+                "SELECT status FROM work_attempts WHERE id = ?1",
+                [&cancellation.owned_tasks[0].1[0].id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(cancelled_attempt_status, "cancelled");
         let after_cancel_task = board.get(&task.id).unwrap();
         assert_ne!(after_cancel_task.status, TaskStatus::Cancelled);
         assert_eq!(after_cancel_task.stage, None);
@@ -7730,6 +7798,53 @@ flows:
                 .status,
             "cancelled"
         );
+
+        // Cancelling an attached root task must treat cancellation as terminal
+        // and never launch an `on_error` flow that reopens the task.
+        let on_error_wf = create_workflow(
+            &db,
+            r#"
+name: attached-on-error-guard
+version: 1
+flows:
+  main:
+    steps:
+      - id: work
+        label: "Worker"
+        agent: atlas
+        prompt: "Do work"
+  on_error:
+    steps:
+      - id: recover
+        label: "Recover"
+        agent: dev
+        prompt: "Recover from failure"
+"#,
+        );
+        let cancel_target = board
+            .create(&CreateTask {
+                title: "Task to cancel".into(),
+                agent_id: Some("atlas".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        let (err_inst_id, _) = engine
+            .start_instance_for_task(&on_error_wf, &cancel_target.id, None, Value::Null)
+            .unwrap();
+        board
+            .update_status(&cancel_target.id, "cancelled", None)
+            .unwrap();
+        engine
+            .on_task_completed(&cancel_target.id, "cancelled", "Cancelled by user")
+            .unwrap();
+        assert_eq!(
+            engine.instances.get_instance(&err_inst_id).unwrap().status,
+            "cancelled"
+        );
+        let err_execs = engine.instances.list_step_executions(&err_inst_id).unwrap();
+        assert_eq!(err_execs.len(), 1);
+        assert_eq!(err_execs[0].status, "cancelled");
+        assert_eq!(board.get(&cancel_target.id).unwrap().stage, None);
 
         // separate_task: true opts a step out to its own standalone Task
         let separate_wf = create_workflow(
