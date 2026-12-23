@@ -1484,6 +1484,10 @@ impl TaskBoard {
                 transaction.commit()?;
                 return Ok(None);
             }
+            if Self::has_active_thread_workflow_on_conn(&transaction, task_id)? {
+                transaction.commit()?;
+                return Ok(None);
+            }
             if is_ancestor {
                 let multi_thread: bool = transaction.query_row(
                     "SELECT COUNT(*) > 1 FROM task_threads WHERE task_id = ?1",
@@ -1562,6 +1566,38 @@ impl TaskBoard {
             transaction.commit()?;
             Ok(Some(task))
         })
+    }
+
+    /// Returns true when `task_id` currently owns an active or waiting
+    /// thread-mode workflow instance (so automatic task completion must wait
+    /// for the pipeline to finish, even before a second thread is created).
+    pub fn has_active_thread_workflow(&self, task_id: &str) -> Result<bool> {
+        self.db
+            .with_conn(|conn| Self::has_active_thread_workflow_on_conn(conn, task_id))
+    }
+
+    fn has_active_thread_workflow_on_conn(
+        conn: &rusqlite::Connection,
+        task_id: &str,
+    ) -> Result<bool> {
+        conn.query_row(
+            "SELECT EXISTS(
+                SELECT 1 FROM workflow_instances i
+                WHERE i.status IN ('running', 'waiting')
+                  AND (
+                      json_extract(i.variable_store, '$._xpressclaw_root_task_id') = ?1
+                      OR EXISTS (
+                          SELECT 1 FROM workflow_step_executions e
+                          WHERE e.instance_id = i.id
+                            AND e.task_id = ?1
+                            AND e.thread_id IS NOT NULL
+                      )
+                  )
+            )",
+            [task_id],
+            |row| row.get(0),
+        )
+        .map_err(Error::from)
     }
 
     /// Returns true when `task_id` is a workflow-created root task whose

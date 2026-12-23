@@ -2522,13 +2522,16 @@ fn finalize_successful_task_attempt(
     } else if review_gate == crate::workers::github_review::GithubReviewGate::NeedsInput {
         board.update_status(task_id, "waiting_for_input", status_agent)?;
         Ok(Vec::new())
-    } else if multi_thread_task
-        && !board.is_completed_workflow_root(task_id)?
-        && !crate::workers::github_review::GithubReviewManager::new(db.clone())
-            .has_satisfied_pull_requests(task_id)?
+    } else if board.has_active_thread_workflow(task_id)?
+        || (multi_thread_task
+            && !board.is_completed_workflow_root(task_id)?
+            && !crate::workers::github_review::GithubReviewManager::new(db.clone())
+                .has_satisfied_pull_requests(task_id)?)
     {
-        // Multi-thread tasks remain open until the user, an attached workflow,
-        // or satisfied PR review gates complete the overall work item (ADR-050).
+        // Tasks with an active/waiting thread-mode workflow (even before a
+        // second thread exists) and user-owned multi-thread tasks remain open
+        // until the workflow finishes, satisfied PR review gates complete, or
+        // the user explicitly completes them (ADR-050).
         board.update_status(task_id, "in_progress", None)?;
         Ok(Vec::new())
     } else if board.subtasks_complete(task_id)? {
