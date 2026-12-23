@@ -89,6 +89,7 @@ async function setupThreadMocks(page: Page) {
 	const forkThreadRequests: Array<{ threadId: string; body: Record<string, unknown> }> = [];
 	const statusRequests: Array<Record<string, unknown>> = [];
 	const configQueries: Array<string | null> = [];
+	const activityQueries: Array<string | null> = [];
 
 	await page.addInitScript(() => {
 		localStorage.removeItem('xpressclaw.workspace.v1');
@@ -266,6 +267,7 @@ async function setupThreadMocks(page: Page) {
 				total: msgs.length,
 			};
 		} else if (path === '/api/tasks/task-1/activity' && method === 'GET') {
+			activityQueries.push(url.searchParams.get('thread_id'));
 			const threadId = url.searchParams.get('thread_id') ?? 'task-1';
 			const attempts = threadId === 'task-1'
 				? [{
@@ -354,17 +356,18 @@ async function setupThreadMocks(page: Page) {
 		});
 	});
 
-	return { createThreadRequests, forkThreadRequests, statusRequests, configQueries };
+	return { createThreadRequests, forkThreadRequests, statusRequests, configQueries, activityQueries };
 }
 
 test('creates a cross-agent handoff thread, forks in-task, switches threads, and force-completes', async ({ page }) => {
-	const { createThreadRequests, forkThreadRequests, statusRequests, configQueries } = await setupThreadMocks(page);
+	const { createThreadRequests, forkThreadRequests, statusRequests, configQueries, activityQueries } = await setupThreadMocks(page);
 	await page.goto('/tasks/task-1');
 
-	// Initial Main thread visible with its transcript
+	// Initial Main thread visible with its transcript and explicitly thread-scoped activity
 	await expect(page.locator('[data-task-threads-bar]')).toBeVisible();
 	await expect(page.locator('[data-task-thread-tab="task-1"]')).toHaveAttribute('aria-selected', 'true');
 	await expect(page.getByText('Spec: use two-tier LRU with stale-while-revalidate.')).toBeVisible();
+	expect(activityQueries).toContain('task-1');
 
 	// Create a new thread assigned to Implementer Opus with handoff from Main
 	await page.locator('[data-new-thread-button]').click();

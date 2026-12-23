@@ -98,6 +98,7 @@
 		const tid = scopedThreadId();
 		return tid ? `task.${taskId}.thread.${tid}` : `task.${taskId}`;
 	};
+	let loadedDraftScope = $state<string | null>(null);
 
 	interface ElicitationOption {
 		const?: unknown;
@@ -305,7 +306,10 @@
 	let disposed = false;
 
 	$effect(() => {
-		if (messageDraftReady) saveComposerDraft(messageDraftScope(), messageInput);
+		const scope = messageDraftScope();
+		if (messageDraftReady && loadedDraftScope === scope) {
+			saveComposerDraft(scope, messageInput);
+		}
 	});
 
 	$effect(() => {
@@ -504,8 +508,12 @@
 	let activeAgentId = $derived(activeThread?.agent_id ?? task?.agent_id ?? null);
 	function scopedThreadId(): string | undefined {
 		const selected = activeThreadId ?? activeThread?.id ?? null;
-		if (!selected || !defaultThreadId || selected === defaultThreadId) return undefined;
+		const fallbackDefault = defaultThreadId ?? taskId;
+		if (!selected || selected === fallbackDefault) return undefined;
 		return selected;
+	}
+	function activityThreadId(): string {
+		return activeThreadId ?? activeThread?.id ?? defaultThreadId ?? taskId;
 	}
 	let activeThreadForkSource = $derived.by(() => {
 		const sourceId = activeThread?.fork_source_thread_id?.trim() ?? '';
@@ -1297,7 +1305,13 @@
 		taskViewResizeObserver = new ResizeObserver(updateDetailsSidebarVisibility);
 		if (taskViewEl) taskViewResizeObserver.observe(taskViewEl);
 		updateDetailsSidebarVisibility();
-		messageInput = loadComposerDraft(messageDraftScope());
+		if (typeof window !== 'undefined' && window.location.pathname === `/tasks/${taskId}`) {
+			const urlThread = new URLSearchParams(window.location.search).get('thread')?.trim() || null;
+			if (urlThread) activeThreadId = urlThread;
+		}
+		const initialDraftScope = messageDraftScope();
+		messageInput = loadComposerDraft(initialDraftScope);
+		loadedDraftScope = initialDraftScope;
 		messageDraftReady = true;
 
 		const initialLoadPromise = load().finally(() => {
@@ -1395,10 +1409,16 @@
 		}
 	}
 
-	async function loadThreadData(id: string, threadParam: string | undefined, agentId: string | null, switchVersion: number) {
+	async function loadThreadData(
+		id: string,
+		threadParam: string | undefined,
+		activityThreadParam: string,
+		agentId: string | null,
+		switchVersion: number,
+	) {
 		const [loadedMessagesPage, activity] = await Promise.all([
 			tasks.messagesPage(id, { limit: MESSAGE_PAGE_SIZE, thread_id: threadParam }),
-			tasks.activity(id, { thread_id: threadParam }),
+			tasks.activity(id, { thread_id: activityThreadParam }),
 		]);
 		if (disposed || taskId !== id || switchVersion !== threadSwitchVersion) return;
 		messages = loadedMessagesPage.messages;
@@ -1436,10 +1456,13 @@
 		const target = threads.find((thread) => thread.id === threadId);
 		if (!target) return;
 		if (activeThreadId === threadId && messages.length > 0) return;
-		saveComposerDraft(messageDraftScope(), messageInput);
+		const prevScope = loadedDraftScope ?? messageDraftScope();
+		saveComposerDraft(prevScope, messageInput);
 		activeThreadId = threadId;
 		syncThreadUrl(threadId);
-		messageInput = loadComposerDraft(messageDraftScope());
+		const nextScope = messageDraftScope();
+		messageInput = loadComposerDraft(nextScope);
+		loadedDraftScope = nextScope;
 		messageAttachments = [];
 		messageAttachmentError = '';
 		const switchVersion = ++threadSwitchVersion;
@@ -1459,7 +1482,7 @@
 		const defaultId = task.default_thread_id ?? task.id;
 		const threadParam = threadId !== defaultId ? threadId : undefined;
 		try {
-			await loadThreadData(id, threadParam, target.agent_id ?? task.agent_id, switchVersion);
+			await loadThreadData(id, threadParam, threadId, target.agent_id ?? task.agent_id, switchVersion);
 		} catch (e) {
 			if (!disposed && switchVersion === threadSwitchVersion) {
 				error = String(e);
@@ -1477,12 +1500,13 @@
 				: null;
 			const desiredThreadId = activeThreadId ?? requestedThreadFromUrl;
 			const initialThreadParam = desiredThreadId && desiredThreadId !== id ? desiredThreadId : undefined;
+			const initialActivityThreadId = desiredThreadId ?? id;
 			const switchVersion = ++threadSwitchVersion;
 			const [loadedTask, loadedAgents, loadedMessagesPage, activity, subResult] = await Promise.all([
 				tasks.get(id),
 				agents.list().catch(() => []),
 				tasks.messagesPage(id, { limit: MESSAGE_PAGE_SIZE, thread_id: initialThreadParam }),
-				tasks.activity(id, { thread_id: initialThreadParam }),
+				tasks.activity(id, { thread_id: initialActivityThreadId }),
 				tasks.subtasks(id).catch(() => ({ tasks: [] as Task[] })),
 			]);
 			if (disposed || taskId !== id || switchVersion !== threadSwitchVersion) return;
@@ -1494,14 +1518,19 @@
 				? desiredThreadId
 				: fallbackThreadId;
 			activeThreadId = resolvedThreadId;
+			const resolvedDraftScope = messageDraftScope();
+			if (resolvedDraftScope !== loadedDraftScope) {
+				messageInput = loadComposerDraft(resolvedDraftScope);
+				loadedDraftScope = resolvedDraftScope;
+			}
 			agentList = loadedAgents;
 			subtaskList = subResult.tasks;
 			const resolvedParam = resolvedThreadId && resolvedThreadId !== (loadedTask.default_thread_id ?? loadedTask.id)
 				? resolvedThreadId
 				: undefined;
 			const resolvedAgentId = (loadedThreads.find((thread) => thread.id === resolvedThreadId)?.agent_id) ?? loadedTask.agent_id;
-			if (resolvedParam !== initialThreadParam) {
-				await loadThreadData(id, resolvedParam, resolvedAgentId, switchVersion);
+			if (resolvedParam !== initialThreadParam || resolvedThreadId !== initialActivityThreadId) {
+				await loadThreadData(id, resolvedParam, resolvedThreadId, resolvedAgentId, switchVersion);
 			} else {
 				resetHarnessControls(resolvedAgentId);
 				void refreshModelMenu(true);
@@ -1726,6 +1755,7 @@
 			const id = taskId;
 			const switchVersion = threadSwitchVersion;
 			const threadParam = scopedThreadId();
+			const activityThread = activityThreadId();
 			clearTerminalRecheckTimer();
 			terminalRecheckPending = false;
 			const wasActiveBeforePoll = isTaskOrDelegatesActive();
@@ -1764,7 +1794,7 @@
 				}
 				[messagePollResult, newActivity, subResult] = await Promise.all([
 					fetchPollMessages(),
-					tasks.activity(id, { after: lastActivityEventId || undefined, thread_id: threadParam }),
+					tasks.activity(id, { after: lastActivityEventId || undefined, thread_id: activityThread }),
 					tasks.subtasks(id).catch((err) => {
 						if (isTransientRefreshError(err)) throw err;
 						console.warn(`Failed to load subtasks for task ${id}:`, err);
@@ -1775,7 +1805,7 @@
 				[newTask, messagePollResult, newActivity, subResult] = await Promise.all([
 					tasks.get(id),
 					fetchPollMessages(),
-					tasks.activity(id, { after: lastActivityEventId || undefined, thread_id: threadParam }),
+					tasks.activity(id, { after: lastActivityEventId || undefined, thread_id: activityThread }),
 					tasks.subtasks(id).catch((err) => {
 						if (isTransientRefreshError(err)) throw err;
 						console.warn(`Failed to load subtasks for task ${id}:`, err);
@@ -1838,7 +1868,7 @@
 						if (event.id > cursor) cursor = event.id;
 					}
 					if (!activityPage.has_more_after || !cursor || disposed || taskId !== id || switchVersion !== threadSwitchVersion) break;
-					activityPage = await tasks.activity(id, { after: cursor, thread_id: threadParam });
+					activityPage = await tasks.activity(id, { after: cursor, thread_id: activityThread });
 				}
 				if (disposed || taskId !== id || switchVersion !== threadSwitchVersion) return;
 				if (appended.length > 0) {
@@ -1941,11 +1971,11 @@
 		userLoadedEarlierActivity = true;
 		loadingEarlierActivity = true;
 		const switchVersion = threadSwitchVersion;
-		const threadParam = scopedThreadId();
+		const activityThread = activityThreadId();
 		const previousHeight = messagesEl?.scrollHeight ?? 0;
 		const previousTop = messagesEl?.scrollTop ?? 0;
 		try {
-			const older = await tasks.activity(taskId, { before: oldestId, thread_id: threadParam });
+			const older = await tasks.activity(taskId, { before: oldestId, thread_id: activityThread });
 			if (disposed || switchVersion !== threadSwitchVersion) return;
 			const known = new Set(activityEvents.map((event) => event.id));
 			const added = older.events.filter((event) => !known.has(event.id));
@@ -2018,6 +2048,9 @@
 		if ((!messageInput.trim() && messageAttachments.length === 0) || !task || platformManaged || configUpdating || composerBlockedByElicitation) return;
 		const content = messageInput.trim();
 		const attachments = messageAttachments;
+		const sentDraftScope = loadedDraftScope ?? messageDraftScope();
+		const sentSwitchVersion = threadSwitchVersion;
+		const sentThreadParam = scopedThreadId();
 		messageAttachmentError = '';
 		modelMenuOpen = false;
 		slashMenuDismissed = false;
@@ -2026,19 +2059,24 @@
 		showJumpToLatest = false;
 		try {
 			await tasks.addMessage(task.id, 'user', content, {
-				threadId: scopedThreadId(),
+				threadId: sentThreadParam,
 				attachments,
 				delivery: immediate ? 'immediate' : 'after_tool',
 			});
-			// A queued message has not applied its configuration yet. Keep staged
-			// values through pre-configuration snapshots until the agent confirms.
-			messageInput = '';
-			messageAttachments = [];
-			clearComposerDraft(messageDraftScope());
-			await poll();
-			scrollToBottom(true);
+			// Always clear the draft belonging to the thread that was sent, and
+			// only reset live composer state if the user did not switch threads
+			// while the POST was in flight.
+			clearComposerDraft(sentDraftScope);
+			if (sentSwitchVersion === threadSwitchVersion) {
+				messageInput = '';
+				messageAttachments = [];
+				await poll();
+				scrollToBottom(true);
+			}
 		} catch (e) {
-			messageAttachmentError = e instanceof Error ? e.message : String(e);
+			if (sentSwitchVersion === threadSwitchVersion) {
+				messageAttachmentError = e instanceof Error ? e.message : String(e);
+			}
 		} finally {
 			messageSending = false;
 		}
@@ -2196,9 +2234,11 @@
 				forkDialog?.close();
 				await selectThread(created.thread.id);
 			} else {
+				const threadParam = scopedThreadId();
 				const forked = await tasks.fork(task.id, {
 					title: forkTitle.trim() || undefined,
 					prompt,
+					...(threadParam ? { thread_id: threadParam } : {}),
 				});
 				forkDialog?.close();
 				const targetPath = `/tasks/${forked.id}`;
