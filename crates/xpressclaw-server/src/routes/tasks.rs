@@ -1243,7 +1243,7 @@ async fn update_task_status(
                     .map(|t| t.status == xpressclaw_core::tasks::board::TaskStatus::Completed)
                     .unwrap_or(false)
                 {
-                    let _ = board.complete_and_roll_up_with(parent_id, None, |ancestor| {
+                    let _ = board.complete_ancestors_with(parent_id, |ancestor| {
                         let ancestor_output = conversation
                             .latest_assistant_content(&ancestor.id)
                             .unwrap_or_default()
@@ -5377,6 +5377,7 @@ flows:
         assert_eq!(blocked_complete.status(), StatusCode::CONFLICT);
 
         let forced_complete = app
+            .clone()
             .oneshot(
                 Request::builder()
                     .method("PATCH")
@@ -5392,8 +5393,61 @@ flows:
         assert_eq!(forced_complete.status(), StatusCode::OK);
         assert_eq!(board.get(&task.id).unwrap().status, TaskStatus::Completed);
         assert_eq!(board.get(&child.id).unwrap().status, TaskStatus::Completed);
-        for thread in TaskThreadManager::new(db).list(&task.id).unwrap() {
+        for thread in TaskThreadManager::new(db.clone()).list(&task.id).unwrap() {
             assert_eq!(thread.status, "completed");
+        }
+
+        // Force-completing the last blocking child of a multi-thread parent
+        // must preserve the ancestor guard and keep the multi-thread parent open.
+        let mt_parent = board
+            .create(&CreateTask {
+                title: "Multi-thread parent".into(),
+                agent_id: Some("atlas".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        let mt_child = board
+            .create(&CreateTask {
+                title: "Blocking child".into(),
+                agent_id: Some("coder".into()),
+                parent_task_id: Some(mt_parent.id.clone()),
+                ..Default::default()
+            })
+            .unwrap();
+        let _mt_secondary = TaskThreadManager::new(db.clone())
+            .create(
+                &mt_parent.id,
+                &xpressclaw_core::tasks::threads::CreateTaskThread {
+                    title: Some("Coder".into()),
+                    agent_id: Some("coder".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let force_child = app
+            .oneshot(
+                Request::builder()
+                    .method("PATCH")
+                    .uri(format!("/tasks/{}/status", mt_child.id))
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({ "status": "completed", "force": true }).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(force_child.status(), StatusCode::OK);
+        assert_eq!(
+            board.get(&mt_child.id).unwrap().status,
+            TaskStatus::Completed
+        );
+        assert_ne!(
+            board.get(&mt_parent.id).unwrap().status,
+            TaskStatus::Completed
+        );
+        for thread in TaskThreadManager::new(db).list(&mt_parent.id).unwrap() {
+            assert_ne!(thread.status, "completed");
         }
     }
 }

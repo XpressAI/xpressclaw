@@ -1320,7 +1320,7 @@ fn finalize_if_satisfied(
     advance_completed_workflow(&item.task_id);
     if board.get(&item.task_id)?.status == crate::tasks::board::TaskStatus::Completed {
         if let Some(parent_task_id) = parent_task_id {
-            board.complete_and_roll_up_with(&parent_task_id, None, |completed| {
+            board.complete_ancestors_with(&parent_task_id, |completed| {
                 advance_completed_workflow(&completed.id);
                 Ok(())
             })?;

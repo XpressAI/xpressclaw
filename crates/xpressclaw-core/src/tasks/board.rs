@@ -1347,16 +1347,44 @@ impl TaskBoard {
         &self,
         task_id: &str,
         agent_id: Option<&str>,
+        on_completed: F,
+    ) -> Result<Vec<Task>>
+    where
+        F: FnMut(&Task) -> Result<()>,
+    {
+        self.complete_and_roll_up_inner(task_id, false, agent_id, on_completed)
+    }
+
+    /// Roll up automatic completion starting from the parent of an already-
+    /// completed child task. Every visited task (including `first_ancestor_id`)
+    /// is evaluated with `is_ancestor = true` so multi-thread parents remain
+    /// open until explicitly completed.
+    pub fn complete_ancestors_with<F>(
+        &self,
+        first_ancestor_id: &str,
+        on_completed: F,
+    ) -> Result<Vec<Task>>
+    where
+        F: FnMut(&Task) -> Result<()>,
+    {
+        self.complete_and_roll_up_inner(first_ancestor_id, true, None, on_completed)
+    }
+
+    fn complete_and_roll_up_inner<F>(
+        &self,
+        start_id: &str,
+        start_is_ancestor: bool,
+        agent_id: Option<&str>,
         mut on_completed: F,
     ) -> Result<Vec<Task>>
     where
         F: FnMut(&Task) -> Result<()>,
     {
         let mut completed = Vec::new();
-        let mut current_id = Some(task_id.to_string());
+        let mut current_id = Some(start_id.to_string());
 
         while let Some(id) = current_id {
-            let is_ancestor = id != task_id;
+            let is_ancestor = start_is_ancestor || id != start_id;
             let Some(task) = self.complete_if_ready(&id, is_ancestor)? else {
                 break;
             };
