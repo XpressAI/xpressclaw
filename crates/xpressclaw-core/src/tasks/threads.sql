@@ -36,6 +36,7 @@ ALTER TABLE task_queue ADD COLUMN thread_id TEXT REFERENCES task_threads(id) ON 
 ALTER TABLE session_events ADD COLUMN thread_id TEXT REFERENCES task_threads(id) ON DELETE SET NULL;
 ALTER TABLE workflow_step_executions ADD COLUMN thread_id TEXT REFERENCES task_threads(id) ON DELETE SET NULL;
 ALTER TABLE task_pull_requests ADD COLUMN thread_id TEXT REFERENCES task_threads(id) ON DELETE SET NULL;
+ALTER TABLE schedules ADD COLUMN continuation_thread_id TEXT REFERENCES task_threads(id) ON DELETE SET NULL;
 
 CREATE INDEX idx_task_messages_thread ON task_messages(thread_id, id);
 CREATE INDEX idx_work_attempts_thread ON work_attempts(thread_id, created_at DESC);
@@ -52,7 +53,14 @@ SELECT
     'Main',
     'main',
     agent_id,
-    CASE WHEN status = 'pending' THEN 'idle' ELSE status END,
+    CASE
+        WHEN status = 'pending' AND EXISTS (
+            SELECT 1 FROM task_queue q
+            WHERE q.task_id = tasks.id AND q.status = 'queued'
+        ) THEN 'queued'
+        WHEN status = 'pending' THEN 'idle'
+        ELSE status
+    END,
     active_attempt_id,
     0,
     created_at,
@@ -96,3 +104,66 @@ UPDATE task_pull_requests
 SET thread_id = task_id
 WHERE thread_id IS NULL
   AND EXISTS (SELECT 1 FROM task_threads t WHERE t.id = task_pull_requests.task_id);
+
+-- Attribute secondary-thread task messages to their owning thread's effective
+-- Agent in the dashboard event log rather than always Main's Agent.
+DROP TRIGGER IF EXISTS dashboard_task_message_insert;
+CREATE TRIGGER dashboard_task_message_insert
+AFTER INSERT ON task_messages
+WHEN NEW.role IN ('user', 'assistant')
+BEGIN
+    INSERT INTO dashboard_events (
+        event_id, event_kind, occurred_at, project_id, project_name,
+        agent_id, agent_name, source_kind, source_label,
+        target_type, target_id, target_title, href, severity,
+        needs_attention, preview
+    )
+    SELECT
+        'task-message:' || NEW.id,
+        CASE WHEN NEW.role = 'assistant' THEN 'agent_response' ELSE 'task_message' END,
+        COALESCE(strftime('%Y-%m-%dT%H:%M:%fZ', NEW.timestamp),
+                 strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+        t.project_id, p.name, COALESCE(th.agent_id, t.agent_id), a.name,
+        CASE WHEN NEW.role = 'assistant' THEN 'agent' ELSE 'user' END,
+        CASE WHEN NEW.role = 'assistant' THEN COALESCE(a.name, 'Agent') ELSE 'You' END,
+        'task', t.id, t.title, '/tasks/' || t.id,
+        'info', 0,
+        CASE WHEN trim(NEW.content) = '' THEN 'Image attachment'
+             ELSE substr(trim(replace(replace(NEW.content, char(10), ' '), char(13), ' ')), 1, 240)
+        END
+    FROM tasks t
+    LEFT JOIN task_threads th ON th.id = NEW.thread_id AND th.task_id = t.id
+    LEFT JOIN projects p ON p.id = t.project_id
+    LEFT JOIN agents a ON a.id = COALESCE(th.agent_id, t.agent_id)
+    WHERE t.id = NEW.task_id AND t.hidden = 0;
+END;
+
+DROP TRIGGER IF EXISTS dashboard_task_message_update;
+CREATE TRIGGER dashboard_task_message_update
+AFTER UPDATE OF content ON task_messages
+WHEN NEW.role IN ('user', 'assistant')
+ AND NEW.content != OLD.content
+ AND trim(NEW.content) != ''
+BEGIN
+    INSERT INTO dashboard_events (
+        event_id, event_kind, occurred_at, project_id, project_name,
+        agent_id, agent_name, source_kind, source_label,
+        target_type, target_id, target_title, href, severity,
+        needs_attention, preview
+    )
+    SELECT
+        'task-message:' || NEW.id,
+        CASE WHEN NEW.role = 'assistant' THEN 'agent_response' ELSE 'task_message' END,
+        strftime('%Y-%m-%dT%H:%M:%fZ', 'now'),
+        t.project_id, p.name, COALESCE(th.agent_id, t.agent_id), a.name,
+        CASE WHEN NEW.role = 'assistant' THEN 'agent' ELSE 'user' END,
+        CASE WHEN NEW.role = 'assistant' THEN COALESCE(a.name, 'Agent') ELSE 'You' END,
+        'task', t.id, t.title, '/tasks/' || t.id,
+        'info', 0,
+        substr(trim(replace(replace(NEW.content, char(10), ' '), char(13), ' ')), 1, 240)
+    FROM tasks t
+    LEFT JOIN task_threads th ON th.id = NEW.thread_id AND th.task_id = t.id
+    LEFT JOIN projects p ON p.id = t.project_id
+    LEFT JOIN agents a ON a.id = COALESCE(th.agent_id, t.agent_id)
+    WHERE t.id = NEW.task_id AND t.hidden = 0;
+END;

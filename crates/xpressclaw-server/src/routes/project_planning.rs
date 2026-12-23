@@ -103,6 +103,8 @@ pub(super) struct SingleTask {
     #[serde(flatten)]
     task: BatchTaskInput,
     parent_task_id: Option<String>,
+    #[serde(default)]
+    parent_thread_id: Option<String>,
 }
 
 pub(super) async fn create_task(
@@ -113,7 +115,12 @@ pub(super) async fn create_task(
 ) -> ApiResult<Json<Value>> {
     require_caller(&state, &agent, &headers)?;
     let tasks = TaskBoard::new(state.db.clone())
-        .create_batch_for_agent(&[input.task], input.parent_task_id.as_deref(), &agent)
+        .create_batch_for_agent_thread(
+            &[input.task],
+            input.parent_task_id.as_deref(),
+            input.parent_thread_id.as_deref(),
+            &agent,
+        )
         .map_err(planning_error)?;
     Ok(Json(json!(tasks[0])))
 }
@@ -123,6 +130,8 @@ pub(super) async fn create_task(
 struct TaskBatch {
     tasks: Vec<BatchTaskInput>,
     parent_task_id: Option<String>,
+    #[serde(default)]
+    parent_thread_id: Option<String>,
 }
 
 async fn create_tasks(
@@ -133,7 +142,12 @@ async fn create_tasks(
 ) -> ApiResult<Json<Value>> {
     require_caller(&state, &agent, &headers)?;
     let tasks = TaskBoard::new(state.db.clone())
-        .create_batch_for_agent(&input.tasks, input.parent_task_id.as_deref(), &agent)
+        .create_batch_for_agent_thread(
+            &input.tasks,
+            input.parent_task_id.as_deref(),
+            input.parent_thread_id.as_deref(),
+            &agent,
+        )
         .map_err(planning_error)?;
     let refs: serde_json::Map<String, Value> = input
         .tasks

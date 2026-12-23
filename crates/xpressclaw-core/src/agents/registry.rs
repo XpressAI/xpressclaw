@@ -578,6 +578,7 @@ mod tests {
                 title: "Check the room".into(),
                 description: Some("Return to the conversation.".into()),
                 continuation_task_id: None,
+                continuation_thread_id: None,
                 conversation_id: Some("shared".into()),
                 quota_gate: None,
             })

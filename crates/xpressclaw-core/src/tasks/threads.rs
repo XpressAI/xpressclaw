@@ -380,25 +380,8 @@ impl TaskThreadManager {
             .or(task_agent_id);
 
         if let Some(agent_id) = agent_id.as_deref() {
-            let agent_project: Option<Option<String>> = tx
-                .query_row(
-                    "SELECT project_id FROM agents WHERE id = ?1",
-                    [agent_id],
-                    |row| row.get(0),
-                )
-                .optional()?;
-            let Some(agent_project) = agent_project else {
-                return Err(Error::AgentNotFound {
-                    name: agent_id.to_string(),
-                });
-            };
-            if let (Some(tp), Some(ap)) = (task_project_id.as_deref(), agent_project.as_deref()) {
-                if tp != ap {
-                    return Err(Error::Task(format!(
-                        "Agent '{agent_id}' belongs to a different Project than this task"
-                    )));
-                }
-            }
+            let _ = &task_project_id;
+            super::board::ensure_task_agent_project(tx, task_id, agent_id)?;
         }
 
         if let Some(source_id) = req
@@ -516,25 +499,8 @@ impl TaskThreadManager {
             .map(str::trim)
             .filter(|v| !v.is_empty())
         {
-            let agent_project: Option<Option<String>> = tx
-                .query_row(
-                    "SELECT project_id FROM agents WHERE id = ?1",
-                    [agent_id],
-                    |row| row.get(0),
-                )
-                .optional()?;
-            let Some(agent_project) = agent_project else {
-                return Err(Error::AgentNotFound {
-                    name: agent_id.to_string(),
-                });
-            };
-            if let (Some(tp), Some(ap)) = (task_project_id.as_deref(), agent_project.as_deref()) {
-                if tp != ap {
-                    return Err(Error::Task(format!(
-                        "Agent '{agent_id}' belongs to a different Project than this task"
-                    )));
-                }
-            }
+            let _ = &task_project_id;
+            super::board::ensure_task_agent_project(&tx, task_id, agent_id)?;
         }
 
         let now = Utc::now()
@@ -591,9 +557,18 @@ impl TaskThreadManager {
                         ));
                     }
                 } else if status == "cancelled" {
-                    // Retire any pull-request review monitor owned by this
-                    // thread atomically so cancelling a secondary thread never
-                    // transfers its PR feedback onto Main.
+                    // Delete pre-publication sentinels owned by this thread so
+                    // cancelled gates cannot permanently block future PRs, and
+                    // retire any active PR review monitor atomically so
+                    // cancelling a secondary thread never transfers its PR
+                    // feedback onto Main.
+                    tx.execute(
+                        "DELETE FROM task_pull_requests
+                         WHERE task_id = ?1
+                           AND COALESCE(thread_id, task_id) = ?2
+                           AND number = 0",
+                        rusqlite::params![task_id, resolved_id],
+                    )?;
                     tx.execute(
                         "UPDATE task_pull_requests
                          SET status = 'cancelled',

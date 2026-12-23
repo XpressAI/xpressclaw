@@ -47,10 +47,16 @@ pub(super) fn recovery_grant_sql() -> String {
         JOIN ({OUTCOMES}) outcome ON outcome.child_id=n.child_task_id
           AND outcome.parent_id=n.parent_task_id AND outcome.attempt_id=n.child_attempt_id
           AND outcome.outcome=n.child_status
+        JOIN tasks child_task ON child_task.id = n.child_task_id
+        LEFT JOIN task_threads pth
+          ON pth.id = json_extract(child_task.context, '$.parent_thread_id')
+         AND pth.task_id = t.id
+         AND pth.status != 'cancelled'
         WHERE n.parent_task_id=t.id AND r.response_attempt_id=q.attempt_id
-          AND t.agent_id=q.agent_id AND n.parent_agent_id=q.agent_id AND candidate.session_id=q.agent_id
-          AND COALESCE(q.thread_id, q.task_id)=COALESCE(t.default_thread_id, t.id)
-          AND COALESCE(candidate.thread_id, candidate.task_id)=COALESCE(t.default_thread_id, t.id)
+          AND COALESCE(pth.agent_id, t.agent_id)=q.agent_id
+          AND n.parent_agent_id=q.agent_id AND candidate.session_id=q.agent_id
+          AND COALESCE(q.thread_id, q.task_id)=COALESCE(pth.id, t.default_thread_id, t.id)
+          AND COALESCE(candidate.thread_id, candidate.task_id)=COALESCE(pth.id, t.default_thread_id, t.id)
           AND NOT EXISTS (SELECT 1 FROM connect_work w WHERE w.kind='task_turn' AND w.local_id=t.id)
     )"
     )
@@ -102,10 +108,18 @@ pub(super) fn reconcile_in_transaction(tx: &Transaction<'_>) -> Result<()> {
     retire_stale_in_transaction(tx, None)?;
     let mut stmt = tx.prepare(&format!(
         "SELECT outcome.child_id, outcome.parent_id, outcome.title, outcome.agent_id,
-                outcome.attempt_id, outcome.outcome, outcome.error_message, parent.agent_id
+                outcome.attempt_id, outcome.outcome, outcome.error_message,
+                COALESCE(pth.agent_id, parent.agent_id) AS owner_agent_id,
+                COALESCE(pth.id, parent.default_thread_id, parent.id) AS target_thread_id
          FROM ({OUTCOMES}) outcome
-         JOIN tasks parent ON parent.id=outcome.parent_id
-         JOIN agents owner ON owner.id=parent.agent_id AND owner.project_id=parent.project_id
+         JOIN tasks child_task ON child_task.id = outcome.child_id
+         JOIN tasks parent ON parent.id = outcome.parent_id
+         LEFT JOIN task_threads pth
+           ON pth.id = json_extract(child_task.context, '$.parent_thread_id')
+          AND pth.task_id = parent.id
+          AND pth.status != 'cancelled'
+         JOIN agents owner ON owner.id = COALESCE(pth.agent_id, parent.agent_id)
+          AND owner.project_id = parent.project_id
          WHERE outcome.outcome IS NOT NULL
            AND parent.status NOT IN ('completed','cancelled') AND parent.hidden=0
            AND parent.provenance!='native_plan'
@@ -113,7 +127,9 @@ pub(super) fn reconcile_in_transaction(tx: &Transaction<'_>) -> Result<()> {
                AND p.deletion_started_at IS NOT NULL)
            AND NOT EXISTS (SELECT 1 FROM connect_work w WHERE w.kind='task_turn' AND w.local_id=parent.id)
            AND NOT EXISTS (SELECT 1 FROM task_delegation_notifications n
-               WHERE n.parent_task_id=parent.id AND n.parent_agent_id=parent.agent_id AND n.child_task_id=outcome.child_id
+               WHERE n.parent_task_id=parent.id
+                 AND n.parent_agent_id=COALESCE(pth.agent_id, parent.agent_id)
+                 AND n.child_task_id=outcome.child_id
                  AND n.child_attempt_id=outcome.attempt_id AND n.child_status=outcome.outcome)
          ORDER BY parent.id, outcome.child_id"
     ))?;
@@ -128,10 +144,13 @@ pub(super) fn reconcile_in_transaction(tx: &Transaction<'_>) -> Result<()> {
                 row.get::<_, String>(5)?,
                 row.get::<_, Option<String>>(6)?,
                 row.get::<_, String>(7)?,
+                row.get::<_, String>(8)?,
             ))
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
-    for (child, parent, title, agent, child_attempt, status, error, owner) in notifications {
+    for (child, parent, title, agent, child_attempt, status, error, owner, target_thread_id) in
+        notifications
+    {
         let details = serde_json::json!({
             "task_id": child, "title": title, "agent_id": agent, "status": status,
             "error": error, "attempt_id": child_attempt,
@@ -146,11 +165,17 @@ pub(super) fn reconcile_in_transaction(tx: &Transaction<'_>) -> Result<()> {
             agent.as_deref().unwrap_or("Unassigned"),
             error.as_deref().unwrap_or("Open the child task for details."),
         );
-        let message =
-            TaskConversation::insert_text_message_in_transaction(tx, &parent, "system", &content)?;
-        let response = TaskQueue::enqueue_delegation_notification_in_transaction(
+        let message = TaskConversation::insert_text_message_for_thread_in_transaction(
             tx,
             &parent,
+            &target_thread_id,
+            "system",
+            &content,
+        )?;
+        let response = TaskQueue::enqueue_delegation_notification_for_thread_in_transaction(
+            tx,
+            &parent,
+            &target_thread_id,
             &owner,
             message.id,
             &message.timestamp,
@@ -166,11 +191,12 @@ pub(super) fn reconcile_in_transaction(tx: &Transaction<'_>) -> Result<()> {
         tx.execute(
             "INSERT INTO session_events
              (session_id, attempt_id, task_id, thread_id, source_type, source_id, event_type, summary, payload)
-             VALUES (?1, ?2, ?3, COALESCE((SELECT default_thread_id FROM tasks WHERE id=?3), ?3), 'task', ?3, ?6, ?4, ?5)",
+             VALUES (?1, ?2, ?3, ?4, 'task', ?3, ?7, ?5, ?6)",
             params![
                 owner,
                 response,
                 parent,
+                target_thread_id,
                 format!("{heading}: {title}"),
                 details.to_string(),
                 if status == "completed" {
@@ -186,14 +212,20 @@ pub(super) fn reconcile_in_transaction(tx: &Transaction<'_>) -> Result<()> {
     // or any new work. Workflow-owned responses retain their exclusive prompt.
     tx.execute(&format!("INSERT OR IGNORE INTO task_delegation_responses(response_attempt_id,notification_id)
         SELECT q.attempt_id,n.id FROM task_delegation_notifications n
-        JOIN tasks t ON t.id=n.parent_task_id AND t.agent_id=n.parent_agent_id
+        JOIN tasks t ON t.id=n.parent_task_id
+        JOIN tasks child_task ON child_task.id = n.child_task_id
+        LEFT JOIN task_threads pth
+          ON pth.id = json_extract(child_task.context, '$.parent_thread_id')
+         AND pth.task_id = t.id
+         AND pth.status != 'cancelled'
         JOIN ({OUTCOMES}) outcome ON outcome.child_id=n.child_task_id
           AND outcome.parent_id=t.id AND outcome.attempt_id=n.child_attempt_id AND outcome.outcome=n.child_status
-        JOIN task_queue q ON q.task_id=t.id AND q.agent_id=t.agent_id AND q.status='queued'
-          AND COALESCE(q.thread_id, q.task_id)=COALESCE(t.default_thread_id, t.id)
-        JOIN work_attempts a ON a.id=q.attempt_id AND a.session_id=t.agent_id AND a.status='queued'
-          AND COALESCE(a.thread_id, a.task_id)=COALESCE(t.default_thread_id, t.id)
-        WHERE t.status NOT IN ('completed','cancelled')
+        JOIN task_queue q ON q.task_id=t.id AND q.agent_id=n.parent_agent_id AND q.status='queued'
+          AND COALESCE(q.thread_id, q.task_id)=COALESCE(pth.id, t.default_thread_id, t.id)
+        JOIN work_attempts a ON a.id=q.attempt_id AND a.session_id=n.parent_agent_id AND a.status='queued'
+          AND COALESCE(a.thread_id, a.task_id)=COALESCE(pth.id, t.default_thread_id, t.id)
+        WHERE COALESCE(pth.agent_id, t.agent_id)=n.parent_agent_id
+          AND t.status NOT IN ('completed','cancelled')
           AND NOT EXISTS (SELECT 1 FROM connect_work w WHERE w.kind='task_turn' AND w.local_id=t.id)
           AND NOT EXISTS (SELECT 1 FROM workflow_step_executions e WHERE e.continuation_attempt_id=a.id)"), [])?;
     Ok(())
@@ -941,6 +973,8 @@ mod tests {
         db.conn()
             .execute_batch(
                 "PRAGMA foreign_keys = OFF;
+            DROP TRIGGER IF EXISTS dashboard_task_message_insert;
+            DROP TRIGGER IF EXISTS dashboard_task_message_update;
             DROP INDEX idx_task_messages_thread;
             DROP INDEX idx_work_attempts_thread;
             DROP INDEX idx_task_queue_thread;
@@ -951,6 +985,7 @@ mod tests {
             ALTER TABLE session_events DROP COLUMN thread_id;
             ALTER TABLE workflow_step_executions DROP COLUMN thread_id;
             ALTER TABLE task_pull_requests DROP COLUMN thread_id;
+            ALTER TABLE schedules DROP COLUMN continuation_thread_id;
             ALTER TABLE tasks DROP COLUMN default_thread_id;
             ALTER TABLE tasks DROP COLUMN stage;
             DROP TABLE task_threads;

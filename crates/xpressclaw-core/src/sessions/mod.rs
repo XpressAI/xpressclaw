@@ -388,28 +388,28 @@ impl SessionManager {
             let (sql, pivot) = match (after, event_type.is_some()) {
                 (Some(after_id), false) => (
                     "SELECT id, session_id, attempt_id, task_id, source_type, source_id,
-                            event_type, summary, payload, created_at
+                            event_type, summary, payload, created_at, thread_id
                      FROM session_events WHERE session_id = ?1 AND id > ?2
                      ORDER BY id ASC LIMIT ?3",
                     after_id,
                 ),
                 (None, false) => (
                     "SELECT id, session_id, attempt_id, task_id, source_type, source_id,
-                            event_type, summary, payload, created_at
+                            event_type, summary, payload, created_at, thread_id
                      FROM session_events WHERE session_id = ?1 AND id > ?2
                      ORDER BY id DESC LIMIT ?3",
                     -1,
                 ),
                 (Some(after_id), true) => (
                     "SELECT id, session_id, attempt_id, task_id, source_type, source_id,
-                            event_type, summary, payload, created_at
+                            event_type, summary, payload, created_at, thread_id
                      FROM session_events WHERE session_id = ?1 AND id > ?2 AND event_type = ?4
                      ORDER BY id ASC LIMIT ?3",
                     after_id,
                 ),
                 (None, true) => (
                     "SELECT id, session_id, attempt_id, task_id, source_type, source_id,
-                            event_type, summary, payload, created_at
+                            event_type, summary, payload, created_at, thread_id
                      FROM session_events WHERE session_id = ?1 AND id > ?2 AND event_type = ?4
                      ORDER BY id DESC LIMIT ?3",
                     -1,
@@ -794,7 +794,8 @@ impl SessionManager {
                 "SELECT id, session_id, task_id, queue_id, kind, runner, status, prompt,
                         native_session_id, container_id, result, error_message,
                         created_at, started_at, completed_at, context_used, context_size,
-                        trigger_message_id, response_queued_at, response_started_at, error_dismissed_at
+                        trigger_message_id, response_queued_at, response_started_at, error_dismissed_at,
+                        thread_id
                  FROM work_attempts WHERE session_id = ?1",
             );
             let mut values: Vec<Box<dyn rusqlite::types::ToSql>> =
@@ -1658,9 +1659,21 @@ impl SessionManager {
             return Ok("running".to_string());
         }
         let waiting: i64 = conn.query_row(
-            "SELECT EXISTS(SELECT 1 FROM tasks
-             WHERE agent_id = ?1 AND status = 'waiting_for_input' AND hidden=0 AND provenance!='native_plan')
-             OR EXISTS(SELECT 1 FROM work_attempts WHERE session_id=?1 AND status='waiting_for_input')",
+            "SELECT EXISTS(
+                 SELECT 1 FROM task_threads th
+                 JOIN tasks t ON t.id = th.task_id
+                 WHERE COALESCE(th.agent_id, t.agent_id) = ?1
+                   AND th.status = 'waiting_for_input'
+                   AND t.hidden = 0 AND t.provenance != 'native_plan'
+                   AND t.status NOT IN ('completed', 'cancelled')
+             )
+             OR EXISTS(
+                 SELECT 1 FROM tasks t
+                 WHERE t.agent_id = ?1 AND t.status = 'waiting_for_input'
+                   AND t.hidden = 0 AND t.provenance != 'native_plan'
+                   AND NOT EXISTS (SELECT 1 FROM task_threads th WHERE th.task_id = t.id AND th.status = 'waiting_for_input')
+             )
+             OR EXISTS(SELECT 1 FROM work_attempts WHERE session_id = ?1 AND status = 'waiting_for_input')",
             [session_id],
             |row| row.get(0),
         )?;
@@ -1668,15 +1681,30 @@ impl SessionManager {
             return Ok("waiting_for_input".to_string());
         }
         let blocked: i64 = conn.query_row(
-            "SELECT COUNT(*) FROM tasks t
-             WHERE t.agent_id = ?1 AND t.hidden=0 AND t.provenance!='native_plan'
-               AND (t.status='blocked' OR (
-                 t.status IN ('pending','in_progress') AND t.backlog=0
-                 AND (t.start_after IS NULL OR julianday(t.start_after)<=julianday('now'))
-                 AND NOT EXISTS (SELECT 1 FROM task_queue q WHERE q.task_id=t.id AND q.status='running')
-                 AND NOT EXISTS (SELECT 1 FROM task_pull_requests pr WHERE pr.task_id=t.id AND pr.status IN ('waiting','attention'))
-                 AND EXISTS (SELECT 1 FROM tasks child WHERE child.parent_task_id=t.id
-                   AND child.blocks_parent=1 AND child.status IN ('blocked','waiting_for_input','cancelled'))))",
+            "SELECT EXISTS(
+                 SELECT 1 FROM task_threads th
+                 JOIN tasks t ON t.id = th.task_id
+                 WHERE COALESCE(th.agent_id, t.agent_id) = ?1
+                   AND th.status = 'blocked'
+                   AND t.hidden = 0 AND t.provenance != 'native_plan'
+                   AND t.status NOT IN ('completed', 'cancelled')
+             )
+             OR EXISTS(
+                 SELECT 1 FROM tasks t
+                 WHERE t.agent_id = ?1 AND t.hidden = 0 AND t.provenance != 'native_plan'
+                   AND (
+                     (t.status = 'blocked'
+                      AND NOT EXISTS (SELECT 1 FROM task_threads th WHERE th.task_id = t.id AND th.status = 'blocked'))
+                     OR (
+                       t.status IN ('pending', 'in_progress') AND t.backlog = 0
+                       AND (t.start_after IS NULL OR julianday(t.start_after) <= julianday('now'))
+                       AND NOT EXISTS (SELECT 1 FROM task_queue q WHERE q.task_id = t.id AND q.status = 'running')
+                       AND NOT EXISTS (SELECT 1 FROM task_pull_requests pr WHERE pr.task_id = t.id AND pr.status IN ('waiting', 'attention'))
+                       AND EXISTS (SELECT 1 FROM tasks child WHERE child.parent_task_id = t.id
+                         AND child.blocks_parent = 1 AND child.status IN ('blocked', 'waiting_for_input', 'cancelled'))
+                     )
+                   )
+             )",
             [session_id],
             |row| row.get(0),
         )?;

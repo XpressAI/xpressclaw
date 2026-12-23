@@ -887,7 +887,9 @@ fn collect_notification_events(
         if tracker.initialized {
             let prev = tracker.task_statuses.get(&task.id).map(String::as_str);
             if prev != Some(mobile_status) {
-                let (_, last_message_preview) = task_message_summary(state, &task.id);
+                let default_thread_id = task.default_thread_id.as_deref().unwrap_or(&task.id);
+                let (_, last_message_preview) =
+                    task_message_summary(state, &task.id, default_thread_id);
                 if let Some((kind, title, body)) = build_task_event(
                     &config.notifications,
                     task,
@@ -1784,15 +1786,34 @@ fn encode_task_summary(
     }
 
     let pr_url = latest_task_pr_url(state, &task.id);
-    let changed_file_count = task
-        .agent_id
-        .as_deref()
-        .and_then(|agent_id| {
-            xpressclaw_core::tasks::directories::list(&state.db, &task.id, agent_id).ok()
-        })
-        .map(|dirs| dirs.iter().map(|d| d.files.len()).sum::<usize>())
-        .unwrap_or(0);
-    let (message_count, last_message_preview) = task_message_summary(state, &task.id);
+    let changed_file_count: usize = {
+        let mut agent_ids = std::collections::BTreeSet::new();
+        if let Some(agent_id) = task.agent_id.as_deref().filter(|a| !a.is_empty()) {
+            agent_ids.insert(agent_id.to_string());
+        }
+        if let Ok(threads) =
+            xpressclaw_core::tasks::threads::TaskThreadManager::new(state.db.clone()).list(&task.id)
+        {
+            for thread in threads {
+                if thread.status != "cancelled" {
+                    if let Some(agent_id) = thread.agent_id.filter(|a| !a.is_empty()) {
+                        agent_ids.insert(agent_id);
+                    }
+                }
+            }
+        }
+        agent_ids
+            .into_iter()
+            .filter_map(|agent_id| {
+                xpressclaw_core::tasks::directories::list(&state.db, &task.id, &agent_id).ok()
+            })
+            .flat_map(|dirs| dirs.into_iter())
+            .map(|d| d.files.len())
+            .sum()
+    };
+    let default_thread_id = task.default_thread_id.as_deref().unwrap_or(&task.id);
+    let (message_count, last_message_preview) =
+        task_message_summary(state, &task.id, default_thread_id);
     let agent_name = task
         .agent_id
         .as_deref()
@@ -2404,19 +2425,26 @@ fn latest_conversation_assistant_msg_id(state: &AppState, conv_id: &str) -> i64 
     })
 }
 
-fn task_message_summary(state: &AppState, task_id: &str) -> (i64, Option<String>) {
+fn task_message_summary(
+    state: &AppState,
+    task_id: &str,
+    default_thread_id: &str,
+) -> (i64, Option<String>) {
     state.db.with_conn(|conn| {
         let count: i64 = conn
             .query_row(
-                "SELECT COUNT(*) FROM task_messages WHERE task_id = ?1",
-                [task_id],
+                "SELECT COUNT(*) FROM task_messages
+                 WHERE task_id = ?1 AND COALESCE(thread_id, task_id) = ?2",
+                [task_id, default_thread_id],
                 |row| row.get(0),
             )
             .unwrap_or(0);
         let preview: Option<String> = conn
             .query_row(
-                "SELECT content FROM task_messages WHERE task_id = ?1 ORDER BY id DESC LIMIT 1",
-                [task_id],
+                "SELECT content FROM task_messages
+                 WHERE task_id = ?1 AND COALESCE(thread_id, task_id) = ?2
+                 ORDER BY id DESC LIMIT 1",
+                [task_id, default_thread_id],
                 |row| row.get::<_, String>(0),
             )
             .ok()
@@ -2579,12 +2607,13 @@ async fn cmd_task_reply(state: &AppState, payload: &Value) -> Result<Value, Stri
     let task = board.get(task_id).map_err(|e| e.to_string())?;
     let sessions = SessionManager::new(state.db.clone());
 
+    let default_thread_id = task.default_thread_id.as_deref().unwrap_or(task_id);
     let active_attempt = if let Some(agent_id) = task.agent_id.as_ref().filter(|_| !task.backlog) {
         sessions
             .ensure(agent_id, Some(agent_id))
             .map_err(|e| e.to_string())?;
         sessions
-            .task_activity(task_id, None, None, 1, 50)
+            .thread_activity_feed(task_id, default_thread_id, None, None, 1, 50)
             .map_err(|e| e.to_string())?
             .attempts
             .into_iter()

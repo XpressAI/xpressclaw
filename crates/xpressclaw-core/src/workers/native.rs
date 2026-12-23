@@ -1404,12 +1404,13 @@ fn conversation_prompt_boundary(
                 &turn.agent_id,
                 trigger_message_id,
             ),
-            AcpSessionStart::Resume(_) | AcpSessionStart::Fork(_) => queue
-                .last_terminal_trigger_before(
-                    &turn.conversation_id,
-                    &turn.agent_id,
-                    trigger_message_id,
-                ),
+            AcpSessionStart::Resume(_)
+            | AcpSessionStart::Fork(_)
+            | AcpSessionStart::IsolatedFork(_) => queue.last_terminal_trigger_before(
+                &turn.conversation_id,
+                &turn.agent_id,
+                trigger_message_id,
+            ),
         },
         None => Ok(None),
     }
@@ -1761,7 +1762,45 @@ async fn execute_item_once(runtime: NativeAttemptRuntime, item: QueueItem) -> Re
         .ok_or_else(|| Error::AgentNotFound {
             name: item.agent_id.clone(),
         })?;
-    let workflow_command = crate::workflows::commands::for_task(&db, &item.task_id)?;
+    let resolved_thread_id = {
+        let default_tid: String = db
+            .with_conn(|conn| {
+                conn.query_row(
+                    "SELECT COALESCE(default_thread_id, id) FROM tasks WHERE id = ?1",
+                    [&item.task_id],
+                    |row| row.get(0),
+                )
+            })
+            .unwrap_or_else(|_| item.task_id.clone());
+        item.thread_id.clone().unwrap_or(default_tid)
+    };
+    let workflow_command =
+        crate::workflows::commands::for_task(&db, &item.task_id)?.filter(|command| {
+            db.with_conn(|conn| {
+                conn.query_row(
+                    "SELECT EXISTS(
+                         SELECT 1
+                         FROM workflow_step_executions e
+                         JOIN tasks t ON t.id = e.task_id
+                         LEFT JOIN task_threads th
+                           ON th.id = COALESCE(e.thread_id, t.default_thread_id, t.id)
+                          AND th.task_id = t.id
+                         WHERE e.id = ?1
+                           AND e.task_id = ?2
+                           AND COALESCE(e.thread_id, t.default_thread_id, t.id) = ?3
+                           AND COALESCE(th.agent_id, t.agent_id) = ?4
+                     )",
+                    rusqlite::params![
+                        command.execution_id,
+                        item.task_id,
+                        resolved_thread_id,
+                        item.agent_id
+                    ],
+                    |row| row.get::<_, bool>(0),
+                )
+            })
+            .unwrap_or(false)
+        });
     let connected_command =
         crate::connect::ConnectJournal::new(db.clone()).command_for_execution(attempt_id)?;
     let connected = connected_command.is_some();
@@ -2471,10 +2510,22 @@ fn finalize_successful_task_attempt(
         board.update_status(task_id, "waiting_for_input", status_agent)?;
         Ok(Vec::new())
     } else if multi_thread_task {
-        // Multi-thread tasks remain open until the user or an attached workflow
-        // completes the overall work item (ADR-050).
-        board.update_status(task_id, "in_progress", None)?;
-        Ok(Vec::new())
+        // Multi-thread tasks normally remain open until the user or an attached
+        // workflow completes the overall work item (ADR-050). However, if the
+        // task had monitored pull requests and every one is now approved/merged
+        // (for instance when PR approval landed while a sibling thread was still
+        // finishing), re-evaluate completion now that the last attempt retired.
+        let pr_satisfied = crate::workers::github_review::GithubReviewManager::new(db.clone())
+            .has_satisfied_pull_requests(task_id)?;
+        if pr_satisfied && board.subtasks_complete(task_id)? {
+            board.complete_and_roll_up_with(task_id, None, |completed| {
+                advance_workflow(db, &completed.id, "completed", output);
+                Ok(())
+            })
+        } else {
+            board.update_status(task_id, "in_progress", None)?;
+            Ok(Vec::new())
+        }
     } else if board.subtasks_complete(task_id)? {
         board.complete_and_roll_up_with(task_id, Some(agent_id), |completed| {
             advance_workflow(db, &completed.id, "completed", output);
@@ -2960,7 +3011,7 @@ fn session_start(db: &Arc<Database>, item: &QueueItem, runner: &str) -> Result<A
     {
         let source_session =
             sessions.thread_fork_source_session(fork_source_thread_id, &item.agent_id, runner)?;
-        return Ok(source_session.map_or(AcpSessionStart::New, AcpSessionStart::Fork));
+        return Ok(source_session.map_or(AcpSessionStart::New, AcpSessionStart::IsolatedFork));
     }
 
     let thread_start_new = thread
@@ -2982,6 +3033,11 @@ fn session_start(db: &Arc<Database>, item: &QueueItem, runner: &str) -> Result<A
                 .unwrap_or(task.id.as_str())
         })
         .unwrap_or(true);
+    if !is_default_thread {
+        // Non-fork secondary threads with no saved local session start fresh
+        // rather than inheriting another unrelated project conversation.
+        return Ok(AcpSessionStart::New);
+    }
     if is_default_thread {
         if let Some(fork_source_thread_id) = task
             .context
@@ -2996,7 +3052,7 @@ fn session_start(db: &Arc<Database>, item: &QueueItem, runner: &str) -> Result<A
                 &item.agent_id,
                 runner,
             )?;
-            return Ok(source_session.map_or(AcpSessionStart::New, AcpSessionStart::Fork));
+            return Ok(source_session.map_or(AcpSessionStart::New, AcpSessionStart::IsolatedFork));
         }
 
         if let Some(fork_source_task_id) = task
@@ -4058,26 +4114,32 @@ fn requested_session_config_for_thread(
     let mut requested = agent.runner.session_config.clone();
     let mut optional_ids = requested.keys().cloned().collect::<HashSet<_>>();
     let task = TaskBoard::new(db.clone()).get(task_id)?;
-    if let Some(overrides) = task
-        .context
-        .as_ref()
-        .and_then(|context| context.get("session_config"))
-        .and_then(Value::as_object)
-    {
-        for (key, value) in overrides {
-            requested.insert(key.clone(), value.clone());
-            optional_ids.remove(key);
+    let default_thread_id = task.default_thread_id.as_deref().unwrap_or(task_id);
+    let resolved_thread_id = thread_id.unwrap_or(default_thread_id);
+    let is_default_thread = resolved_thread_id == default_thread_id;
+    // Legacy task-level composer overrides belong to Main; secondary threads
+    // may target different ACP runners and must only apply their own
+    // `task_threads.session_config`.
+    if is_default_thread {
+        if let Some(overrides) = task
+            .context
+            .as_ref()
+            .and_then(|context| context.get("session_config"))
+            .and_then(Value::as_object)
+        {
+            for (key, value) in overrides {
+                requested.insert(key.clone(), value.clone());
+                optional_ids.remove(key);
+            }
         }
     }
-    if let Some(resolved_thread_id) = thread_id.or(task.default_thread_id.as_deref()) {
-        if let Ok(thread) = crate::tasks::threads::TaskThreadManager::new(db.clone())
-            .get_for_task(task_id, resolved_thread_id)
-        {
-            if let Some(overrides) = thread.session_config.as_ref().and_then(Value::as_object) {
-                for (key, value) in overrides {
-                    requested.insert(key.clone(), value.clone());
-                    optional_ids.remove(key);
-                }
+    if let Ok(thread) = crate::tasks::threads::TaskThreadManager::new(db.clone())
+        .get_for_task(task_id, resolved_thread_id)
+    {
+        if let Some(overrides) = thread.session_config.as_ref().and_then(Value::as_object) {
+            for (key, value) in overrides {
+                requested.insert(key.clone(), value.clone());
+                optional_ids.remove(key);
             }
         }
     }
@@ -9815,7 +9877,7 @@ flows:
         let fork_attempt = fork_item.attempt_id.as_deref().unwrap();
         assert_eq!(
             session_start(&db, &fork_item, "codex").unwrap(),
-            AcpSessionStart::Fork("main-thread-acp".into())
+            AcpSessionStart::IsolatedFork("main-thread-acp".into())
         );
         assert_eq!(
             build_prompt(&db, &fork_item, fork_attempt).unwrap().content,
@@ -10015,6 +10077,7 @@ flows:
                 title: "Resume the DGX experiment".into(),
                 description: Some("Inspect the results and continue the active goal.".into()),
                 continuation_task_id: Some(original.id.clone()),
+                continuation_thread_id: None,
                 conversation_id: None,
                 quota_gate: None,
             })

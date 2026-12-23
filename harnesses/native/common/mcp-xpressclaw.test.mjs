@@ -47,7 +47,7 @@ test('native environment tools bind ports, task creation and publication to thei
     const names = JSON.parse((await output.next()).value).result.tools.map(tool => tool.name);
     for (const name of ['create_task', 'forward_port', 'expose_port', 'list_port_forwards', 'remove_port_forward', 'publish_task_files']) assert.ok(names.includes(name));
     await call('create_task', { title: 'Delegated work', agent_id: 'reviewer' });
-    assert.deepEqual(requests.at(-1), { url: '/api/environments/atlas/tasks', agent: 'atlas', body: { title: 'Delegated work', agent_id: 'reviewer', parent_task_id: 'parent-task' } });
+    assert.deepEqual(requests.at(-1), { url: '/api/environments/atlas/tasks', agent: 'atlas', body: { title: 'Delegated work', agent_id: 'reviewer', parent_task_id: 'parent-task', parent_thread_id: 'thread-coder' } });
     await call('list_project_agents', { limit: 25, offset: 25 });
     assert.equal(requests.at(-1).url, '/api/environments/atlas/agents?limit=25&offset=25');
     await call('create_task', { title: 'Next quarter', parent_task_id: null, backlog: true, start_after: '2099-01-01T00:00:00Z' });

@@ -168,6 +168,10 @@ pub struct PortableTaskThread {
     pub status: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fork_source_thread_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_config: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_mode: Option<String>,
     #[serde(default)]
     pub sort_order: i32,
     pub created_at: String,
@@ -652,12 +656,24 @@ impl PortableSnapshot {
             }
             validate_optional_text("task stage", task.stage.as_deref(), 500)?;
         }
-        unique_ids(
-            "task thread",
-            self.tasks
-                .iter()
-                .flat_map(|task| task.threads.iter().map(|thread| &thread.id)),
-        )?;
+        // Include both explicit threads and synthesized default threads when
+        // checking uniqueness so a legacy snapshot's default_thread_id cannot
+        // collide with another task's thread ID.
+        let mut all_thread_ids: Vec<&String> = Vec::new();
+        for task in &self.tasks {
+            if task.threads.is_empty() {
+                if let Some(default_tid) = task.default_thread_id.as_ref() {
+                    all_thread_ids.push(default_tid);
+                } else {
+                    all_thread_ids.push(&task.id);
+                }
+            } else {
+                for thread in &task.threads {
+                    all_thread_ids.push(&thread.id);
+                }
+            }
+        }
+        unique_ids("task thread", all_thread_ids.into_iter())?;
         let mut threads_by_task: HashMap<&str, HashSet<&str>> = HashMap::new();
         for task in &self.tasks {
             let mut task_threads = HashSet::new();
@@ -672,6 +688,9 @@ impl PortableSnapshot {
                     thread.agent_id.as_ref(),
                     &agent_ids,
                 )?;
+                if let Some(mode) = thread.session_mode.as_deref() {
+                    validate_text("task thread session_mode", mode, 100, false)?;
+                }
                 validate_timestamp("task thread created_at", &thread.created_at)?;
                 validate_timestamp("task thread updated_at", &thread.updated_at)?;
                 if let Some(completed_at) = thread.completed_at.as_deref() {
@@ -689,12 +708,17 @@ impl PortableSnapshot {
                 }
             }
             if let Some(default_tid) = task.default_thread_id.as_deref() {
-                if !task_threads.is_empty() && !task_threads.contains(default_tid) {
+                if task_threads.is_empty() {
+                    validate_text("task default_thread_id", default_tid, 200, false)?;
+                    task_threads.insert(default_tid);
+                } else if !task_threads.contains(default_tid) {
                     return Err(Error::Sync(format!(
                         "task '{}' default_thread_id '{}' is not in task threads",
                         task.id, default_tid
                     )));
                 }
+            } else if task_threads.is_empty() {
+                task_threads.insert(task.id.as_str());
             }
             threads_by_task.insert(task.id.as_str(), task_threads);
         }
@@ -865,10 +889,9 @@ impl PortableSnapshot {
         )?;
         for message in &self.task_messages {
             if let Some(thread_id) = message.thread_id.as_deref() {
-                let valid_thread = thread_id == message.task_id
-                    || threads_by_task
-                        .get(message.task_id.as_str())
-                        .is_some_and(|threads| threads.contains(thread_id));
+                let valid_thread = threads_by_task
+                    .get(message.task_id.as_str())
+                    .is_some_and(|threads| threads.contains(thread_id));
                 if !valid_thread {
                     return Err(Error::Sync(format!(
                         "task message '{}' references unknown thread '{}'",

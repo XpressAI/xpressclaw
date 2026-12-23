@@ -320,8 +320,8 @@ fn export_transaction(
     let raw_threads = query_records(
         connection,
         "SELECT th.task_id, th.id, th.title, th.kind, th.agent_id, th.status,
-                th.fork_source_thread_id, th.sort_order, th.created_at, th.updated_at,
-                th.completed_at
+                th.fork_source_thread_id, th.session_config, th.context,
+                th.sort_order, th.created_at, th.updated_at, th.completed_at
          FROM task_threads th
          JOIN tasks t ON t.id = th.task_id
          WHERE t.project_id = ?1 AND t.hidden = 0 AND UPPER(t.task_type) <> 'IDLE'
@@ -329,6 +329,19 @@ fn export_transaction(
          ORDER BY th.task_id, th.sort_order, th.created_at, th.id",
         [&manifest.project_id],
         |row| {
+            let session_config_raw: Option<String> = row.get(7)?;
+            let context_raw: Option<String> = row.get(8)?;
+            let session_config = session_config_raw
+                .as_deref()
+                .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok());
+            let session_mode = context_raw
+                .as_deref()
+                .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok())
+                .and_then(|ctx| {
+                    ctx.get("session_mode")
+                        .and_then(|v| v.as_str())
+                        .map(str::to_string)
+                });
             Ok((
                 row.get::<_, String>(0)?,
                 PortableTaskThread {
@@ -338,10 +351,12 @@ fn export_transaction(
                     agent_id: row.get(4)?,
                     status: row.get(5)?,
                     fork_source_thread_id: row.get(6)?,
-                    sort_order: row.get(7)?,
-                    created_at: row.get(8)?,
-                    updated_at: row.get(9)?,
-                    completed_at: row.get(10)?,
+                    session_config,
+                    session_mode,
+                    sort_order: row.get(9)?,
+                    created_at: row.get(10)?,
+                    updated_at: row.get(11)?,
+                    completed_at: row.get(12)?,
                 },
             ))
         },
@@ -1150,6 +1165,25 @@ fn validate_local_scopes(connection: &Connection, snapshot: &PortableSnapshot) -
             &task.id,
             &snapshot.project.id,
         )?;
+        let default_tid = task.default_thread_id.as_deref().unwrap_or(&task.id);
+        let thread_ids = std::iter::once(default_tid)
+            .chain(task.threads.iter().map(|thread| thread.id.as_str()));
+        for tid in thread_ids {
+            let existing_task: Option<String> = connection
+                .query_row(
+                    "SELECT task_id FROM task_threads WHERE id = ?1",
+                    [tid],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            if let Some(existing_task_id) = existing_task {
+                if existing_task_id != task.id {
+                    return Err(Error::Sync(format!(
+                        "task thread '{tid}' belongs to a different local task '{existing_task_id}'"
+                    )));
+                }
+            }
+        }
     }
     for conversation in &snapshot.conversations {
         reject_foreign_owner(
@@ -1401,7 +1435,8 @@ fn import_tasks(connection: &Connection, snapshot: &PortableSnapshot) -> Result<
                     agent_id = excluded.agent_id,
                     status = excluded.status,
                     updated_at = excluded.updated_at,
-                    completed_at = excluded.completed_at",
+                    completed_at = excluded.completed_at
+                 WHERE task_threads.task_id = excluded.task_id",
                 params![
                     default_thread_id,
                     task.id,
@@ -1430,19 +1465,31 @@ fn import_tasks(connection: &Connection, snapshot: &PortableSnapshot) -> Result<
             )?;
         }
         for thread in &task.threads {
+            let session_config_json = thread
+                .session_config
+                .as_ref()
+                .map(serde_json::to_string)
+                .transpose()?;
+            let context_json = thread
+                .session_mode
+                .as_deref()
+                .map(|mode| serde_json::json!({ "session_mode": mode }).to_string());
             connection.execute(
                 "INSERT INTO task_threads
                     (id, task_id, title, kind, agent_id, status, fork_source_thread_id,
-                     sort_order, created_at, updated_at, completed_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, NULL, ?7, ?8, ?9, ?10)
+                     session_config, context, sort_order, created_at, updated_at, completed_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, NULL, ?7, ?8, ?9, ?10, ?11, ?12)
                  ON CONFLICT(id) DO UPDATE SET
                     title = excluded.title,
                     kind = excluded.kind,
                     agent_id = excluded.agent_id,
                     status = excluded.status,
+                    session_config = COALESCE(excluded.session_config, task_threads.session_config),
+                    context = COALESCE(excluded.context, task_threads.context),
                     sort_order = excluded.sort_order,
                     updated_at = excluded.updated_at,
-                    completed_at = excluded.completed_at",
+                    completed_at = excluded.completed_at
+                 WHERE task_threads.task_id = excluded.task_id",
                 params![
                     thread.id,
                     task.id,
@@ -1450,6 +1497,8 @@ fn import_tasks(connection: &Connection, snapshot: &PortableSnapshot) -> Result<
                     thread.kind,
                     thread.agent_id,
                     thread.status,
+                    session_config_json,
+                    context_json,
                     thread.sort_order,
                     thread.created_at,
                     thread.updated_at,
@@ -1460,8 +1509,8 @@ fn import_tasks(connection: &Connection, snapshot: &PortableSnapshot) -> Result<
         for thread in &task.threads {
             if thread.fork_source_thread_id.is_some() {
                 connection.execute(
-                    "UPDATE task_threads SET fork_source_thread_id = ?1 WHERE id = ?2",
-                    params![thread.fork_source_thread_id, thread.id],
+                    "UPDATE task_threads SET fork_source_thread_id = ?1 WHERE id = ?2 AND task_id = ?3",
+                    params![thread.fork_source_thread_id, thread.id, task.id],
                 )?;
             }
         }

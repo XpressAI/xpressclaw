@@ -61,6 +61,30 @@ pub(super) const ELIGIBLE: &str = "
     AND (t.start_after IS NULL OR julianday(t.start_after) <= julianday(?1))
     AND NOT EXISTS (SELECT 1 FROM projects p WHERE p.id = t.project_id AND p.deletion_started_at IS NOT NULL)
     AND NOT EXISTS (
+      SELECT 1 FROM agents exec_agent
+      WHERE exec_agent.id = q.agent_id
+        AND t.project_id IS NOT NULL
+        AND exec_agent.project_id IS NOT NULL
+        AND exec_agent.project_id != t.project_id
+    )
+    AND (
+      COALESCE(candidate.thread_id, q.thread_id) IS NULL
+      OR EXISTS (
+        SELECT 1 FROM task_threads th
+        WHERE th.id = COALESCE(candidate.thread_id, q.thread_id)
+          AND th.task_id = t.id
+          AND th.status != 'cancelled'
+          AND candidate.session_id = CASE
+              WHEN th.id = COALESCE(t.default_thread_id, t.id) THEN COALESCE(t.agent_id, th.agent_id)
+              ELSE COALESCE(th.agent_id, t.agent_id)
+          END
+          AND q.agent_id = CASE
+              WHEN th.id = COALESCE(t.default_thread_id, t.id) THEN COALESCE(t.agent_id, th.agent_id)
+              ELSE COALESCE(th.agent_id, t.agent_id)
+          END
+      )
+    )
+    AND NOT EXISTS (
       SELECT 1 FROM task_dependencies d JOIN tasks dependency ON dependency.id = d.depends_on_id
       WHERE d.task_id = t.id AND dependency.status != 'completed'
     )
@@ -79,8 +103,14 @@ pub(super) const ELIGIBLE: &str = "
           WHERE th.id = COALESCE(candidate.thread_id, q.thread_id)
             AND th.task_id = t.id
             AND th.status != 'cancelled'
-            AND candidate.session_id = COALESCE(th.agent_id, t.agent_id)
-            AND q.agent_id = COALESCE(th.agent_id, t.agent_id)
+            AND candidate.session_id = CASE
+                WHEN th.id = COALESCE(t.default_thread_id, t.id) THEN COALESCE(t.agent_id, th.agent_id)
+                ELSE COALESCE(th.agent_id, t.agent_id)
+            END
+            AND q.agent_id = CASE
+                WHEN th.id = COALESCE(t.default_thread_id, t.id) THEN COALESCE(t.agent_id, th.agent_id)
+                ELSE COALESCE(th.agent_id, t.agent_id)
+            END
         )
       )
       AND EXISTS (SELECT 1 FROM task_messages message
@@ -460,8 +490,19 @@ impl TaskPlanner {
             // task identity. Existing queued work is coalesced by enqueue.
             if matches!(request.change, PlanningAction::Queue | PlanningAction::Schedule { .. } | PlanningAction::Assign { .. }) {
                 let updated = read_planning(&tx, id)?;
-                if let Some(agent_id) = updated.task.agent_id.as_deref().filter(|_| !updated.task.backlog) {
-                    TaskQueue::enqueue_in_transaction(&tx, id, agent_id)?;
+                let has_other_queued_or_running: bool = if matches!(request.change, PlanningAction::Assign { .. }) {
+                    false
+                } else {
+                    tx.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM task_queue WHERE task_id = ?1 AND status IN ('queued', 'running'))",
+                        [id],
+                        |row| row.get(0),
+                    )?
+                };
+                if !has_other_queued_or_running {
+                    if let Some(agent_id) = updated.task.agent_id.as_deref().filter(|_| !updated.task.backlog) {
+                        TaskQueue::enqueue_in_transaction(&tx, id, agent_id)?;
+                    }
                 }
             }
             let updated = read_planning(&tx, id)?;

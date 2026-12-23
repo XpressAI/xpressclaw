@@ -1539,12 +1539,64 @@ impl TaskBoard {
         })
     }
 
-    /// Close all non-terminal local descendant subtasks beneath `task_id` and
-    /// retire any open attempts/queued turns on `task_id` itself when a user
-    /// explicitly overrides completion on the Task (ADR-050). Returns
-    /// `(closed_child_ids, attempts_to_interrupt)` so the caller can release
-    /// live workers and elicitations cleanly before completing `task_id`.
-    pub fn force_prepare_completion(&self, task_id: &str) -> Result<(Vec<String>, Vec<String>)> {
+    /// Verify non-overridable completion gates before running destructive
+    /// force-completion cleanup (ADR-050).
+    pub fn ensure_force_completable(&self, task_id: &str) -> Result<()> {
+        self.db
+            .with_conn(|conn| Self::ensure_force_completable_on_conn(conn, task_id))
+    }
+
+    fn ensure_force_completable_on_conn(conn: &rusqlite::Connection, task_id: &str) -> Result<()> {
+        let parent_review_required: bool = conn
+            .query_row(
+                "SELECT parent_review_required FROM tasks WHERE id = ?1",
+                [task_id],
+                |row| row.get(0),
+            )
+            .optional()?
+            .ok_or_else(|| Error::TaskNotFound {
+                id: task_id.to_string(),
+            })?;
+        if parent_review_required {
+            return Err(Error::Task(
+                "The parent Agent must review and accept this delegated result before completion"
+                    .into(),
+            ));
+        }
+        let has_connected_blocker: bool = conn.query_row(
+            "WITH RECURSIVE descendants(id) AS (
+                 SELECT id FROM tasks WHERE parent_task_id = ?1 AND blocks_parent = 1 AND status != 'completed'
+                 UNION ALL
+                 SELECT t.id FROM tasks t
+                 JOIN descendants d ON t.parent_task_id = d.id
+                 WHERE t.blocks_parent = 1 AND t.status != 'completed'
+             )
+             SELECT EXISTS(
+                 SELECT 1 FROM descendants d
+                 JOIN connect_work w ON w.kind = 'task_turn' AND w.local_id = d.id
+             )",
+            [task_id],
+            |row| row.get(0),
+        )?;
+        if has_connected_blocker {
+            return Err(Error::Task(
+                "cannot force-complete while a connected blocking child task is still open".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Close all non-terminal local descendant subtasks beneath `task_id`,
+    /// retire open attempts, queued turns, active PR monitors, and cancelled
+    /// blocking-child gates, and mark `task_id` completed in one atomic
+    /// transaction so no worker can acquire a new lease afterwards (ADR-050).
+    /// Returns `(completed_task, closed_child_ids, raced_live_attempts)` where
+    /// each live attempt tuple is `(attempt_id, session_id, queue_id, has_container)`.
+    #[allow(clippy::type_complexity)]
+    pub fn force_complete_in_transaction(
+        &self,
+        task_id: &str,
+    ) -> Result<(Task, Vec<String>, Vec<(String, String, Option<i64>, bool)>)> {
         let now = Utc::now()
             .naive_utc()
             .format("%Y-%m-%d %H:%M:%S")
@@ -1554,6 +1606,7 @@ impl TaskBoard {
                 conn,
                 rusqlite::TransactionBehavior::Immediate,
             )?;
+            Self::ensure_force_completable_on_conn(&transaction, task_id)?;
             let mut stmt = transaction.prepare(
                 "WITH RECURSIVE descendants(id) AS (
                      SELECT id FROM tasks WHERE parent_task_id = ?1
@@ -1575,23 +1628,30 @@ impl TaskBoard {
                 .collect::<std::result::Result<_, _>>()?;
             drop(stmt);
 
-            let mut attempts_to_interrupt = Vec::new();
+            let mut raced_live_attempts = Vec::new();
             let mut collect_and_cancel_attempts = |target_task_id: &str,
                                                    reason: &str,
                                                    queue_reason: &str|
              -> Result<()> {
                 let mut astmt = transaction.prepare(
-                    "SELECT id, status FROM work_attempts
+                    "SELECT id, session_id, queue_id, container_id, status FROM work_attempts
                      WHERE task_id = ?1
                        AND status IN ('queued', 'preparing', 'running', 'waiting_for_input', 'review')",
                 )?;
-                let open_attempts: Vec<(String, String)> = astmt
-                    .query_map([target_task_id], |row| Ok((row.get(0)?, row.get(1)?)))?
+                let open_attempts: Vec<(String, String, Option<i64>, Option<String>, String)> = astmt
+                    .query_map([target_task_id], |row| {
+                        Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?))
+                    })?
                     .collect::<std::result::Result<_, _>>()?;
                 drop(astmt);
-                for (attempt_id, status) in open_attempts {
+                for (attempt_id, session_id, queue_id, container_id, status) in open_attempts {
                     if status != "queued" {
-                        attempts_to_interrupt.push(attempt_id.clone());
+                        raced_live_attempts.push((
+                            attempt_id.clone(),
+                            session_id,
+                            queue_id,
+                            container_id.is_some(),
+                        ));
                     }
                     transaction.execute(
                         "UPDATE work_attempts
@@ -1609,6 +1669,18 @@ impl TaskBoard {
                          harness_response = ?1
                      WHERE task_id = ?2 AND status = 'queued'",
                     rusqlite::params![queue_reason, target_task_id],
+                )?;
+                transaction.execute(
+                    "DELETE FROM task_pull_requests
+                     WHERE task_id = ?1 AND number = 0",
+                    [target_task_id],
+                )?;
+                transaction.execute(
+                    "UPDATE task_pull_requests
+                     SET status = 'cancelled', next_poll_at = NULL,
+                         last_checked_at = ?1, last_error = NULL
+                     WHERE task_id = ?2 AND status NOT IN ('approved', 'merged', 'cancelled')",
+                    rusqlite::params![Utc::now().to_rfc3339(), target_task_id],
                 )?;
                 Ok(())
             };
@@ -1637,17 +1709,45 @@ impl TaskBoard {
                 )?;
             }
 
+            // Clear blocking-parent flags on already-cancelled local children so
+            // cancelled work cannot keep the force-completed parent blocked.
+            transaction.execute(
+                "UPDATE tasks
+                 SET blocks_parent = 0, updated_at = ?1
+                 WHERE parent_task_id = ?2
+                   AND blocks_parent = 1
+                   AND status = 'cancelled'
+                   AND NOT EXISTS (
+                       SELECT 1 FROM connect_work w
+                       WHERE w.kind = 'task_turn' AND w.local_id = tasks.id
+                   )",
+                rusqlite::params![now, task_id],
+            )?;
+
             collect_and_cancel_attempts(task_id, "Completed by user", "completed by user")?;
+            Self::defer_reported_subtasks_on_conn(&transaction, task_id, "task_completed", &now)?;
             transaction.execute(
-                "UPDATE tasks SET active_attempt_id = NULL, updated_at = ?1 WHERE id = ?2",
+                "UPDATE tasks
+                 SET status = 'completed',
+                     completed_at = COALESCE(completed_at, ?1),
+                     active_attempt_id = NULL,
+                     updated_at = ?1
+                 WHERE id = ?2",
                 rusqlite::params![now, task_id],
             )?;
-            transaction.execute(
-                "UPDATE task_threads SET active_attempt_id = NULL, updated_at = ?1 WHERE task_id = ?2",
-                rusqlite::params![now, task_id],
+            crate::tasks::threads::TaskThreadManager::close_open_threads_in_transaction(
+                &transaction,
+                task_id,
+                "completed",
+                &now,
             )?;
+            let task = transaction.query_row(
+                "SELECT * FROM tasks WHERE id = ?1",
+                [task_id],
+                |row| Ok(row_to_task(row)),
+            )??;
             transaction.commit()?;
-            Ok((child_ids, attempts_to_interrupt))
+            Ok((task, child_ids, raced_live_attempts))
         })
     }
 
@@ -1919,7 +2019,7 @@ impl TaskBoard {
         tasks: &[BatchTaskInput],
         parent_task_id: Option<&str>,
     ) -> Result<Vec<Task>> {
-        self.create_batch_inner(tasks, parent_task_id, None)
+        self.create_batch_inner(tasks, parent_task_id, None, None)
     }
 
     /// Commit a manager's complete plan and its queue entries together.
@@ -1929,13 +2029,24 @@ impl TaskBoard {
         parent_task_id: Option<&str>,
         creator: &str,
     ) -> Result<Vec<Task>> {
-        self.create_batch_inner(tasks, parent_task_id, Some(creator))
+        self.create_batch_inner(tasks, parent_task_id, None, Some(creator))
+    }
+
+    pub fn create_batch_for_agent_thread(
+        &self,
+        tasks: &[BatchTaskInput],
+        parent_task_id: Option<&str>,
+        parent_thread_id: Option<&str>,
+        creator: &str,
+    ) -> Result<Vec<Task>> {
+        self.create_batch_inner(tasks, parent_task_id, parent_thread_id, Some(creator))
     }
 
     fn create_batch_inner(
         &self,
         tasks: &[BatchTaskInput],
         parent_task_id: Option<&str>,
+        parent_thread_id: Option<&str>,
         creator: Option<&str>,
     ) -> Result<Vec<Task>> {
         if tasks.is_empty() || tasks.len() > 100 {
@@ -1957,6 +2068,26 @@ impl TaskBoard {
                     return Err(Error::ProjectAccess("Parent task was not found in the current Project".into()));
                 }
             }
+            let validated_parent_thread = if let (Some(parent), Some(tid)) = (
+                parent_task_id,
+                parent_thread_id
+                    .map(str::trim)
+                    .filter(|v| !v.is_empty()),
+            ) {
+                let valid: bool = tx.query_row(
+                    "SELECT EXISTS(
+                         SELECT 1 FROM task_threads th
+                         JOIN tasks t ON t.id = th.task_id
+                         WHERE th.id = ?1 AND th.task_id = ?2 AND th.status != 'cancelled'
+                           AND (?3 IS NULL OR COALESCE(th.agent_id, t.agent_id) = ?3)
+                     )",
+                    rusqlite::params![tid, parent, creator],
+                    |row| row.get(0),
+                )?;
+                valid.then(|| tid.to_string())
+            } else {
+                None
+            };
             let mut references = std::collections::HashMap::new();
             let mut ids = Vec::new();
             for input in tasks {
@@ -1969,6 +2100,9 @@ impl TaskBoard {
                 let mut context = serde_json::json!({
                     "session_mode": if input.new_session { "new" } else { "continue" },
                 });
+                if let Some(ref tid) = validated_parent_thread {
+                    context["parent_thread_id"] = serde_json::json!(tid);
+                }
                 if let Some(project) = &project {
                     let assigned = input.agent_id.as_deref().or(creator).unwrap();
                     if !tx.query_row("SELECT EXISTS(SELECT 1 FROM agents WHERE id=?1 AND project_id=?2)",
@@ -2122,6 +2256,14 @@ fn ensure_task_hierarchy_project(
                 OR EXISTS (
                     SELECT 1 FROM agents
                     WHERE agents.id = tasks.agent_id
+                      AND agents.project_id IS NOT NULL
+                      AND agents.project_id <> ?2
+                )
+                OR EXISTS (
+                    SELECT 1 FROM task_threads th
+                    JOIN agents ON agents.id = th.agent_id
+                    WHERE th.task_id = tasks.id
+                      AND th.status != 'cancelled'
                       AND agents.project_id IS NOT NULL
                       AND agents.project_id <> ?2
                 )
@@ -2331,14 +2473,32 @@ pub(super) fn refresh_logical_session_status(
     )?;
     let waiting_task: bool = conn.query_row(
         "SELECT EXISTS(
-            SELECT 1 FROM tasks WHERE agent_id = ?1 AND status = 'waiting_for_input'
+             SELECT 1 FROM task_threads th
+             JOIN tasks t ON t.id = th.task_id
+             WHERE COALESCE(th.agent_id, t.agent_id) = ?1
+               AND th.status = 'waiting_for_input'
+               AND t.status NOT IN ('completed', 'cancelled')
+         )
+         OR EXISTS(
+             SELECT 1 FROM tasks t
+             WHERE t.agent_id = ?1 AND t.status = 'waiting_for_input'
+               AND NOT EXISTS (SELECT 1 FROM task_threads th WHERE th.task_id = t.id AND th.status = 'waiting_for_input')
          )",
         [session_id],
         |row| row.get(0),
     )?;
     let blocked_task: bool = conn.query_row(
         "SELECT EXISTS(
-            SELECT 1 FROM tasks WHERE agent_id = ?1 AND status = 'blocked'
+             SELECT 1 FROM task_threads th
+             JOIN tasks t ON t.id = th.task_id
+             WHERE COALESCE(th.agent_id, t.agent_id) = ?1
+               AND th.status = 'blocked'
+               AND t.status NOT IN ('completed', 'cancelled')
+         )
+         OR EXISTS(
+             SELECT 1 FROM tasks t
+             WHERE t.agent_id = ?1 AND t.status = 'blocked'
+               AND NOT EXISTS (SELECT 1 FROM task_threads th WHERE th.task_id = t.id AND th.status = 'blocked')
          )",
         [session_id],
         |row| row.get(0),

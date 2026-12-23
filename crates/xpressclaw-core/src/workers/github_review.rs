@@ -143,16 +143,37 @@ impl GithubReviewManager {
                 agent_id,
                 thread_id,
             )?;
+            // Clean up any retired number=0 sentinel before checking for an active gate.
+            transaction.execute(
+                "DELETE FROM task_pull_requests
+                 WHERE task_id = ?1 AND owner = ?2 AND repo = ?3 AND number = 0
+                   AND status NOT IN ('waiting', 'attention')",
+                rusqlite::params![task_id, owner, repo],
+            )?;
             let existing = transaction
                 .query_row(
-                    "SELECT url, registration_key FROM task_pull_requests
-                     WHERE task_id = ?1 AND owner = ?2 AND repo = ?3 AND number = 0",
+                    "SELECT url, registration_key, agent_id, thread_id FROM task_pull_requests
+                     WHERE task_id = ?1 AND owner = ?2 AND repo = ?3 AND number = 0
+                       AND status IN ('waiting', 'attention')",
                     rusqlite::params![task_id, owner, repo],
-                    |row| Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?)),
+                    |row| {
+                        Ok((
+                            row.get::<_, String>(0)?,
+                            row.get::<_, Option<String>>(1)?,
+                            row.get::<_, String>(2)?,
+                            row.get::<_, Option<String>>(3)?,
+                        ))
+                    },
                 )
                 .optional()?;
-            if let Some((existing_id, existing_key)) = existing {
-                if existing_key.as_deref() != Some(registration_key) {
+            if let Some((existing_id, existing_key, existing_agent, existing_thread)) = existing {
+                if existing_key.as_deref() != Some(registration_key)
+                    || existing_agent != agent_id
+                    || existing_thread
+                        .as_deref()
+                        .unwrap_or(task_id)
+                        != resolved_thread_id
+                {
                     return Err(Error::Task(
                         "another pull-request publication is still awaiting durable registration; retry that pull request before publishing a different one"
                             .into(),
@@ -219,11 +240,13 @@ impl GithubReviewManager {
         validate_registration_id(registration_id)?;
         validate_registration_key(registration_key)?;
         let (owner, repo) = parse_repository(repository)?;
+        let requested_thread = thread_id.map(str::trim).filter(|v| !v.is_empty());
         self.db.with_conn(|conn| {
             conn.execute(
                 "DELETE FROM task_pull_requests
                  WHERE task_id = ?1 AND agent_id = ?2 AND owner = ?3 AND repo = ?4
-                   AND number = 0 AND url = ?5 AND registration_key = ?6",
+                   AND number = 0 AND url = ?5 AND registration_key = ?6
+                   AND (?7 IS NULL OR COALESCE(thread_id, task_id) = ?7)",
                 rusqlite::params![
                     task_id,
                     agent_id,
@@ -231,6 +254,7 @@ impl GithubReviewManager {
                     repo,
                     registration_id,
                     registration_key,
+                    requested_thread,
                 ],
             )?;
             Ok::<_, Error>(())
@@ -334,7 +358,8 @@ impl GithubReviewManager {
                     .query_row(
                         "SELECT thread_id FROM task_pull_requests
                          WHERE task_id = ?1 AND agent_id = ?2 AND owner = ?3 AND repo = ?4
-                           AND number = 0 AND url = ?5 AND registration_key = ?6",
+                           AND number = 0 AND url = ?5 AND registration_key = ?6
+                           AND status IN ('waiting', 'attention')",
                         rusqlite::params![
                             task_id,
                             agent_id,
@@ -352,9 +377,37 @@ impl GithubReviewManager {
                             .into(),
                     ));
                 };
-                if thread_id.is_none() {
-                    if let Some(sentinel_tid) = sentinel_thread_id {
-                        resolved_thread_id = sentinel_tid;
+                if let Some(sentinel_tid) = sentinel_thread_id {
+                    if thread_id.is_some() && sentinel_tid != resolved_thread_id {
+                        return Err(Error::Task(
+                            "pull-request registration gate belongs to a different thread".into(),
+                        ));
+                    }
+                    resolved_thread_id = sentinel_tid;
+                }
+            }
+            // Prevent a different thread from hijacking an active PR monitor.
+            let existing_owner: Option<(Option<String>, String)> = transaction
+                .query_row(
+                    "SELECT thread_id, status FROM task_pull_requests
+                     WHERE task_id = ?1 AND owner = ?2 AND repo = ?3 AND number = ?4",
+                    rusqlite::params![
+                        task_id,
+                        expected_owner,
+                        expected_repo,
+                        pull_request.number as i64,
+                    ],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .optional()?;
+            if let Some((existing_tid, existing_status)) = existing_owner {
+                if existing_status != "cancelled" {
+                    let existing_resolved = existing_tid.as_deref().unwrap_or(task_id);
+                    if existing_resolved != resolved_thread_id {
+                        return Err(Error::Task(
+                            "pull request is already monitored by another thread on this task"
+                                .into(),
+                        ));
                     }
                 }
             }
@@ -364,7 +417,11 @@ impl GithubReviewManager {
                      started_at, expires_at, next_poll_at, poll_interval_seconds)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'waiting', ?8, ?9, ?10, ?11)
                  ON CONFLICT(task_id, owner, repo, number) DO UPDATE SET
-                    thread_id = COALESCE(excluded.thread_id, task_pull_requests.thread_id),
+                    thread_id = CASE
+                        WHEN task_pull_requests.status = 'cancelled'
+                            THEN excluded.thread_id
+                        ELSE COALESCE(task_pull_requests.thread_id, excluded.thread_id)
+                    END,
                     agent_id = excluded.agent_id,
                     url = excluded.url,
                     status = CASE
@@ -438,6 +495,25 @@ impl GithubReviewManager {
     ) -> Result<()> {
         self.db.with_conn(|conn| {
             validate_registration_task_in_connection(conn, task_id, agent_id, thread_id).map(|_| ())
+        })
+    }
+
+    /// Whether the task has at least one approved/merged pull request and no
+    /// remaining unsatisfied (waiting/attention) pull requests.
+    pub fn has_satisfied_pull_requests(&self, task_id: &str) -> Result<bool> {
+        self.db.with_conn(|conn| {
+            conn.query_row(
+                "SELECT EXISTS(
+                     SELECT 1 FROM task_pull_requests
+                     WHERE task_id = ?1 AND status IN ('approved', 'merged')
+                 ) AND NOT EXISTS(
+                     SELECT 1 FROM task_pull_requests
+                     WHERE task_id = ?1 AND status NOT IN ('approved', 'merged', 'cancelled')
+                 )",
+                [task_id],
+                |row| row.get(0),
+            )
+            .map_err(Error::from)
         })
     }
 
@@ -1032,10 +1108,11 @@ fn enqueue_review_follow_up(
         "Automated GitHub review follow-up for {}\n\n{}\n\nInspect the entire pull request, all unresolved review threads, conversation comments, requested changes, and CI—not just the activity quoted above. Address every actionable comment, run the relevant validation, commit and push the fixes, reply to reviewers, and resolve each thread once its fix is published. Keep the pull request ready for review. If the configured automated reviewer requires an explicit re-review request after fixes, send it (for example, comment `@codex review`). Do not mark this task complete while it awaits review; XpressClaw will continue monitoring until the pull request is approved or merged.",
         item.url, activity
     );
-    let Some((agent_id, _)) = TaskQueue::new(db.clone()).enqueue_review_follow_up_for_thread(
+    let Some((agent_id, _)) = TaskQueue::new(db.clone()).enqueue_review_follow_up_for_pr(
         &item.task_id,
-        item.thread_id.as_deref(),
-        Some(&item.agent_id),
+        &item.owner,
+        &item.repo,
+        item.number as i64,
         &message,
     )?
     else {

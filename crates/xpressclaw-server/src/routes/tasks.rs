@@ -765,7 +765,7 @@ async fn create_task_thread(
     Json(req): Json<CreateThreadInput>,
 ) -> Result<(StatusCode, Json<Value>), (StatusCode, Json<Value>)> {
     let board = TaskBoard::new(state.db.clone());
-    let task = board.get(&id).map_err(|e| match &e {
+    let _task = board.get(&id).map_err(|e| match &e {
         xpressclaw_core::error::Error::TaskNotFound { .. } => (
             StatusCode::NOT_FOUND,
             Json(json!({ "error": e.to_string() })),
@@ -861,7 +861,7 @@ async fn create_task_thread(
     let mut queued = false;
     if let Some(prompt_text) = combined_prompt {
         let conv = TaskConversation::new(state.db.clone());
-        let agent_for_dispatch = thread.agent_id.as_deref().filter(|_| !task.backlog);
+        let agent_for_dispatch = thread.agent_id.as_deref();
         if let Some(agent_id) = agent_for_dispatch {
             SessionManager::new(state.db.clone())
                 .ensure(agent_id, Some(agent_id))
@@ -917,7 +917,7 @@ async fn fork_task_thread(
     Json(req): Json<ForkThreadInput>,
 ) -> Result<(StatusCode, Json<Value>), (StatusCode, Json<Value>)> {
     let board = TaskBoard::new(state.db.clone());
-    let task = board.get(&id).map_err(|e| match &e {
+    let _task = board.get(&id).map_err(|e| match &e {
         xpressclaw_core::error::Error::TaskNotFound { .. } => (
             StatusCode::NOT_FOUND,
             Json(json!({ "error": e.to_string() })),
@@ -1017,7 +1017,7 @@ async fn fork_task_thread(
         .add_user_message_for_thread_with_attachments_and_enqueue(
             &id,
             Some(&created.id),
-            (!task.backlog).then_some(agent_id.as_str()),
+            Some(agent_id.as_str()),
             &prompt,
             &[],
         )
@@ -1132,9 +1132,19 @@ async fn update_task_status(
     }
     if req.status == "completed" {
         if req.force {
-            // Interrupt and stop live workers/containers *before* terminalizing
-            // their attempts in SQL, because `interrupt_attempt` returns early
-            // for attempts that are already marked cancelled.
+            // Check non-overridable gates before stopping live workers or mutating state.
+            board.ensure_force_completable(&id).map_err(|e| match &e {
+                xpressclaw_core::error::Error::TaskNotFound { .. } => (
+                    StatusCode::NOT_FOUND,
+                    Json(json!({ "error": e.to_string() })),
+                ),
+                xpressclaw_core::error::Error::Task(_) => (
+                    StatusCode::CONFLICT,
+                    Json(json!({ "error": e.to_string() })),
+                ),
+                _ => internal_error(e),
+            })?;
+            // Interrupt live workers/containers *before* terminalizing attempts.
             let (live_children, live_attempts) = board
                 .list_active_attempts_for_force_completion(&id)
                 .map_err(internal_error)?;
@@ -1145,16 +1155,114 @@ async fn update_task_status(
             for attempt_id in live_attempts {
                 let _ = state.interrupt_attempt(&attempt_id).await;
             }
-            let (closed_children, raced_attempts) = board
-                .force_prepare_completion(&id)
-                .map_err(internal_error)?;
+            // Atomically fence new admissions, retire descendants/PR monitors, and
+            // mark the task completed in a single transaction.
+            let (completed_task, closed_children, raced_live_attempts) = board
+                .force_complete_in_transaction(&id)
+                .map_err(|e| match &e {
+                    xpressclaw_core::error::Error::TaskNotFound { .. } => (
+                        StatusCode::NOT_FOUND,
+                        Json(json!({ "error": e.to_string() })),
+                    ),
+                    xpressclaw_core::error::Error::Task(_) => (
+                        StatusCode::CONFLICT,
+                        Json(json!({ "error": e.to_string() })),
+                    ),
+                    _ => internal_error(e),
+                })?;
             state.elicitations.cancel_task(&id);
             for child_id in closed_children {
                 state.elicitations.cancel_task(&child_id);
             }
-            for attempt_id in raced_attempts {
-                let _ = state.interrupt_attempt(&attempt_id).await;
+            if !raced_live_attempts.is_empty() {
+                let sessions = SessionManager::new(state.db.clone());
+                let mut sessions_to_stop = std::collections::BTreeMap::<String, bool>::new();
+                for (attempt_id, session_id, _, has_container) in &raced_live_attempts {
+                    state.turn_controls.request_interrupt(
+                        attempt_id,
+                        xpressclaw_core::workers::acp::AcpInterruptMode::Immediate,
+                    );
+                    state.elicitations.cancel_attempt(attempt_id);
+                    sessions_to_stop
+                        .entry(session_id.clone())
+                        .and_modify(|flag| *flag |= *has_container)
+                        .or_insert(*has_container);
+                }
+                let docker = state.docker().await;
+                let mut stopped_sessions = std::collections::BTreeSet::new();
+                for (session_id, has_container) in sessions_to_stop {
+                    let stopped = if !has_container {
+                        true
+                    } else if let Some(docker) = docker.as_ref() {
+                        docker.stop_preserving(&session_id).await.is_ok()
+                    } else {
+                        false
+                    };
+                    if stopped {
+                        stopped_sessions.insert(session_id);
+                    }
+                }
+                for (attempt_id, session_id, queue_id, _) in &raced_live_attempts {
+                    if stopped_sessions.contains(session_id) {
+                        let _ = sessions.clear_container(attempt_id);
+                    }
+                    if let Some(queue_id) = queue_id {
+                        let _ = state.db.with_conn(|conn| {
+                            conn.execute(
+                                "UPDATE task_queue
+                                 SET status = 'failed', completed_at = CURRENT_TIMESTAMP,
+                                     harness_response = 'completed by user'
+                                 WHERE id = ?1 AND status = 'running'",
+                                [queue_id],
+                            )
+                        });
+                    }
+                }
+                for session_id in stopped_sessions {
+                    let _ = sessions.refresh_status(&session_id);
+                }
             }
+            let conversation = TaskConversation::new(state.db.clone());
+            let workflows = WorkflowEngine::new(state.db.clone());
+            let output = conversation
+                .latest_assistant_content(&completed_task.id)
+                .unwrap_or_default()
+                .unwrap_or_default();
+            if let Err(error) =
+                workflows.on_task_completed(&completed_task.id, "completed", &output)
+            {
+                tracing::warn!(
+                    task_id = completed_task.id,
+                    error = %error,
+                    "failed to advance workflow after force task completion"
+                );
+            }
+            if let Some(parent_id) = completed_task.parent_task_id.as_deref() {
+                if board
+                    .get(&completed_task.id)
+                    .map(|t| t.status == xpressclaw_core::tasks::board::TaskStatus::Completed)
+                    .unwrap_or(false)
+                {
+                    let _ = board.complete_and_roll_up_with(parent_id, None, |ancestor| {
+                        let ancestor_output = conversation
+                            .latest_assistant_content(&ancestor.id)
+                            .unwrap_or_default()
+                            .unwrap_or_default();
+                        if let Err(error) =
+                            workflows.on_task_completed(&ancestor.id, "completed", &ancestor_output)
+                        {
+                            tracing::warn!(
+                                task_id = ancestor.id,
+                                error = %error,
+                                "failed to advance workflow after parent roll-up"
+                            );
+                        }
+                        Ok(())
+                    });
+                }
+            }
+            let final_task = board.get(&id).map_err(internal_error)?;
+            return Ok(Json(json!(final_task)));
         }
         if !board.subtasks_complete(&id).map_err(internal_error)? {
             return Err((
@@ -1259,8 +1367,8 @@ async fn update_task_status(
             .map(str::trim)
             .filter(|v| !v.is_empty())
         {
-            Some(tid) => Some(
-                TaskThreadManager::new(state.db.clone())
+            Some(tid) => {
+                let thread = TaskThreadManager::new(state.db.clone())
                     .get_for_task(&id, tid)
                     .map_err(|e| match &e {
                         xpressclaw_core::error::Error::TaskNotFound { .. } => (
@@ -1268,16 +1376,42 @@ async fn update_task_status(
                             Json(json!({ "error": e.to_string() })),
                         ),
                         _ => internal_error(e),
-                    })?,
-            ),
+                    })?;
+                if let Some(requested_agent) = req
+                    .agent_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|v| !v.is_empty())
+                {
+                    let current_task = board.get(&id).map_err(internal_error)?;
+                    let effective_agent = thread
+                        .agent_id
+                        .as_deref()
+                        .or(current_task.agent_id.as_deref());
+                    if effective_agent != Some(requested_agent) {
+                        return Err((
+                            StatusCode::BAD_REQUEST,
+                            Json(json!({
+                                "error": "agent_id does not match the selected thread's assignment"
+                            })),
+                        ));
+                    }
+                }
+                Some(thread)
+            }
             None => None,
         }
     } else {
         None
     };
+    let task_level_agent = if target_thread.is_some() {
+        None
+    } else {
+        req.agent_id.as_deref()
+    };
     let agent_repository = if req.status == "completed" {
         None
-    } else if let Some(agent_id) = req.agent_id.as_deref() {
+    } else if let Some(agent_id) = task_level_agent {
         github_access_for_agent(&state, agent_id).await
     } else {
         None
@@ -1315,7 +1449,7 @@ async fn update_task_status(
         board.update_status_with_agent_repository(
             &id,
             &req.status,
-            req.agent_id.as_deref(),
+            task_level_agent,
             agent_repository
                 .as_ref()
                 .map(|access| (access.owner.as_str(), access.repo.as_str())),
@@ -1524,7 +1658,7 @@ async fn get_activity(
             Json(json!({ "error": "use either 'after' or 'before', not both" })),
         ));
     }
-    TaskBoard::new(state.db.clone())
+    let task = TaskBoard::new(state.db.clone())
         .get(&id)
         .map_err(|error| match &error {
             xpressclaw_core::error::Error::TaskNotFound { .. } => (
@@ -1535,36 +1669,54 @@ async fn get_activity(
         })?;
     let sessions = SessionManager::new(state.db.clone());
     let limit = params.limit.unwrap_or(250).clamp(1, 500);
-    let activity = if let Some(thread_id) = params
+    let requested_thread = params
         .thread_id
         .as_deref()
         .map(str::trim)
-        .filter(|value| !value.is_empty())
-    {
-        TaskThreadManager::new(state.db.clone())
-            .get_for_task(&id, thread_id)
-            .map_err(|error| match &error {
-                xpressclaw_core::error::Error::TaskNotFound { .. } => (
-                    StatusCode::NOT_FOUND,
-                    Json(json!({ "error": error.to_string() })),
-                ),
-                _ => internal_error(error),
-            })?;
-        sessions
-            .thread_activity_feed(&id, thread_id, params.after, params.before, limit, 20)
-            .map_err(internal_error)?
-    } else {
-        sessions
+        .filter(|value| !value.is_empty());
+    let (activity, queue_wait) = if requested_thread == Some("all") {
+        let activity = sessions
             .task_activity_feed(&id, params.after, params.before, limit, 20)
-            .map_err(internal_error)?
+            .map_err(internal_error)?;
+        let queue_wait = TaskQueue::new(state.db.clone())
+            .queued_wait_for_task(&id)
+            .map_err(internal_error)?;
+        (activity, queue_wait)
+    } else {
+        let resolved_thread_id = if let Some(thread_id) = requested_thread {
+            TaskThreadManager::new(state.db.clone())
+                .get_for_task(&id, thread_id)
+                .map_err(|error| match &error {
+                    xpressclaw_core::error::Error::TaskNotFound { .. } => (
+                        StatusCode::NOT_FOUND,
+                        Json(json!({ "error": error.to_string() })),
+                    ),
+                    _ => internal_error(error),
+                })?
+                .id
+        } else {
+            task.default_thread_id.clone().unwrap_or_else(|| id.clone())
+        };
+        let activity = sessions
+            .thread_activity_feed(
+                &id,
+                &resolved_thread_id,
+                params.after,
+                params.before,
+                limit,
+                20,
+            )
+            .map_err(internal_error)?;
+        let queue_wait = TaskQueue::new(state.db.clone())
+            .queued_wait_for_thread(&id, &resolved_thread_id)
+            .map_err(internal_error)?;
+        (activity, queue_wait)
     };
     let mut result = json!(activity);
     result["delegated_work"] =
         json!(xpressclaw_core::tasks::delegation::list(&state.db, &id).map_err(internal_error)?);
     // What a queued response is waiting for, so the UI can name the blocker.
-    result["queue_wait"] = json!(TaskQueue::new(state.db.clone())
-        .queued_wait_for_task(&id)
-        .map_err(internal_error)?);
+    result["queue_wait"] = json!(queue_wait);
     Ok(Json(result))
 }
 

@@ -549,6 +549,10 @@ async fn cancel_attempt(
             .ensure_locally_managed(task_id)
             .map_err(bad_request)?;
     }
+    let was_live = matches!(
+        attempt.status.as_str(),
+        "preparing" | "running" | "waiting_for_input" | "review"
+    );
     let cancelled = sessions
         .transition_attempt(
             &attempt_id,
@@ -563,9 +567,11 @@ async fn cancel_attempt(
     }
 
     state.elicitations.cancel_attempt(&attempt_id);
-    let mut container_stopped = cancelled.container_id.is_none();
-    if let Some(docker) = state.docker().await {
-        container_stopped = docker.stop_preserving(&cancelled.session_id).await.is_ok();
+    let mut container_stopped = !was_live || cancelled.container_id.is_none();
+    if was_live && cancelled.container_id.is_some() {
+        if let Some(docker) = state.docker().await {
+            container_stopped = docker.stop_preserving(&cancelled.session_id).await.is_ok();
+        }
     }
     if container_stopped {
         let _ = sessions.clear_container(&attempt_id);
@@ -583,15 +589,76 @@ async fn cancel_attempt(
                 )?;
             }
             if let Some(task_id) = cancelled.task_id.as_deref() {
-                conn.execute(
-                    "UPDATE tasks SET status = 'cancelled', completed_at = CURRENT_TIMESTAMP,
-                        updated_at = CURRENT_TIMESTAMP WHERE id = ?1",
-                    [task_id],
+                let has_sibling_context: bool = conn.query_row(
+                    "SELECT (SELECT COUNT(*) > 1 FROM task_threads WHERE task_id = ?1)
+                        OR EXISTS(
+                            SELECT 1 FROM task_queue
+                            WHERE task_id = ?1 AND status IN ('queued', 'running')
+                        )
+                        OR EXISTS(
+                            SELECT 1 FROM work_attempts
+                            WHERE task_id = ?1 AND id != ?2
+                              AND status IN ('queued', 'preparing', 'running', 'waiting_for_input', 'review')
+                        )
+                        OR EXISTS(
+                            SELECT 1 FROM task_pull_requests
+                            WHERE task_id = ?1 AND status IN ('waiting', 'attention')
+                        )",
+                    [task_id, attempt_id.as_str()],
+                    |row| row.get(0),
                 )?;
+                if !has_sibling_context {
+                    conn.execute(
+                        "UPDATE tasks SET status = 'cancelled', completed_at = CURRENT_TIMESTAMP,
+                            updated_at = CURRENT_TIMESTAMP WHERE id = ?1",
+                        [task_id],
+                    )?;
+                } else {
+                    let next_status: &str = if conn.query_row(
+                        "SELECT EXISTS(
+                             SELECT 1 FROM task_queue WHERE task_id = ?1 AND status IN ('queued', 'running')
+                         ) OR EXISTS(
+                             SELECT 1 FROM work_attempts WHERE task_id = ?1
+                               AND status IN ('queued', 'preparing', 'running', 'review')
+                         ) OR EXISTS(
+                             SELECT 1 FROM task_pull_requests WHERE task_id = ?1 AND status = 'waiting'
+                         )",
+                        [task_id],
+                        |row| row.get::<_, bool>(0),
+                    )? {
+                        "in_progress"
+                    } else if conn.query_row(
+                        "SELECT EXISTS(
+                             SELECT 1 FROM task_threads WHERE task_id = ?1 AND status = 'waiting_for_input'
+                         ) OR EXISTS(
+                             SELECT 1 FROM task_pull_requests WHERE task_id = ?1 AND status = 'attention'
+                         )",
+                        [task_id],
+                        |row| row.get::<_, bool>(0),
+                    )? {
+                        "waiting_for_input"
+                    } else if conn.query_row(
+                        "SELECT EXISTS(
+                             SELECT 1 FROM task_threads WHERE task_id = ?1 AND status = 'blocked'
+                         )",
+                        [task_id],
+                        |row| row.get::<_, bool>(0),
+                    )? {
+                        "blocked"
+                    } else {
+                        "pending"
+                    };
+                    conn.execute(
+                        "UPDATE tasks SET status = ?1, updated_at = CURRENT_TIMESTAMP
+                         WHERE id = ?2 AND status NOT IN ('completed', 'cancelled')",
+                        [next_status, task_id],
+                    )?;
+                }
             }
             Ok::<_, xpressclaw_core::error::Error>(())
         })
         .map_err(internal_error)?;
+    let _ = sessions.refresh_status(&cancelled.session_id);
     Ok(Json(json!(cancelled)))
 }
 

@@ -39,6 +39,8 @@ pub struct Schedule {
     pub schedule_type: String,
     pub run_at: Option<String>,
     pub continuation_task_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub continuation_thread_id: Option<String>,
     pub conversation_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub quota_gate: Option<QuotaGatePolicy>,
@@ -101,6 +103,9 @@ pub struct CreateOneShotSchedule {
     /// This is set by the bundled agent control tool. Standalone schedules
     /// leave it empty and retain their existing create-a-task behavior.
     pub continuation_task_id: Option<String>,
+    /// Existing thread on `continuation_task_id` that armed this wake-up.
+    #[serde(default)]
+    pub continuation_thread_id: Option<String>,
     /// Existing Conversation whose Agent lane should receive the future turn.
     ///
     /// The bundled control tool sets this only for Conversation turns. It is
@@ -161,12 +166,20 @@ impl ScheduleManager {
                 "continuation_task_id and conversation_id are mutually exclusive".to_string(),
             ));
         }
-        if let Some(task_id) = req.continuation_task_id.as_deref() {
-            let task = TaskBoard::new(self.db.clone()).get(task_id).map_err(|_| {
-                Error::Schedule(format!("continuation task '{task_id}' was not found"))
-            })?;
-            validate_continuation_target(&task, &req.agent_id)?;
-        }
+        let resolved_continuation_thread =
+            if let Some(task_id) = req.continuation_task_id.as_deref() {
+                let task = TaskBoard::new(self.db.clone()).get(task_id).map_err(|_| {
+                    Error::Schedule(format!("continuation task '{task_id}' was not found"))
+                })?;
+                Some(validate_continuation_target(
+                    &self.db,
+                    &task,
+                    req.continuation_thread_id.as_deref(),
+                    &req.agent_id,
+                )?)
+            } else {
+                None
+            };
 
         let run_at = resolve_one_shot_deadline(req)?.to_rfc3339_opts(SecondsFormat::Secs, true);
         let id = Uuid::new_v4().to_string();
@@ -201,8 +214,8 @@ impl ScheduleManager {
             transaction.execute(
                 "INSERT INTO schedules
                  (id, name, cron, agent_id, title, description, enabled, run_count, created_at,
-                  schedule_type, run_at, continuation_task_id, conversation_id, quota_gate)
-                 VALUES (?1, ?2, '', ?3, ?4, ?5, 1, 0, ?6, ?7, ?8, ?9, ?10, ?11)",
+                  schedule_type, run_at, continuation_task_id, continuation_thread_id, conversation_id, quota_gate)
+                 VALUES (?1, ?2, '', ?3, ?4, ?5, 1, 0, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
                 rusqlite::params![
                     id,
                     req.name,
@@ -213,6 +226,7 @@ impl ScheduleManager {
                     SCHEDULE_TYPE_ONCE,
                     run_at,
                     req.continuation_task_id,
+                    resolved_continuation_thread,
                     req.conversation_id,
                     quota_gate_json,
                 ],
@@ -614,7 +628,12 @@ impl ScheduleManager {
         let task = board
             .get(task_id)
             .map_err(|_| Error::Schedule(format!("continuation task '{task_id}' was not found")))?;
-        validate_continuation_target(&task, &schedule.agent_id)?;
+        let target_thread_id = validate_continuation_target(
+            &self.db,
+            &task,
+            schedule.continuation_thread_id.as_deref(),
+            &schedule.agent_id,
+        )?;
 
         let instruction = description
             .map(str::trim)
@@ -622,10 +641,12 @@ impl ScheduleManager {
             .unwrap_or(title);
         let content = format!("Scheduled wake-up: {}\n\n{instruction}", schedule.name);
         let conversation = TaskConversation::new(self.db.clone());
-        let message = conversation.add_message(task_id, "user", &content)?;
+        let message =
+            conversation.add_message_for_thread(task_id, &target_thread_id, "user", &content)?;
         let queue = TaskQueue::new(self.db.clone());
-        if let Err(error) = queue.enqueue_continuation_for_message(
+        if let Err(error) = queue.enqueue_continuation_for_thread_message(
             task_id,
+            &target_thread_id,
             &schedule.agent_id,
             message.id,
             &message.timestamp,
@@ -636,8 +657,9 @@ impl ScheduleManager {
             return Err(error);
         }
 
-        if let Err(error) = SessionManager::new(self.db.clone()).append_event(
+        if let Err(error) = SessionManager::new(self.db.clone()).append_event_for_thread(
             &schedule.agent_id,
+            Some(&target_thread_id),
             NewEvent {
                 attempt_id: None,
                 task_id: Some(task_id),
@@ -648,6 +670,7 @@ impl ScheduleManager {
                 payload: serde_json::json!({
                     "kind": "scheduled_wakeup",
                     "schedule_id": schedule.id,
+                    "thread_id": target_thread_id,
                     "content": instruction,
                 }),
             },
@@ -1014,6 +1037,7 @@ fn row_to_schedule(row: &rusqlite::Row) -> Schedule {
             .unwrap_or_else(|_| SCHEDULE_TYPE_CRON.to_string()),
         run_at: row.get("run_at").unwrap_or_default(),
         continuation_task_id: row.get("continuation_task_id").unwrap_or_default(),
+        continuation_thread_id: row.get("continuation_thread_id").unwrap_or_default(),
         conversation_id: row.get("conversation_id").unwrap_or_default(),
         quota_gate,
         quota_deferred_until: row.get("quota_deferred_until").unwrap_or_default(),
@@ -1028,20 +1052,73 @@ fn validate_required(name: &str, value: &str) -> Result<()> {
     Ok(())
 }
 
-fn validate_continuation_target(task: &Task, agent_id: &str) -> Result<()> {
-    if task.agent_id.as_deref() != Some(agent_id) {
-        return Err(Error::Schedule(format!(
-            "continuation task '{}' does not belong to project '{agent_id}'",
-            task.id
-        )));
-    }
+fn validate_continuation_target(
+    db: &Arc<Database>,
+    task: &Task,
+    thread_id: Option<&str>,
+    agent_id: &str,
+) -> Result<String> {
     if task.hidden || task.task_type == "IDLE" {
         return Err(Error::Schedule(format!(
             "continuation task '{}' is hidden or idle",
             task.id
         )));
     }
-    Ok(())
+    let default_thread_id = task
+        .default_thread_id
+        .clone()
+        .unwrap_or_else(|| task.id.clone());
+    if let Some(requested_thread_id) = thread_id.map(str::trim).filter(|v| !v.is_empty()) {
+        let row: Option<(String, Option<String>, String)> = db.with_conn(|conn| {
+            conn.query_row(
+                "SELECT id, agent_id, status FROM task_threads WHERE id = ?1 AND task_id = ?2",
+                rusqlite::params![requested_thread_id, task.id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .optional()
+            .map_err(Error::from)
+        })?;
+        let Some((tid, thread_agent, status)) = row else {
+            return Err(Error::Schedule(format!(
+                "continuation thread '{requested_thread_id}' was not found on task '{}'",
+                task.id
+            )));
+        };
+        if status == "cancelled" {
+            return Err(Error::Schedule(format!(
+                "continuation thread '{requested_thread_id}' on task '{}' is cancelled",
+                task.id
+            )));
+        }
+        let effective_agent = thread_agent.as_deref().or(task.agent_id.as_deref());
+        if effective_agent != Some(agent_id) {
+            return Err(Error::Schedule(format!(
+                "continuation thread '{requested_thread_id}' on task '{}' does not belong to agent '{agent_id}'",
+                task.id
+            )));
+        }
+        return Ok(tid);
+    }
+    if task.agent_id.as_deref() == Some(agent_id) {
+        return Ok(default_thread_id);
+    }
+    let matching_thread: Option<String> = db.with_conn(|conn| {
+        conn.query_row(
+            "SELECT id FROM task_threads
+             WHERE task_id = ?1 AND agent_id = ?2 AND status != 'cancelled'
+             ORDER BY created_at DESC, id DESC LIMIT 1",
+            rusqlite::params![task.id, agent_id],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(Error::from)
+    })?;
+    matching_thread.ok_or_else(|| {
+        Error::Schedule(format!(
+            "continuation task '{}' does not belong to project '{agent_id}'",
+            task.id
+        ))
+    })
 }
 
 fn resolve_one_shot_deadline(req: &CreateOneShotSchedule) -> Result<DateTime<Utc>> {
@@ -1108,6 +1185,7 @@ mod tests {
             title: "Resume experiment".to_string(),
             description: Some("Inspect the completed experiment and continue the goal.".into()),
             continuation_task_id: None,
+            continuation_thread_id: None,
             conversation_id: None,
             quota_gate: None,
         })
@@ -1157,6 +1235,7 @@ mod tests {
             title: "Invalid".into(),
             description: None,
             continuation_task_id: None,
+            continuation_thread_id: None,
             conversation_id: None,
             quota_gate: None,
         };
@@ -1278,6 +1357,7 @@ mod tests {
                 title: "Resume stale work".into(),
                 description: None,
                 continuation_task_id: None,
+                continuation_thread_id: None,
                 conversation_id: None,
                 quota_gate: None,
             })
@@ -1374,6 +1454,7 @@ mod tests {
                 title: "Check deployment".into(),
                 description: Some("Inspect CI and report whether it passed.".into()),
                 continuation_task_id: Some(original.id.clone()),
+                continuation_thread_id: None,
                 conversation_id: None,
                 quota_gate: None,
             })
@@ -1435,6 +1516,7 @@ mod tests {
                 title: "Check release".into(),
                 description: Some("Inspect CI and update the room.".into()),
                 continuation_task_id: None,
+                continuation_thread_id: None,
                 conversation_id: Some(conversation.id.clone()),
                 quota_gate: None,
             })
@@ -1482,6 +1564,7 @@ mod tests {
             title: "Wrong project".into(),
             description: Some("This must be rejected.".into()),
             continuation_task_id: Some(task.id),
+            continuation_thread_id: None,
             conversation_id: None,
             quota_gate: None,
         });
@@ -1505,6 +1588,7 @@ mod tests {
             title: "Resume visible work".into(),
             description: Some("This must become a standalone task instead.".into()),
             continuation_task_id: Some(task.id),
+            continuation_thread_id: None,
             conversation_id: None,
             quota_gate: None,
         });
@@ -1531,6 +1615,7 @@ mod tests {
                 title: "Resume overdue work".into(),
                 description: None,
                 continuation_task_id: None,
+                continuation_thread_id: None,
                 conversation_id: None,
                 quota_gate: None,
             })
@@ -1593,6 +1678,7 @@ mod tests {
             schedule_type: SCHEDULE_TYPE_CRON.into(),
             run_at: None,
             continuation_task_id: None,
+            continuation_thread_id: None,
             conversation_id: None,
             quota_gate: None,
             quota_deferred_until: None,
@@ -1620,6 +1706,7 @@ mod tests {
             schedule_type: SCHEDULE_TYPE_CRON.into(),
             run_at: None,
             continuation_task_id: None,
+            continuation_thread_id: None,
             conversation_id: None,
             quota_gate: None,
             quota_deferred_until: None,
@@ -1646,6 +1733,7 @@ mod tests {
             schedule_type: SCHEDULE_TYPE_CRON.into(),
             run_at: None,
             continuation_task_id: None,
+            continuation_thread_id: None,
             conversation_id: None,
             quota_gate: None,
             quota_deferred_until: None,
@@ -1703,6 +1791,7 @@ mod tests {
                 title: "Check status".to_string(),
                 description: Some("Verify job status".to_string()),
                 continuation_task_id: Some(task.id.clone()),
+                continuation_thread_id: None,
                 conversation_id: None,
                 quota_gate: None,
             })
@@ -1746,6 +1835,7 @@ mod tests {
                 title: "Run nightly checks".into(),
                 description: None,
                 continuation_task_id: None,
+                continuation_thread_id: None,
                 conversation_id: None,
                 quota_gate: Some(QuotaGatePolicy {
                     min_remaining_pct: 25.0,

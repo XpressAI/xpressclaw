@@ -432,6 +432,35 @@ impl ProjectManager {
                 ));
             }
 
+            let has_incompatible_task_thread: bool = transaction.query_row(
+                "SELECT EXISTS(
+                    SELECT 1
+                    FROM task_threads th
+                    JOIN tasks task ON task.id = th.task_id
+                    WHERE th.agent_id = ?2
+                      AND th.status != 'cancelled'
+                      AND task.project_id IS NOT NULL
+                      AND task.project_id != ?1
+                      AND (
+                          task.agent_id IS NOT ?2
+                          OR EXISTS (
+                              SELECT 1 FROM task_threads other
+                              WHERE other.task_id = task.id
+                                AND other.status != 'cancelled'
+                                AND other.agent_id IS NOT NULL
+                                AND other.agent_id != ?2
+                          )
+                      )
+                )",
+                rusqlite::params![project_id, agent_id],
+                |row| row.get(0),
+            )?;
+            if has_incompatible_task_thread {
+                return Err(Error::Project(
+                    "moving this Agent would split a multi-agent task across Projects; reassign or cancel its task threads before moving the Agent".into(),
+                ));
+            }
+
             let has_incompatible_task_hierarchy: bool = transaction.query_row(
                 "WITH task_destinations AS (
                     SELECT task.id,

@@ -80,6 +80,8 @@ fn upgrade_preserves_notification_receipts_and_requires_review_of_open_delegatio
     db.conn()
         .execute_batch(
             "PRAGMA foreign_keys = OFF;
+        DROP TRIGGER IF EXISTS dashboard_task_message_insert;
+        DROP TRIGGER IF EXISTS dashboard_task_message_update;
         DROP INDEX idx_task_messages_thread;
         DROP INDEX idx_work_attempts_thread;
         DROP INDEX idx_task_queue_thread;
@@ -88,6 +90,8 @@ fn upgrade_preserves_notification_receipts_and_requires_review_of_open_delegatio
         ALTER TABLE work_attempts DROP COLUMN thread_id;
         ALTER TABLE task_queue DROP COLUMN thread_id;
         ALTER TABLE session_events DROP COLUMN thread_id;
+        ALTER TABLE task_pull_requests DROP COLUMN thread_id;
+        ALTER TABLE schedules DROP COLUMN continuation_thread_id;
         ALTER TABLE workflow_step_executions DROP COLUMN thread_id;
         ALTER TABLE tasks DROP COLUMN default_thread_id;
         ALTER TABLE tasks DROP COLUMN stage;
@@ -590,6 +594,7 @@ fn user_messages_and_scheduled_checks_resume_parents_with_pending_children() {
                     title: "Check progress".into(),
                     description: None,
                     continuation_task_id: Some(parent.id.clone()),
+                    continuation_thread_id: None,
                     conversation_id: None,
                     quota_gate: None,
                 })

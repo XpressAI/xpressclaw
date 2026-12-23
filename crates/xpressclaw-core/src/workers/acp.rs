@@ -408,8 +408,13 @@ pub enum AcpSessionStart {
     New,
     /// Continue a conversation already owned by this task.
     Resume(String),
-    /// Branch from another task's conversation when the agent supports it.
+    /// Branch from another task's conversation when the agent supports it; may
+    /// fall back to resuming the source session for opportunistic inheritance.
     Fork(String),
+    /// Branch from a source conversation while strictly preserving isolation:
+    /// if the agent cannot fork, start a brand-new session rather than mutating
+    /// the source conversation.
+    IsolatedFork(String),
 }
 
 /// Per-turn client choices applied after ACP session setup and before its
@@ -1078,11 +1083,7 @@ impl AcpEventRecorder {
                 None,
                 None,
             )?;
-            TaskBoard::new(self.db.clone()).update_status(
-                &self.task_id,
-                "in_progress",
-                Some(&self.logical_session_id),
-            )?;
+            TaskBoard::new(self.db.clone()).update_status(&self.task_id, "in_progress", None)?;
         }
         Ok(())
     }
@@ -2157,6 +2158,7 @@ async fn run_connected_turn(
                 "failed to fingerprint ACP session roots: {error}"
             ))
         })?;
+    let isolated_fork = matches!(session_start, AcpSessionStart::IsolatedFork(_));
     let (prepared_session, session_to_resume) = match session_start {
         AcpSessionStart::New => {
             let response = connection
@@ -2177,7 +2179,9 @@ async fn run_connected_turn(
             )
         }
         AcpSessionStart::Resume(session_id) => (None, Some(session_id)),
-        AcpSessionStart::Fork(source_session_id) => {
+        AcpSessionStart::Fork(source_session_id)
+        | AcpSessionStart::IsolatedFork(source_session_id) => {
+            let isolated = isolated_fork;
             if initialized
                 .agent_capabilities
                 .session_capabilities
@@ -2233,23 +2237,83 @@ async fn run_connected_turn(
                         }
                     }
                     Err(error) => {
-                        warn!(
-                            %error,
-                            "ACP agent rejected session fork; continuing the source conversation"
-                        );
-                        recorder
-                            .append_event(
-                                "session_fork_fallback",
-                                "The agent could not fork this conversation; continued it instead",
-                                json!({
-                                    "source_session_id": source_session_id,
-                                    "reason": "fork_failed",
-                                }),
+                        if isolated {
+                            warn!(
+                                %error,
+                                "ACP agent rejected isolated session fork; starting a fresh session to keep source thread isolated"
+                            );
+                            recorder
+                                .append_event(
+                                    "session_fork_fallback",
+                                    "The agent could not fork this thread; started a fresh isolated session instead",
+                                    json!({
+                                        "source_session_id": source_session_id,
+                                        "reason": "fork_failed_isolated_new",
+                                    }),
+                                )
+                                .map_err(agent_client_protocol::Error::into_internal_error)?;
+                            let response = connection
+                                .send_request(
+                                    NewSessionRequest::new(cwd.clone())
+                                        .mcp_servers(mcp_servers.clone())
+                                        .additional_directories(additional_directories.clone()),
+                                )
+                                .block_task()
+                                .await?;
+                            (
+                                Some((
+                                    response.session_id.to_string(),
+                                    response.config_options.unwrap_or_default(),
+                                    response.modes,
+                                )),
+                                None,
                             )
-                            .map_err(agent_client_protocol::Error::into_internal_error)?;
-                        (None, Some(source_session_id))
+                        } else {
+                            warn!(
+                                %error,
+                                "ACP agent rejected session fork; continuing the source conversation"
+                            );
+                            recorder
+                                .append_event(
+                                    "session_fork_fallback",
+                                    "The agent could not fork this conversation; continued it instead",
+                                    json!({
+                                        "source_session_id": source_session_id,
+                                        "reason": "fork_failed",
+                                    }),
+                                )
+                                .map_err(agent_client_protocol::Error::into_internal_error)?;
+                            (None, Some(source_session_id))
+                        }
                     }
                 }
+            } else if isolated {
+                recorder
+                    .append_event(
+                        "session_fork_fallback",
+                        "This agent does not support conversation forks; started a fresh isolated session instead",
+                        json!({
+                            "source_session_id": source_session_id,
+                            "reason": "unsupported_isolated_new",
+                        }),
+                    )
+                    .map_err(agent_client_protocol::Error::into_internal_error)?;
+                let response = connection
+                    .send_request(
+                        NewSessionRequest::new(cwd.clone())
+                            .mcp_servers(mcp_servers.clone())
+                            .additional_directories(additional_directories.clone()),
+                    )
+                    .block_task()
+                    .await?;
+                (
+                    Some((
+                        response.session_id.to_string(),
+                        response.config_options.unwrap_or_default(),
+                        response.modes,
+                    )),
+                    None,
+                )
             } else {
                 recorder
                     .append_event(

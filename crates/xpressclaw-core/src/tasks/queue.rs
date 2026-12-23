@@ -269,37 +269,71 @@ impl TaskQueue {
         Self::enqueue_new_for_thread_in_transaction(transaction, task_id, thread_id, agent_id)
     }
 
-    /// Insert a distinct response, after the caller has checked admission.
-    fn enqueue_new_in_transaction(
-        transaction: &rusqlite::Transaction<'_>,
-        task_id: &str,
-        agent_id: &str,
-    ) -> Result<QueueItem> {
-        let thread_id =
-            crate::tasks::threads::TaskThreadManager::ensure_default_thread_in_transaction(
-                transaction,
-                task_id,
-            )?;
-        Self::enqueue_new_for_thread_in_transaction(transaction, task_id, &thread_id, agent_id)
-    }
-
     fn enqueue_new_for_thread_in_transaction(
         transaction: &rusqlite::Transaction<'_>,
         task_id: &str,
         thread_id: &str,
         agent_id: &str,
     ) -> Result<QueueItem> {
-        let (title, description, context) = transaction.query_row(
-            "SELECT title, description, context FROM tasks WHERE id = ?1",
-            [task_id],
-            |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, Option<String>>(1)?,
-                    row.get::<_, Option<String>>(2)?,
-                ))
-            },
-        )?;
+        let (title, description, context, task_project_id, default_thread_id, task_agent_id) =
+            transaction.query_row(
+                "SELECT title, description, context, project_id, default_thread_id, agent_id FROM tasks WHERE id = ?1",
+                [task_id],
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, Option<String>>(1)?,
+                        row.get::<_, Option<String>>(2)?,
+                        row.get::<_, Option<String>>(3)?,
+                        row.get::<_, Option<String>>(4)?,
+                        row.get::<_, Option<String>>(5)?,
+                    ))
+                },
+            )?;
+        // Enforce project isolation inside the writer transaction, and prevent
+        // cancelled or mismatched secondary threads from enqueuing work.
+        // Main (the default thread) may be reopened on a cancelled task by a
+        // new user reply or connected command, and claim-time ELIGIBLE still
+        // enforces effective assignment on every thread.
+        let agent_project: Option<String> = transaction
+            .query_row(
+                "SELECT project_id FROM agents WHERE id = ?1",
+                [agent_id],
+                |row| row.get(0),
+            )
+            .optional()?
+            .flatten();
+        if let (Some(tp), Some(ap)) = (task_project_id.as_deref(), agent_project.as_deref()) {
+            if tp != ap {
+                return Err(Error::Task(format!(
+                    "Agent '{agent_id}' belongs to a different Project than task '{task_id}'"
+                )));
+            }
+        }
+        let is_default_thread = default_thread_id.as_deref().unwrap_or(task_id) == thread_id;
+        if !is_default_thread {
+            if let Some((thread_status, thread_agent)) = transaction
+                .query_row(
+                    "SELECT status, agent_id FROM task_threads WHERE id = ?1 AND task_id = ?2",
+                    rusqlite::params![thread_id, task_id],
+                    |row| Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?)),
+                )
+                .optional()?
+            {
+                if thread_status == "cancelled" {
+                    return Err(Error::Task(format!(
+                        "thread '{thread_id}' is cancelled and cannot enqueue work"
+                    )));
+                }
+                if let Some(effective) = thread_agent.as_deref().or(task_agent_id.as_deref()) {
+                    if effective != agent_id {
+                        return Err(Error::Task(format!(
+                            "Agent '{agent_id}' does not match thread '{thread_id}' assignment '{effective}'"
+                        )));
+                    }
+                }
+            }
+        }
         let context = context
             .as_deref()
             .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok());
@@ -346,11 +380,18 @@ impl TaskQueue {
             "UPDATE task_queue SET attempt_id = ?1 WHERE id = ?2",
             rusqlite::params![attempt_id, queue_id],
         )?;
-        transaction.execute(
-            "UPDATE tasks SET session_id = ?1, active_attempt_id = ?2,
-                updated_at = CURRENT_TIMESTAMP WHERE id = ?3",
-            rusqlite::params![agent_id, attempt_id, task_id],
-        )?;
+        if is_default_thread {
+            transaction.execute(
+                "UPDATE tasks SET session_id = ?1, active_attempt_id = ?2,
+                    updated_at = CURRENT_TIMESTAMP WHERE id = ?3",
+                rusqlite::params![agent_id, attempt_id, task_id],
+            )?;
+        } else {
+            transaction.execute(
+                "UPDATE tasks SET updated_at = CURRENT_TIMESTAMP WHERE id = ?1",
+                [task_id],
+            )?;
+        }
         crate::tasks::threads::TaskThreadManager::sync_thread_status_in_transaction(
             transaction,
             thread_id,
@@ -499,34 +540,73 @@ impl TaskQueue {
     /// turn. A running turn is intentionally not considered a duplicate: the
     /// continuation waits behind it and receives any messages sent meanwhile.
     pub fn enqueue_continuation(&self, task_id: &str, agent_id: &str) -> Result<Option<QueueItem>> {
-        let id = self.db.with_conn(|conn| {
+        self.db.with_conn(|conn| {
             let transaction = rusqlite::Transaction::new_unchecked(
                 conn,
                 rusqlite::TransactionBehavior::Immediate,
             )?;
             Self::ensure_locally_scheduled(&transaction, task_id)?;
             ensure_task_project_accepts_work(&transaction, task_id)?;
-            let changed = transaction.execute(
-                "INSERT INTO task_queue (task_id, agent_id, status)
-                 SELECT ?1, ?2, 'queued'
-                 WHERE NOT EXISTS (
-                    SELECT 1 FROM task_queue WHERE task_id = ?1 AND status = 'queued'
+            let thread_id =
+                crate::tasks::threads::TaskThreadManager::ensure_default_thread_in_transaction(
+                    &transaction,
+                    task_id,
+                )?;
+            let existing: bool = transaction.query_row(
+                "SELECT EXISTS(
+                    SELECT 1 FROM task_queue
+                    WHERE task_id = ?1 AND COALESCE(thread_id, task_id) = ?2 AND status = 'queued'
                  )",
-                rusqlite::params![task_id, agent_id],
+                rusqlite::params![task_id, thread_id],
+                |row| row.get(0),
             )?;
-            let id = (changed == 1).then(|| transaction.last_insert_rowid());
-            Self::preserve_queued_response(&transaction, task_id)?;
+            let created = if existing {
+                Self::preserve_queued_response(&transaction, task_id)?;
+                None
+            } else {
+                let item = Self::enqueue_new_for_thread_in_transaction(
+                    &transaction,
+                    task_id,
+                    &thread_id,
+                    agent_id,
+                )?;
+                Self::preserve_queued_response(&transaction, task_id)?;
+                Some(item)
+            };
             transaction.commit()?;
-            Ok::<_, Error>(id)
-        })?;
-
-        id.map(|id| self.create_attempt_for_item(id, task_id, agent_id))
-            .transpose()
+            Ok::<_, Error>(created)
+        })
     }
 
     /// Enqueue (or coalesce into) the response cycle triggered by a user
     /// message, retaining an explicit association instead of inferring the
     /// timer anchor from unrelated task history.
+    pub fn enqueue_continuation_for_thread_message(
+        &self,
+        task_id: &str,
+        thread_id: &str,
+        agent_id: &str,
+        message_id: i64,
+        message_timestamp: &str,
+    ) -> Result<Option<QueueItem>> {
+        self.db.with_conn(|conn| {
+            let transaction = rusqlite::Transaction::new_unchecked(
+                conn,
+                rusqlite::TransactionBehavior::Immediate,
+            )?;
+            let item = Self::enqueue_continuation_for_thread_message_in_transaction(
+                &transaction,
+                task_id,
+                thread_id,
+                agent_id,
+                message_id,
+                message_timestamp,
+            )?;
+            transaction.commit()?;
+            Ok::<_, Error>(item)
+        })
+    }
+
     pub fn enqueue_continuation_for_message(
         &self,
         task_id: &str,
@@ -618,7 +698,7 @@ impl TaskQueue {
                 )));
             }
             None => {
-                let item = Self::enqueue_for_thread_in_transaction(
+                let item = Self::enqueue_new_for_thread_in_transaction(
                     transaction,
                     task_id,
                     thread_id,
@@ -687,11 +767,13 @@ impl TaskQueue {
                  JOIN work_attempts attempt
                    ON attempt.id = execution.continuation_attempt_id
                  JOIN tasks task ON task.id = execution.task_id
+                 LEFT JOIN task_threads thread
+                   ON thread.id = COALESCE(execution.thread_id, task.default_thread_id, task.id)
                  WHERE execution.task_id = ?1
                    AND COALESCE(execution.thread_id, task.default_thread_id, task.id) = ?2
                    AND execution.status = 'running'
                    AND instance.status = 'running'
-                   AND task.status = 'waiting_for_input'
+                   AND (thread.status = 'waiting_for_input' OR task.status = 'waiting_for_input')
                    AND attempt.status = 'completed'
                  ORDER BY execution.started_at ASC, execution.rowid ASC
                  LIMIT 1",
@@ -722,20 +804,16 @@ impl TaskQueue {
 
     /// Recovery notifications may share ordinary pending guidance, but must not
     /// acquire a workflow continuation or an old assignment's queued response.
-    pub(super) fn enqueue_delegation_notification_in_transaction(
+    pub(super) fn enqueue_delegation_notification_for_thread_in_transaction(
         transaction: &rusqlite::Transaction<'_>,
         task_id: &str,
+        target_thread_id: &str,
         agent_id: &str,
         message_id: i64,
         message_timestamp: &str,
     ) -> Result<String> {
         Self::ensure_locally_scheduled(transaction, task_id)?;
         ensure_task_project_accepts_work(transaction, task_id)?;
-        let default_thread_id =
-            crate::tasks::threads::TaskThreadManager::ensure_default_thread_in_transaction(
-                transaction,
-                task_id,
-            )?;
         let queued: Option<String> = transaction
             .query_row(
                 "SELECT q.attempt_id FROM task_queue q
@@ -747,16 +825,21 @@ impl TaskQueue {
                AND NOT EXISTS (SELECT 1 FROM workflow_step_executions e
                    WHERE e.continuation_attempt_id=q.attempt_id)
              ORDER BY q.id DESC LIMIT 1",
-                rusqlite::params![task_id, agent_id, default_thread_id],
+                rusqlite::params![task_id, agent_id, target_thread_id],
                 |row| row.get(0),
             )
             .optional()?;
         let attempt_id = match queued {
             Some(id) => id,
             None => {
-                let id = Self::enqueue_new_in_transaction(transaction, task_id, agent_id)?
-                    .attempt_id
-                    .ok_or_else(|| Error::Task("Recovery response has no attempt".into()))?;
+                let id = Self::enqueue_new_for_thread_in_transaction(
+                    transaction,
+                    task_id,
+                    target_thread_id,
+                    agent_id,
+                )?
+                .attempt_id
+                .ok_or_else(|| Error::Task("Recovery response has no attempt".into()))?;
                 transaction.execute("INSERT INTO task_delegation_automatic_responses(response_attempt_id) VALUES(?1)", [&id])?;
                 id
             }
@@ -849,9 +932,48 @@ impl TaskQueue {
         self.enqueue_review_follow_up_for_thread(task_id, None, None, message)
     }
 
+    /// Enqueue review feedback for a specific monitored pull request, re-reading
+    /// the pull request's current status and thread ownership inside the writer
+    /// transaction so a stale poll never delivers feedback to Main after the PR
+    /// or its owning thread was cancelled or satisfied.
+    pub(crate) fn enqueue_review_follow_up_for_pr(
+        &self,
+        task_id: &str,
+        owner: &str,
+        repo: &str,
+        number: i64,
+        message: &str,
+    ) -> Result<Option<(String, Option<QueueItem>)>> {
+        self.enqueue_review_follow_up_inner(
+            task_id,
+            Some((owner, repo, number)),
+            None,
+            None,
+            message,
+        )
+    }
+
+    #[cfg(test)]
     pub(crate) fn enqueue_review_follow_up_for_thread(
         &self,
         task_id: &str,
+        preferred_thread_id: Option<&str>,
+        preferred_agent_id: Option<&str>,
+        message: &str,
+    ) -> Result<Option<(String, Option<QueueItem>)>> {
+        self.enqueue_review_follow_up_inner(
+            task_id,
+            None,
+            preferred_thread_id,
+            preferred_agent_id,
+            message,
+        )
+    }
+
+    fn enqueue_review_follow_up_inner(
+        &self,
+        task_id: &str,
+        pull_request: Option<(&str, &str, i64)>,
         preferred_thread_id: Option<&str>,
         preferred_agent_id: Option<&str>,
         message: &str,
@@ -863,6 +985,38 @@ impl TaskQueue {
             )?;
             Self::ensure_locally_scheduled(&transaction, task_id)?;
             ensure_task_project_accepts_work(&transaction, task_id)?;
+            let mut pr_thread_id: Option<String> = preferred_thread_id
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(str::to_string);
+            let mut pr_agent_id: Option<String> = preferred_agent_id
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(str::to_string);
+            if let Some((owner, repo, number)) = pull_request {
+                let pr_row: Option<(String, Option<String>, String)> = transaction
+                    .query_row(
+                        "SELECT status, thread_id, agent_id FROM task_pull_requests
+                         WHERE task_id = ?1 AND owner = ?2 AND repo = ?3 AND number = ?4",
+                        rusqlite::params![task_id, owner, repo, number],
+                        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                    )
+                    .optional()?;
+                let Some((pr_status, current_thread_id, current_agent_id)) = pr_row else {
+                    transaction.commit()?;
+                    return Ok::<_, Error>(None);
+                };
+                if pr_status != "waiting" {
+                    transaction.commit()?;
+                    return Ok::<_, Error>(None);
+                }
+                pr_thread_id = current_thread_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|v| !v.is_empty())
+                    .map(str::to_string);
+                pr_agent_id = Some(current_agent_id);
+            }
             let (task_agent_id, default_thread_id, title, description, context, status): (
                 Option<String>,
                 Option<String>,
@@ -890,57 +1044,65 @@ impl TaskQueue {
                 return Ok::<_, Error>(None);
             }
             let default_thread_id = default_thread_id.unwrap_or_else(|| task_id.to_string());
-            let explicit_thread = preferred_thread_id
-                .map(str::trim)
-                .filter(|value| !value.is_empty())
-                .and_then(|tid| {
-                    transaction
-                        .query_row(
-                            "SELECT id, agent_id FROM task_threads
-                             WHERE id = ?1 AND task_id = ?2 AND status NOT IN ('cancelled')",
-                            rusqlite::params![tid, task_id],
-                            |row| Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?)),
-                        )
-                        .optional()
-                        .ok()
-                        .flatten()
-                        .and_then(|(id, thread_agent)| {
-                            let agent = if id == default_thread_id {
-                                task_agent_id
-                                    .clone()
-                                    .filter(|a| !a.trim().is_empty())
-                                    .or_else(|| thread_agent.filter(|a| !a.trim().is_empty()))
-                            } else {
-                                thread_agent
-                                    .filter(|a| !a.trim().is_empty())
-                                    .or_else(|| task_agent_id.clone().filter(|a| !a.trim().is_empty()))
-                            }?;
-                            Some((agent, id))
-                        })
-                });
-            let preferred_thread = explicit_thread.or_else(|| {
-                preferred_agent_id
-                    .map(str::trim)
-                    .filter(|value| !value.is_empty())
-                    .and_then(|preferred| {
-                        transaction
-                            .query_row(
-                                "SELECT id FROM task_threads
-                                 WHERE task_id = ?1 AND agent_id = ?2 AND status NOT IN ('cancelled')
-                                 ORDER BY CASE WHEN id = ?3 THEN 0 ELSE 1 END,
-                                          created_at DESC, id DESC
-                                 LIMIT 1",
-                                rusqlite::params![task_id, preferred, default_thread_id],
-                                |row| row.get::<_, String>(0),
+            let (agent_id, thread_id) = if let Some(tid) = pr_thread_id.as_deref() {
+                // An explicitly thread-owned PR must NEVER fall back to Main or
+                // another thread if its owning thread was cancelled or deleted.
+                let row: Option<(String, Option<String>, String)> = transaction
+                    .query_row(
+                        "SELECT id, agent_id, status FROM task_threads
+                         WHERE id = ?1 AND task_id = ?2",
+                        rusqlite::params![tid, task_id],
+                        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                    )
+                    .optional()?;
+                let Some((id, thread_agent, thread_status)) = row else {
+                    transaction.commit()?;
+                    return Ok::<_, Error>(None);
+                };
+                if matches!(thread_status.as_str(), "cancelled" | "completed") {
+                    transaction.commit()?;
+                    return Ok::<_, Error>(None);
+                }
+                let effective = if id == default_thread_id {
+                    task_agent_id
+                        .clone()
+                        .filter(|a| !a.trim().is_empty())
+                        .or_else(|| thread_agent.filter(|a| !a.trim().is_empty()))
+                } else {
+                    thread_agent
+                        .filter(|a| !a.trim().is_empty())
+                        .or_else(|| task_agent_id.clone().filter(|a| !a.trim().is_empty()))
+                };
+                let Some(agent_id) = effective else {
+                    return Err(Error::Task(
+                        "cannot queue review feedback for an unassigned thread".into(),
+                    ));
+                };
+                (agent_id, id)
+            } else if let Some(preferred) = pr_agent_id.as_deref() {
+                let matched = transaction
+                    .query_row(
+                        "SELECT id FROM task_threads
+                         WHERE task_id = ?1 AND agent_id = ?2 AND status NOT IN ('cancelled')
+                         ORDER BY CASE WHEN id = ?3 THEN 0 ELSE 1 END,
+                                  created_at DESC, id DESC
+                         LIMIT 1",
+                        rusqlite::params![task_id, preferred, default_thread_id],
+                        |row| row.get::<_, String>(0),
+                    )
+                    .optional()?;
+                if let Some(thread_id) = matched {
+                    (preferred.to_string(), thread_id)
+                } else {
+                    let agent_id = task_agent_id
+                        .filter(|agent_id| !agent_id.trim().is_empty())
+                        .ok_or_else(|| {
+                            Error::Task(
+                                "cannot queue review feedback for an unassigned task".into(),
                             )
-                            .optional()
-                            .ok()
-                            .flatten()
-                            .map(|thread_id| (preferred.to_string(), thread_id))
-                    })
-            });
-            let (agent_id, thread_id) = if let Some((agent_id, thread_id)) = preferred_thread {
-                (agent_id, thread_id)
+                        })?;
+                    (agent_id, default_thread_id.clone())
+                }
             } else {
                 let agent_id = task_agent_id
                     .filter(|agent_id| !agent_id.trim().is_empty())
@@ -1277,6 +1439,32 @@ impl TaskQueue {
         })
     }
 
+    /// `queued_wait` for a specific thread's oldest queued attempt, if it has one.
+    pub fn queued_wait_for_thread(
+        &self,
+        task_id: &str,
+        thread_id: &str,
+    ) -> Result<Option<QueueWait>> {
+        let attempt_id: Option<String> = self.db.with_conn(|conn| {
+            Ok::<_, Error>(
+                conn.query_row(
+                    "SELECT attempt_id FROM task_queue
+                     WHERE task_id = ?1
+                       AND COALESCE(thread_id, task_id) = ?2
+                       AND status = 'queued' AND attempt_id IS NOT NULL
+                     ORDER BY queued_at, id LIMIT 1",
+                    rusqlite::params![task_id, thread_id],
+                    |row| row.get(0),
+                )
+                .optional()?,
+            )
+        })?;
+        match attempt_id {
+            Some(attempt_id) => self.queued_wait(&attempt_id),
+            None => Ok(None),
+        }
+    }
+
     /// `queued_wait` for the task's oldest queued attempt, if it has one.
     pub fn queued_wait_for_task(&self, task_id: &str) -> Result<Option<QueueWait>> {
         let attempt_id: Option<String> = self.db.with_conn(|conn| {
@@ -1447,24 +1635,31 @@ impl TaskQueue {
             debug!(finalized, "recovered terminal queue dispatches");
         }
 
-        let orphaned: Vec<(i64, String, String, String)> = self.db.with_conn(|conn| {
-            let mut stmt = conn.prepare(
-                "SELECT q.id, a.id, a.session_id, q.task_id
+        let orphaned: Vec<(i64, String, String, String, Option<String>)> =
+            self.db.with_conn(|conn| {
+                let mut stmt = conn.prepare(
+                    "SELECT q.id, a.id, a.session_id, q.task_id, COALESCE(a.thread_id, q.thread_id)
                  FROM task_queue q
                  JOIN work_attempts a ON a.id = q.attempt_id
                  WHERE q.status = 'running'
                    AND a.status IN (
                        'queued', 'preparing', 'running', 'waiting_for_input', 'review'
                    )",
-            )?;
-            let rows = stmt
-                .query_map([], |row| {
-                    Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
-                })?
-                .filter_map(|row| row.ok())
-                .collect();
-            Ok::<_, Error>(rows)
-        })?;
+                )?;
+                let rows = stmt
+                    .query_map([], |row| {
+                        Ok((
+                            row.get(0)?,
+                            row.get(1)?,
+                            row.get(2)?,
+                            row.get(3)?,
+                            row.get(4)?,
+                        ))
+                    })?
+                    .filter_map(|row| row.ok())
+                    .collect();
+                Ok::<_, Error>(rows)
+            })?;
 
         if orphaned.is_empty() {
             return Ok(0);
@@ -1472,7 +1667,7 @@ impl TaskQueue {
 
         self.db.with_conn(|conn| {
             let tx = conn.unchecked_transaction()?;
-            for (queue_id, attempt_id, session_id, task_id) in &orphaned {
+            for (queue_id, attempt_id, session_id, task_id, thread_id) in &orphaned {
                 tx.execute(
                     "UPDATE task_queue SET status = 'queued', started_at = NULL,
                         completed_at = NULL WHERE id = ?1",
@@ -1490,6 +1685,13 @@ impl TaskQueue {
                         updated_at = CURRENT_TIMESTAMP WHERE id = ?1",
                     [task_id],
                 )?;
+                let resolved_tid = thread_id.as_deref().unwrap_or(task_id.as_str());
+                crate::tasks::threads::TaskThreadManager::sync_thread_status_in_transaction(
+                    &tx,
+                    resolved_tid,
+                    "queued",
+                    Some(attempt_id),
+                )?;
                 tx.execute(
                     "UPDATE logical_sessions SET status = 'queued',
                         updated_at = CURRENT_TIMESTAMP WHERE id = ?1",
@@ -1502,9 +1704,10 @@ impl TaskQueue {
         })?;
 
         let sessions = SessionManager::new(self.db.clone());
-        for (_, attempt_id, session_id, task_id) in &orphaned {
-            let _ = sessions.append_event(
+        for (_, attempt_id, session_id, task_id, thread_id) in &orphaned {
+            let _ = sessions.append_event_for_thread(
                 session_id,
+                thread_id.as_deref(),
                 crate::sessions::NewEvent {
                     attempt_id: Some(attempt_id),
                     task_id: Some(task_id),

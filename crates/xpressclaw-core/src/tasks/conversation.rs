@@ -441,6 +441,28 @@ impl TaskConversation {
         )
     }
 
+    pub(crate) fn insert_text_message_for_thread_in_transaction(
+        transaction: &rusqlite::Transaction<'_>,
+        task_id: &str,
+        thread_id: &str,
+        role: &str,
+        content: &str,
+    ) -> Result<TaskMessage> {
+        Self::insert_message_in_transaction(
+            transaction,
+            task_id,
+            role,
+            content,
+            MessageExtras {
+                thread_id: Some(thread_id),
+                image_attachments: &[],
+                published_files: &[],
+                attempt_id: None,
+                visualizations: &[],
+            },
+        )
+    }
+
     /// Commit the final Task reply and terminal attempt/queue state together.
     /// Cancellation and completion therefore have one SQLite serialization
     /// point, and a failed attachment/message write leaves the running work
@@ -548,12 +570,26 @@ impl TaskConversation {
                         WHERE session_id = ?1 AND status = 'queued'
                     ) THEN 'queued'
                     WHEN EXISTS(
-                        SELECT 1 FROM tasks
-                        WHERE agent_id = ?1 AND status = 'waiting_for_input'
+                        SELECT 1 FROM task_threads th
+                        JOIN tasks t ON t.id = th.task_id
+                        WHERE COALESCE(th.agent_id, t.agent_id) = ?1
+                          AND th.status = 'waiting_for_input'
+                          AND t.status NOT IN ('completed', 'cancelled')
+                    ) OR EXISTS(
+                        SELECT 1 FROM tasks t
+                        WHERE t.agent_id = ?1 AND t.status = 'waiting_for_input'
+                          AND NOT EXISTS (SELECT 1 FROM task_threads th WHERE th.task_id = t.id AND th.status = 'waiting_for_input')
                     ) THEN 'waiting_for_input'
                     WHEN EXISTS(
-                        SELECT 1 FROM tasks
-                        WHERE agent_id = ?1 AND status = 'blocked'
+                        SELECT 1 FROM task_threads th
+                        JOIN tasks t ON t.id = th.task_id
+                        WHERE COALESCE(th.agent_id, t.agent_id) = ?1
+                          AND th.status = 'blocked'
+                          AND t.status NOT IN ('completed', 'cancelled')
+                    ) OR EXISTS(
+                        SELECT 1 FROM tasks t
+                        WHERE t.agent_id = ?1 AND t.status = 'blocked'
+                          AND NOT EXISTS (SELECT 1 FROM task_threads th WHERE th.task_id = t.id AND th.status = 'blocked')
                     ) THEN 'blocked'
                     ELSE 'idle'
                  END,

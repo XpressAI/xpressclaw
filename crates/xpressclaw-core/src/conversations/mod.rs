@@ -2420,6 +2420,7 @@ mod tests {
                 title: "Check release".into(),
                 description: Some("Update the room.".into()),
                 continuation_task_id: None,
+                continuation_thread_id: None,
                 conversation_id: Some(conv.id.clone()),
                 quota_gate: None,
             })
