@@ -1485,7 +1485,19 @@ fn import_tasks(connection: &Connection, snapshot: &PortableSnapshot) -> Result<
                     agent_id = excluded.agent_id,
                     status = excluded.status,
                     session_config = COALESCE(excluded.session_config, task_threads.session_config),
-                    context = COALESCE(excluded.context, task_threads.context),
+                    context = CASE
+                        WHEN excluded.context IS NOT NULL THEN json_set(
+                            CASE
+                                WHEN json_valid(task_threads.context)
+                                     AND json_type(task_threads.context) = 'object'
+                                    THEN task_threads.context
+                                ELSE '{}'
+                            END,
+                            '$.session_mode',
+                            json_extract(excluded.context, '$.session_mode')
+                        )
+                        ELSE task_threads.context
+                    END,
                     sort_order = excluded.sort_order,
                     updated_at = excluded.updated_at,
                     completed_at = excluded.completed_at
@@ -2890,5 +2902,61 @@ mod tests {
                 .to_string()
                 .contains("dependency graph contains a cycle"));
         });
+    }
+
+    #[test]
+    fn import_preserves_local_thread_preferences_when_merging_session_mode() {
+        let db = Database::open_memory().unwrap();
+        insert_project_data(&db);
+        db.with_conn(|connection| {
+            connection
+                .execute(
+                    "INSERT INTO task_threads
+                        (id, task_id, title, kind, agent_id, status, context, sort_order)
+                     VALUES ('thread-coder', 'task-one', 'Coder', 'thread', 'atlas', 'idle',
+                             '{\"session_mode\":\"new\",\"acp_preferences\":{\"model\":\"opus\"}}', 1)",
+                    [],
+                )
+                .unwrap();
+        });
+        let config = Config {
+            agents: vec![AgentConfig {
+                name: "atlas".into(),
+                backend: "codex".into(),
+                ..AgentConfig::default()
+            }],
+            ..Config::default()
+        };
+        let mut snapshot = export_snapshot(&db, &config, &manifest()).unwrap();
+        let coder = snapshot
+            .tasks
+            .iter_mut()
+            .find(|t| t.id == "task-one")
+            .unwrap()
+            .threads
+            .iter_mut()
+            .find(|th| th.id == "thread-coder")
+            .unwrap();
+        assert_eq!(coder.session_mode.as_deref(), Some("new"));
+        coder.session_mode = Some("continue".into());
+
+        db.with_conn(|connection| {
+            let transaction = connection.unchecked_transaction().unwrap();
+            import_transaction(&transaction, &snapshot, false).unwrap();
+            transaction.commit().unwrap();
+        });
+
+        let stored_context: String = db.with_conn(|connection| {
+            connection
+                .query_row(
+                    "SELECT context FROM task_threads WHERE id = 'thread-coder'",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap()
+        });
+        let parsed: serde_json::Value = serde_json::from_str(&stored_context).unwrap();
+        assert_eq!(parsed["session_mode"], "continue");
+        assert_eq!(parsed["acp_preferences"]["model"], "opus");
     }
 }
