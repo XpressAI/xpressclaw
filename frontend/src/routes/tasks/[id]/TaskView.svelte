@@ -32,7 +32,7 @@
 	import { containerFileUrl, WORKSPACE_OPEN_SPLIT_EVENT, type WorkspaceOpenSplitDetail } from '$lib/workspace';
 
 	let dictationError = $state('');
-	let { taskId, compact = false }: { taskId: string; compact?: boolean } = $props();
+	let { taskId, compact = false, route }: { taskId: string; compact?: boolean; route?: string } = $props();
 	let planningTask = $state<Task | null>(null);
 	let planningError = $state('');
 	let planningLoading = $state(false);
@@ -1300,16 +1300,28 @@
 		);
 	}
 
+	function requestedThreadFromRoute(id: string): string | null {
+		if (route) {
+			const queryIndex = route.indexOf('?');
+			if (queryIndex !== -1) {
+				const param = new URLSearchParams(route.slice(queryIndex + 1)).get('thread')?.trim();
+				if (param) return param;
+			}
+		}
+		if (typeof window !== 'undefined' && window.location.pathname === `/tasks/${id}`) {
+			return new URLSearchParams(window.location.search).get('thread')?.trim() || null;
+		}
+		return null;
+	}
+
 	onMount(() => {
 		try { detailsCollapsed = localStorage.getItem(detailsPreferenceKey) === 'true'; } catch { /* Use the default when storage is unavailable. */ }
 		document.addEventListener('pointerdown', handleComposerPointerDown);
 		taskViewResizeObserver = new ResizeObserver(updateDetailsSidebarVisibility);
 		if (taskViewEl) taskViewResizeObserver.observe(taskViewEl);
 		updateDetailsSidebarVisibility();
-		if (typeof window !== 'undefined' && window.location.pathname === `/tasks/${taskId}`) {
-			const urlThread = new URLSearchParams(window.location.search).get('thread')?.trim() || null;
-			if (urlThread) activeThreadId = urlThread;
-		}
+		const urlThread = requestedThreadFromRoute(taskId);
+		if (urlThread) activeThreadId = urlThread;
 		const initialDraftScope = messageDraftScope();
 		messageInput = loadComposerDraft(initialDraftScope);
 		loadedDraftScope = initialDraftScope;
@@ -1496,9 +1508,7 @@
 	async function load() {
 		try {
 			const id = taskId;
-			const requestedThreadFromUrl = typeof window !== 'undefined' && window.location.pathname === `/tasks/${id}`
-				? new URLSearchParams(window.location.search).get('thread')?.trim() || null
-				: null;
+			const requestedThreadFromUrl = requestedThreadFromRoute(id);
 			const desiredThreadId = activeThreadId ?? requestedThreadFromUrl;
 			const switchVersion = ++threadSwitchVersion;
 			const [loadedTask, loadedAgents, subResult] = await Promise.all([

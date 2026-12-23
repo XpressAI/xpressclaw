@@ -103,7 +103,7 @@
 	{:else if tab.kind === 'tasks'}
 		<ActiveView route={tab.path} />
 	{:else if tab.kind === 'task' && tab.resourceId}
-		<ActiveView taskId={tab.resourceId} {compact} />
+		<ActiveView taskId={tab.resourceId} route={tab.path} {compact} />
 	{:else if tab.kind === 'workflow' && tab.resourceId}
 		<ActiveView workflowId={tab.resourceId} />
 	{:else if group === 'settings'}
