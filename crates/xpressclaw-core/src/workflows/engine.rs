@@ -191,14 +191,15 @@ impl WorkflowEngine {
                 "cannot run a workflow on a hidden task".into(),
             ));
         }
-        let source_thread_id = handoff_thread_id
-            .map(str::trim)
-            .filter(|v| !v.is_empty())
-            .or(task.default_thread_id.as_deref());
-        let handoff_summary = TaskConversation::new(self.db.clone())
-            .latest_assistant_content_for_thread(task_id, source_thread_id)?
-            .or_else(|| task.description.clone())
-            .unwrap_or_default();
+        let handoff_summary = if let Some(source_thread_id) =
+            handoff_thread_id.map(str::trim).filter(|v| !v.is_empty())
+        {
+            TaskConversation::new(self.db.clone())
+                .latest_assistant_content_for_thread(task_id, Some(source_thread_id))?
+                .unwrap_or_default()
+        } else {
+            String::new()
+        };
 
         let wf_record = self.manager.get(workflow_id)?;
         let wf_def = WorkflowDefinition::parse(&wf_record.yaml_content)?;
@@ -360,6 +361,86 @@ impl WorkflowEngine {
                 })
                 .transpose()?
                 .flatten();
+            let var_store_raw: Option<String> = transaction
+                .query_row(
+                    "SELECT variable_store FROM workflow_instances WHERE id = ?1",
+                    [instance_id],
+                    |row| row.get(0),
+                )
+                .optional()?
+                .flatten();
+            let var_map: Option<HashMap<String, Value>> = var_store_raw
+                .as_deref()
+                .and_then(|raw| serde_json::from_str(raw).ok());
+            let attached_task_id: Option<String> = var_map
+                .as_ref()
+                .filter(|m| m.get(ATTACHED_TASK_VAR).and_then(Value::as_bool) == Some(true))
+                .and_then(|m| m.get(ROOT_TASK_ID_VAR).and_then(Value::as_str))
+                .map(str::to_string);
+
+            let mut owned_tasks = Vec::new();
+            if let Some(ref attached_id) = attached_task_id {
+                let current_task_status: String = transaction
+                    .query_row(
+                        "SELECT status FROM tasks WHERE id = ?1",
+                        [attached_id.as_str()],
+                        |row| row.get(0),
+                    )
+                    .optional()?
+                    .unwrap_or_else(|| "in_progress".to_string());
+                let linked_rows: Vec<(Option<String>, Option<String>)> = {
+                    let mut stmt = transaction.prepare(
+                        "SELECT thread_id, continuation_attempt_id
+                         FROM workflow_step_executions
+                         WHERE instance_id = ?1 AND task_id = ?2
+                           AND status IN ('running', 'resuming')",
+                    )?;
+                    let rows = stmt
+                        .query_map(rusqlite::params![instance_id, attached_id], |row| {
+                            Ok((row.get(0)?, row.get(1)?))
+                        })?
+                        .collect::<std::result::Result<Vec<_>, _>>()?;
+                    rows
+                };
+                let mut attached_attempts = Vec::new();
+                for (thread_id, attempt_id) in linked_rows {
+                    if let Some(aid) = attempt_id.as_deref() {
+                        if let Some(cancelled) = sessions.cancel_workflow_attempt_in_transaction(
+                            &transaction,
+                            aid,
+                            None,
+                            &current_task_status,
+                            summary,
+                        )? {
+                            attached_attempts.push(cancelled);
+                        }
+                    }
+                    if let Some(tid) = thread_id.as_deref() {
+                        transaction.execute(
+                            "UPDATE task_threads
+                             SET status = 'cancelled', active_attempt_id = NULL,
+                                 updated_at = CURRENT_TIMESTAMP
+                             WHERE id = ?1 AND status NOT IN ('completed', 'cancelled')",
+                            [tid],
+                        )?;
+                        transaction.execute(
+                            "UPDATE task_queue
+                             SET status = 'failed', completed_at = CURRENT_TIMESTAMP,
+                                 harness_response = 'workflow cancelled'
+                             WHERE thread_id = ?1 AND status = 'queued'",
+                            [tid],
+                        )?;
+                    }
+                }
+                transaction.execute(
+                    "UPDATE tasks SET stage = NULL, updated_at = CURRENT_TIMESTAMP WHERE id = ?1",
+                    [attached_id.as_str()],
+                )?;
+                if !attached_attempts.is_empty() {
+                    owned_tasks.push((attached_id.clone(), attached_attempts));
+                }
+            }
+
             let task_ids = {
                 let mut statement = transaction.prepare(
                     "SELECT DISTINCT e.task_id FROM workflow_step_executions e
@@ -371,8 +452,10 @@ impl WorkflowEngine {
                     .collect::<std::result::Result<Vec<_>, _>>()?;
                 ids
             };
-            let mut owned_tasks = Vec::new();
             for task_id in task_ids {
+                if attached_task_id.as_deref() == Some(task_id.as_str()) {
+                    continue;
+                }
                 if let Some(attempts) = sessions.cancel_task_attempts_in_transaction(&transaction, &task_id, summary)? {
                     owned_tasks.push((task_id, attempts));
                 }
@@ -7498,7 +7581,7 @@ flows:
         let wf_id = create_workflow(&db, &def.to_yaml().unwrap());
 
         let (instance_id, first_thread_id) = engine
-            .start_instance_for_task(&wf_id, &task.id, None, Value::Null)
+            .start_instance_for_task(&wf_id, &task.id, Some(&task.id), Value::Null)
             .unwrap();
         let first_tid = first_thread_id.expect("stage 1 creates a workflow_step thread");
         assert_ne!(first_tid, task.id);
@@ -7535,6 +7618,40 @@ flows:
             "completed"
         );
         assert_eq!(board.get(&task.id).unwrap().stage, None);
+
+        // Omitting handoff_thread_id suppresses conversation handoff, and cancelling an
+        // attached pipeline cancels only its own stage thread/attempt without cancelling
+        // the task or unrelated threads.
+        let (cancelled_inst_id, no_handoff_tid) = engine
+            .start_instance_for_task(&wf_id, &task.id, None, Value::Null)
+            .unwrap();
+        let no_handoff_tid = no_handoff_tid.unwrap();
+        let no_handoff_msgs = conv
+            .get_messages_after_for_thread(&task.id, Some(&no_handoff_tid), Some(0))
+            .unwrap();
+        assert!(!no_handoff_msgs
+            .iter()
+            .any(|m| m.content.contains("Agreed spec: two-tier LRU with SWR.")));
+        engine
+            .cancel_instance(&cancelled_inst_id, "User cancelled pipeline")
+            .unwrap();
+        let after_cancel_task = board.get(&task.id).unwrap();
+        assert_ne!(after_cancel_task.status, TaskStatus::Cancelled);
+        assert_eq!(after_cancel_task.stage, None);
+        assert_eq!(
+            TaskThreadManager::new(db.clone())
+                .get_for_task(&task.id, &no_handoff_tid)
+                .unwrap()
+                .status,
+            "cancelled"
+        );
+        assert_ne!(
+            TaskThreadManager::new(db.clone())
+                .get_for_task(&task.id, &task.id)
+                .unwrap()
+                .status,
+            "cancelled"
+        );
 
         // separate_task: true opts a step out to its own standalone Task
         let separate_wf = create_workflow(
