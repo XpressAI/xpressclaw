@@ -299,14 +299,39 @@ async function setupThreadMocks(page: Page) {
 				has_more_after: false,
 			};
 		} else if (path === '/api/tasks/task-1/config' && method === 'GET') {
-			configQueries.push(url.searchParams.get('thread_id'));
-			data = {
-				availability: 'unavailable',
-				context: null,
-				config_options: [],
-				modes: null,
-				pending: {},
-			};
+			const threadId = url.searchParams.get('thread_id');
+			configQueries.push(threadId);
+			if (threadId === 'thread-impl') {
+				data = {
+					availability: 'ready',
+					context: { agent_id: 'coder', runner_kind: 'claude' },
+					revision: 'rev-impl-1',
+					config_options: [
+						{
+							id: 'model',
+							name: 'Model',
+							category: 'model',
+							type: 'select',
+							currentValue: 'claude-opus',
+							options: [
+								{ value: 'claude-opus', name: 'Claude Opus' },
+								{ value: 'claude-sonnet', name: 'Claude Sonnet' },
+							],
+						},
+					],
+					modes: null,
+					pending: {},
+					notice: '',
+				};
+			} else {
+				data = {
+					availability: 'unavailable',
+					context: null,
+					config_options: [],
+					modes: null,
+					pending: {},
+				};
+			}
 		} else if (path === '/api/tasks/task-1/status' && method === 'PATCH') {
 			const body = JSON.parse(request.postData() ?? '{}') as Record<string, unknown>;
 			statusRequests.push(body);
@@ -392,6 +417,7 @@ test('creates a cross-agent handoff thread, forks in-task, switches threads, and
 		},
 	]);
 	expect(configQueries).toContain('thread-impl');
+	await expect(page.getByText('Claude Opus')).toBeVisible();
 
 	// Switch back to Main via the handoff lineage pill
 	await page.locator('[data-handoff-source-thread-link]').click();

@@ -1235,11 +1235,15 @@ export const tasks = {
 			method: 'PATCH',
 			body: JSON.stringify(data)
 		}),
-	updateStatus: (id: string, status: string, options?: { force?: boolean }) =>
-		request<Task>(`/api/tasks/${id}/status`, {
+	updateStatus: (id: string, status: string, options?: { force?: boolean; threadId?: string }) => {
+		const payload: Record<string, unknown> = { status };
+		if (options?.force) payload.force = true;
+		if (options?.threadId) payload.thread_id = options.threadId;
+		return request<Task>(`/api/tasks/${id}/status`, {
 			method: 'PATCH',
-			body: JSON.stringify(options?.force ? { status, force: true } : { status })
-		}),
+			body: JSON.stringify(payload)
+		});
+	},
 	delete: (id: string) => request<void>(`/api/tasks/${id}`, { method: 'DELETE' }),
 	threads: {
 		list: (taskId: string) =>

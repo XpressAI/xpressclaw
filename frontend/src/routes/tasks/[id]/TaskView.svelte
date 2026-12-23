@@ -735,7 +735,7 @@
 	}
 
 	function applySnapshot(snapshot: TaskControlSnapshot) {
-		if (snapshot.context && snapshot.context.agent_id !== task?.agent_id) return;
+		if (snapshot.context && snapshot.context.agent_id !== activeAgentId) return;
 		controlSnapshot = snapshot;
 		const options = validConfigOptions(snapshot.config_options);
 		const mode = legacyModeOption(snapshot.modes);
@@ -756,7 +756,7 @@
 	}
 
 	async function refreshModelMenu(showErrors = false, rethrowTransient = false) {
-		if (!task?.agent_id || disposed) return;
+		if (!activeAgentId || disposed) return;
 		if (configUpdating) {
 			configRefreshPendingAfterUpdate = true;
 			return;
@@ -768,7 +768,7 @@
 			} catch {
 				// Run a fresh config snapshot below regardless of the prior caller's outcome.
 			}
-			if (!task?.agent_id || configUpdating || disposed) {
+			if (!activeAgentId || configUpdating || disposed) {
 				if (configUpdating) configRefreshPendingAfterUpdate = true;
 				return;
 			}
@@ -2175,13 +2175,14 @@
 		modelMenuOpen = false;
 	}
 
-	async function updateStatus(status: string, force = false) {
+	async function updateStatus(status: string, force = false, threadId?: string) {
 		if (!task || platformManaged || statusUpdating) return;
 		statusUpdating = true;
 		actionError = '';
 		forceCompleteOffer = null;
 		try {
-			task = await tasks.updateStatus(task.id, status, force ? { force: true } : undefined);
+			const options = force || threadId ? { ...(force ? { force: true } : {}), ...(threadId ? { threadId } : {}) } : undefined;
+			task = await tasks.updateStatus(task.id, status, options);
 			await load();
 		} catch (e) {
 			const msg = e instanceof Error ? e.message : String(e);
@@ -2480,7 +2481,7 @@
 {#if signInAgentId}
 	<AgentSignIn agentId={signInAgentId} onclose={() => signInAgentId = null}
 		onauthenticated={() => authenticatedAttemptId = latestErrorAttempt?.id ?? null}
-		onretry={platformManaged ? undefined : async () => { await updateStatus('in_progress'); if (actionError) throw new Error(actionError); }} />
+		onretry={platformManaged ? undefined : async () => { await updateStatus('in_progress', false, scopedThreadId()); if (actionError) throw new Error(actionError); }} />
 {/if}
 
 {#snippet taskDetails(current: Task)}
@@ -3101,7 +3102,7 @@
 											</details>
 											{#if authenticationRequired && activeAgentId}
 												{#if authenticatedAttemptId === item.attempt.id}
-													{#if !platformManaged}<button type="button" onclick={() => updateStatus('in_progress')} disabled={statusUpdating} class="min-h-8 px-2 text-primary underline">Retry task</button>{/if}
+													{#if !platformManaged}<button type="button" onclick={() => updateStatus('in_progress', false, scopedThreadId())} disabled={statusUpdating} class="min-h-8 px-2 text-primary underline">Retry task</button>{/if}
 												{:else}
 													<button type="button" onclick={() => signInAgentId = activeAgentId} class="min-h-8 px-2 text-primary underline">Sign in</button>
 												{/if}
