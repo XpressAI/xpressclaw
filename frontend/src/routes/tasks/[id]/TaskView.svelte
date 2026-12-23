@@ -1418,7 +1418,7 @@
 		const target = `${url.pathname}${url.search}${url.hash}`;
 		const current = `${window.location.pathname}${window.location.search}${window.location.hash}`;
 		if (target !== current) {
-			window.history.replaceState(window.history.state, '', target);
+			void goto(target, { replaceState: true, keepFocus: true, noScroll: true });
 		}
 	}
 
