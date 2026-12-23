@@ -1024,16 +1024,25 @@ impl TaskBoard {
                 conn,
                 rusqlite::TransactionBehavior::Immediate,
             )?;
-            let parent_project = transaction
+            let (parent_project, default_thread_id): (Option<String>, String) = transaction
                 .query_row(
-                    "SELECT project_id FROM tasks WHERE id = ?1",
+                    "SELECT project_id, COALESCE(default_thread_id, id) FROM tasks WHERE id = ?1",
                     [parent_task_id],
-                    |row| row.get::<_, Option<String>>(0),
+                    |row| Ok((row.get(0)?, row.get(1)?)),
                 )
                 .optional()?
                 .ok_or_else(|| Error::TaskNotFound {
                     id: parent_task_id.to_string(),
                 })?;
+            let plan_thread_id: String = transaction
+                .query_row(
+                    "SELECT COALESCE(thread_id, ?3) FROM work_attempts
+                     WHERE id = ?1 AND task_id = ?2",
+                    rusqlite::params![attempt_id, parent_task_id, default_thread_id],
+                    |row| row.get(0),
+                )
+                .optional()?
+                .unwrap_or_else(|| default_thread_id.clone());
             let mut stmt = transaction.prepare(
                 "SELECT id, context FROM tasks
                  WHERE parent_task_id = ?1 AND provenance = 'native_plan'
@@ -1043,12 +1052,19 @@ impl TaskBoard {
                 .query_map([parent_task_id], |row| {
                     let id: String = row.get(0)?;
                     let context: Option<String> = row.get(1)?;
-                    let index = context
+                    let parsed = context
                         .as_deref()
-                        .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok())
+                        .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok());
+                    let index = parsed
+                        .as_ref()
                         .filter(|value| {
                             value.get("origin").and_then(|value| value.as_str())
                                 == Some("native_plan")
+                                && value
+                                    .get("thread_id")
+                                    .and_then(|value| value.as_str())
+                                    .unwrap_or(default_thread_id.as_str())
+                                    == plan_thread_id.as_str()
                         })
                         .and_then(|value| value.get("index").and_then(|value| value.as_u64()))
                         .map(|value| value as usize);
@@ -1065,6 +1081,7 @@ impl TaskBoard {
                     "lifecycle": "ephemeral",
                     "completion_gate": false,
                     "attempt_id": attempt_id,
+                    "thread_id": plan_thread_id,
                     "index": index,
                 })
                 .to_string();
@@ -1132,21 +1149,56 @@ impl TaskBoard {
     /// Close unfinished ACP plan rows without claiming that speculative work
     /// was completed. Explicitly delegated children are never touched.
     pub fn defer_reported_subtasks(&self, parent_task_id: &str, reason: &str) -> Result<usize> {
+        self.defer_reported_subtasks_for_thread(parent_task_id, None, reason)
+    }
+
+    /// Close unfinished ACP plan rows for a specific thread (or across all
+    /// threads when `thread_id` is `None`).
+    pub fn defer_reported_subtasks_for_thread(
+        &self,
+        parent_task_id: &str,
+        thread_id: Option<&str>,
+        reason: &str,
+    ) -> Result<usize> {
         let now = Utc::now()
             .naive_utc()
             .format("%Y-%m-%d %H:%M:%S")
             .to_string();
         self.db.with_conn(|conn| {
-            Self::defer_reported_subtasks_on_conn(conn, parent_task_id, reason, &now)
+            Self::defer_reported_subtasks_for_thread_on_conn(
+                conn,
+                parent_task_id,
+                thread_id,
+                reason,
+                &now,
+            )
         })
     }
 
-    pub(super) fn defer_reported_subtasks_on_conn(
+    pub(crate) fn defer_reported_subtasks_on_conn(
         conn: &rusqlite::Connection,
         parent_task_id: &str,
         reason: &str,
         now: &str,
     ) -> Result<usize> {
+        Self::defer_reported_subtasks_for_thread_on_conn(conn, parent_task_id, None, reason, now)
+    }
+
+    pub(crate) fn defer_reported_subtasks_for_thread_on_conn(
+        conn: &rusqlite::Connection,
+        parent_task_id: &str,
+        thread_id: Option<&str>,
+        reason: &str,
+        now: &str,
+    ) -> Result<usize> {
+        let default_thread_id: String = conn
+            .query_row(
+                "SELECT COALESCE(default_thread_id, id) FROM tasks WHERE id = ?1",
+                [parent_task_id],
+                |row| row.get(0),
+            )
+            .optional()?
+            .unwrap_or_else(|| parent_task_id.to_string());
         let mut statement = conn.prepare(
             "SELECT id, context FROM tasks
              WHERE parent_task_id = ?1 AND provenance = 'native_plan'
@@ -1157,6 +1209,21 @@ impl TaskBoard {
                 Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?))
             })?
             .filter_map(|row| row.ok())
+            .filter(|(_, raw_context)| {
+                let Some(target_tid) = thread_id else {
+                    return true;
+                };
+                let row_tid = raw_context
+                    .as_deref()
+                    .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok())
+                    .and_then(|v| {
+                        v.get("thread_id")
+                            .and_then(|t| t.as_str())
+                            .map(str::to_owned)
+                    })
+                    .unwrap_or_else(|| default_thread_id.clone());
+                row_tid == target_tid
+            })
             .collect::<Vec<_>>();
         drop(statement);
         for (id, raw_context) in &rows {
@@ -3475,6 +3542,140 @@ mod tests {
             .unwrap();
         assert_eq!(completed.len(), 1);
         assert_eq!(board.get(&parent.id).unwrap().status, TaskStatus::Completed);
+    }
+
+    #[test]
+    fn sync_and_defer_reported_subtasks_are_isolated_per_thread() {
+        let (db, board) = setup();
+        db.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO agents (id, name, backend, config)
+                 VALUES ('developer', 'Developer', 'codex', '{}'),
+                        ('reviewer', 'Reviewer', 'codex', '{}')",
+                [],
+            )
+        })
+        .unwrap();
+        let threads = crate::tasks::threads::TaskThreadManager::new(db.clone());
+        let parent = board
+            .create(&CreateTask {
+                title: "Multi-thread plan task".to_string(),
+                agent_id: Some("developer".to_string()),
+                ..Default::default()
+            })
+            .unwrap();
+        let main_thread_id = threads.resolve_default_thread_id(&parent.id).unwrap();
+        let review_thread = threads
+            .create(
+                &parent.id,
+                &crate::tasks::threads::CreateTaskThread {
+                    title: Some("Review".to_string()),
+                    agent_id: Some("reviewer".to_string()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let sessions = crate::sessions::SessionManager::new(db.clone());
+        sessions.ensure("developer", None).unwrap();
+        sessions.ensure("reviewer", None).unwrap();
+        db.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO work_attempts
+                    (id, session_id, task_id, thread_id, runner, status)
+                 VALUES ('attempt-main', 'developer', ?1, ?2, 'codex', 'running'),
+                        ('attempt-review', 'reviewer', ?1, ?3, 'codex', 'running')",
+                rusqlite::params![parent.id, main_thread_id, review_thread.id],
+            )
+        })
+        .unwrap();
+
+        board
+            .sync_reported_subtasks(
+                &parent.id,
+                "attempt-main",
+                &[
+                    ReportedSubtask {
+                        title: "Main step 1".to_string(),
+                        status: TaskStatus::Completed,
+                    },
+                    ReportedSubtask {
+                        title: "Main step 2".to_string(),
+                        status: TaskStatus::InProgress,
+                    },
+                    ReportedSubtask {
+                        title: "Main step 3".to_string(),
+                        status: TaskStatus::Pending,
+                    },
+                ],
+            )
+            .unwrap();
+
+        // A shorter plan emitted by a secondary thread must not overwrite or
+        // delete Main's checklist items.
+        let after_second = board
+            .sync_reported_subtasks(
+                &parent.id,
+                "attempt-review",
+                &[ReportedSubtask {
+                    title: "Review diff".to_string(),
+                    status: TaskStatus::InProgress,
+                }],
+            )
+            .unwrap();
+        let main_items: Vec<&Task> = after_second
+            .iter()
+            .filter(|task| {
+                task.context
+                    .as_ref()
+                    .and_then(|ctx| ctx.get("thread_id"))
+                    .and_then(serde_json::Value::as_str)
+                    == Some(main_thread_id.as_str())
+            })
+            .collect();
+        let review_items: Vec<&Task> = after_second
+            .iter()
+            .filter(|task| {
+                task.context
+                    .as_ref()
+                    .and_then(|ctx| ctx.get("thread_id"))
+                    .and_then(serde_json::Value::as_str)
+                    == Some(review_thread.id.as_str())
+            })
+            .collect();
+        assert_eq!(main_items.len(), 3);
+        assert_eq!(main_items[0].title, "Main step 1");
+        assert_eq!(main_items[1].title, "Main step 2");
+        assert_eq!(main_items[2].title, "Main step 3");
+        assert_eq!(review_items.len(), 1);
+        assert_eq!(review_items[0].title, "Review diff");
+
+        // Retiring the review thread's unfinished plan items must leave Main's
+        // live checklist intact.
+        let deferred = board
+            .defer_reported_subtasks_for_thread(
+                &parent.id,
+                Some(&review_thread.id),
+                "successful_attempt_completed",
+            )
+            .unwrap();
+        assert_eq!(deferred, 1);
+
+        let after_defer = board.list_subtasks(&parent.id).unwrap();
+        let review_item = after_defer
+            .iter()
+            .find(|task| task.title == "Review diff")
+            .unwrap();
+        assert_eq!(review_item.status, TaskStatus::Cancelled);
+        let main_step_2 = after_defer
+            .iter()
+            .find(|task| task.title == "Main step 2")
+            .unwrap();
+        let main_step_3 = after_defer
+            .iter()
+            .find(|task| task.title == "Main step 3")
+            .unwrap();
+        assert_eq!(main_step_2.status, TaskStatus::InProgress);
+        assert_eq!(main_step_3.status, TaskStatus::Pending);
     }
 
     #[test]

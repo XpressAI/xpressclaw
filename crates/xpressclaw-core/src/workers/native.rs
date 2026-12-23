@@ -2437,49 +2437,62 @@ fn finalize_successful_task_attempt(
     ) {
         return Ok(Vec::new());
     }
-    if waiting_for_user {
-        db.with_conn(|conn| {
-            let thread_id: Option<String> = conn
-                .query_row(
-                    "SELECT COALESCE(a.thread_id, t.default_thread_id, t.id)
-                     FROM work_attempts a
-                     JOIN tasks t ON t.id = a.task_id
-                     WHERE a.id = ?1 AND a.task_id = ?2",
-                    rusqlite::params![attempt_id, task_id],
-                    |row| row.get(0),
-                )
-                .optional()?;
-            if let Some(thread_id) = thread_id {
-                let thread_has_active: bool = conn.query_row(
-                    "SELECT EXISTS(
-                         SELECT 1 FROM task_queue
-                         WHERE task_id = ?1
-                           AND COALESCE(thread_id, task_id) = ?2
-                           AND status IN ('queued', 'running')
-                     )",
-                    rusqlite::params![task_id, thread_id],
-                    |row| row.get(0),
-                )?;
-                if !thread_has_active {
-                    conn.execute(
-                        "UPDATE task_threads
-                         SET status = CASE
-                                 WHEN status IN ('completed', 'cancelled') THEN status
-                                 ELSE 'waiting_for_input'
-                             END,
-                             active_attempt_id = NULL,
-                             updated_at = CURRENT_TIMESTAMP
-                         WHERE id = ?1 AND task_id = ?2",
-                        rusqlite::params![thread_id, task_id],
-                    )?;
-                }
-            }
-            Ok::<_, Error>(())
-        })?;
-    }
+    let (attempt_thread_id, thread_has_active): (Option<String>, bool) = db.with_conn(|conn| {
+        let default_thread_id: String = conn
+            .query_row(
+                "SELECT COALESCE(default_thread_id, id) FROM tasks WHERE id = ?1",
+                [task_id],
+                |row| row.get(0),
+            )
+            .optional()?
+            .unwrap_or_else(|| task_id.to_string());
+        let thread_id: String = conn
+            .query_row(
+                "SELECT COALESCE(thread_id, ?3)
+                 FROM work_attempts
+                 WHERE id = ?1 AND task_id = ?2",
+                rusqlite::params![attempt_id, task_id, default_thread_id],
+                |row| row.get(0),
+            )
+            .optional()?
+            .unwrap_or_else(|| default_thread_id.clone());
+        let has_active: bool = conn.query_row(
+            "SELECT EXISTS(
+                 SELECT 1 FROM task_queue
+                 WHERE task_id = ?1
+                   AND COALESCE(thread_id, ?3) = ?2
+                   AND status IN ('queued', 'running')
+             ) OR EXISTS(
+                 SELECT 1 FROM work_attempts
+                 WHERE task_id = ?1
+                   AND COALESCE(thread_id, ?3) = ?2
+                   AND status IN ('queued', 'preparing', 'running', 'waiting_for_input', 'review')
+             )",
+            rusqlite::params![task_id, thread_id, default_thread_id],
+            |row| row.get(0),
+        )?;
+        if waiting_for_user && !has_active {
+            conn.execute(
+                "UPDATE task_threads
+                 SET status = CASE
+                         WHEN status IN ('completed', 'cancelled') THEN status
+                         ELSE 'waiting_for_input'
+                     END,
+                     active_attempt_id = NULL,
+                     updated_at = CURRENT_TIMESTAMP
+                 WHERE id = ?1 AND task_id = ?2",
+                rusqlite::params![thread_id, task_id],
+            )?;
+        }
+        Ok::<_, Error>((Some(thread_id), has_active))
+    })?;
     let response_active = queue.has_active_response_for_task(task_id)?;
-    if !response_active && !waiting_for_user {
-        board.defer_reported_subtasks(task_id, "successful_attempt_completed")?;
+    if !thread_has_active && !waiting_for_user {
+        board.defer_reported_subtasks_for_thread(
+            task_id,
+            attempt_thread_id.as_deref(),
+            "successful_attempt_completed",
+        )?;
     }
     let review_gate =
         crate::workers::github_review::GithubReviewManager::new(db.clone()).gate(task_id)?;

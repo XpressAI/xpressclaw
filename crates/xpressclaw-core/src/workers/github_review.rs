@@ -1236,18 +1236,37 @@ fn finalize_if_satisfied(
             .naive_utc()
             .format("%Y-%m-%d %H:%M:%S")
             .to_string();
-        transaction.execute(
-            "UPDATE tasks SET status = 'cancelled', updated_at = ?1, completed_at = NULL,
-                context = json_set(
-                    COALESCE(context, '{}'),
-                    '$.plan_disposition', 'deferred',
-                    '$.resolved_reason', 'review_gate_satisfied',
-                    '$.resolved_at', ?1
-                )
-             WHERE parent_task_id = ?2 AND provenance = 'native_plan'
-               AND status NOT IN ('completed', 'cancelled')",
-            rusqlite::params![completed_at, item.task_id],
+        let default_thread_id: String = transaction
+            .query_row(
+                "SELECT COALESCE(default_thread_id, id) FROM tasks WHERE id = ?1",
+                [&item.task_id],
+                |row| row.get(0),
+            )
+            .optional()?
+            .unwrap_or_else(|| item.task_id.clone());
+        let item_thread_id = item
+            .thread_id
+            .clone()
+            .unwrap_or_else(|| default_thread_id.clone());
+        let item_thread_has_open_attempt: bool = transaction.query_row(
+            "SELECT EXISTS(
+                SELECT 1 FROM work_attempts
+                WHERE task_id = ?1
+                  AND COALESCE(thread_id, ?3) = ?2
+                  AND status IN ('queued', 'preparing', 'running', 'waiting_for_input', 'review')
+             )",
+            rusqlite::params![item.task_id, item_thread_id, default_thread_id],
+            |row| row.get(0),
         )?;
+        if !item_thread_has_open_attempt {
+            TaskBoard::defer_reported_subtasks_for_thread_on_conn(
+                &transaction,
+                &item.task_id,
+                Some(&item_thread_id),
+                "review_gate_satisfied",
+                &completed_at,
+            )?;
+        }
         let subtasks_complete: bool = transaction.query_row(
             "SELECT NOT EXISTS(
                 SELECT 1 FROM tasks
@@ -1269,6 +1288,12 @@ fn finalize_if_satisfied(
             transaction.commit()?;
             return Ok(None);
         }
+        TaskBoard::defer_reported_subtasks_on_conn(
+            &transaction,
+            &item.task_id,
+            "review_gate_satisfied",
+            &completed_at,
+        )?;
 
         transaction.execute(
             "INSERT INTO task_messages (task_id, thread_id, role, content)
