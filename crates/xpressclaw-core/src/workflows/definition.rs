@@ -316,7 +316,10 @@ impl WorkflowDefinition {
                 } else {
                     parts.push(format!("Execute the {label} stage for this task."));
                 }
-                parts.push("Task context: {{task.title}}\n{{task.handoff_summary}}".to_string());
+                parts.push(
+                    "Task context: {{task.title}}\n{{task.description}}\n{{task.handoff_summary}}"
+                        .to_string(),
+                );
                 parts.join("\n\n")
             };
 

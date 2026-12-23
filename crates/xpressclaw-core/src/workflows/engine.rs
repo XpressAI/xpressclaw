@@ -66,6 +66,10 @@ struct LoopState {
 struct PreparedTaskStep {
     task_id: String,
     agent_id: String,
+    session_config: HashMap<String, Value>,
+    session_mode: &'static str,
+    project_id: Option<String>,
+    conversation_id: Option<String>,
 }
 
 /// The workflow runtime engine.
@@ -1021,7 +1025,8 @@ impl WorkflowEngine {
             }
         }
 
-        let prepared = self.prepare_task_step(instance_id, flow_name, step, ctx)?;
+        let prepared =
+            self.prepare_task_step_with_mode(instance_id, flow_name, step, ctx, use_threads)?;
         let execution = self.instances.create_task_execution(
             instance_id,
             flow_name,
@@ -1029,23 +1034,48 @@ impl WorkflowEngine {
             Some(ctx_json),
             &prepared.task_id,
         )?;
-        self.dispatch_task_step(step, &prepared, &execution)?;
         if use_threads {
             let label = step.label.as_deref().unwrap_or(&step.id);
             let _ = TaskBoard::new(self.db.clone()).set_stage(&prepared.task_id, Some(label));
+            let thread_session_config = (!prepared.session_config.is_empty())
+                .then(|| serde_json::json!(&prepared.session_config).to_string());
+            let thread_context = serde_json::json!({
+                "origin": "workflow",
+                "kind": "workflow",
+                "source_id": instance_id,
+                "flow": flow_name,
+                "step": step.id,
+                "session_mode": prepared.session_mode,
+                "session_config": &prepared.session_config,
+                "project_id": &prepared.project_id,
+                "conversation_id": &prepared.conversation_id,
+            })
+            .to_string();
             let _ = self.db.with_conn(|conn| {
                 conn.execute(
                     "UPDATE task_threads
-                     SET title = ?1, kind = ?2, agent_id = ?3, updated_at = CURRENT_TIMESTAMP
-                     WHERE id = ?4",
+                     SET title = ?1, kind = ?2, agent_id = ?3,
+                         session_config = ?4, context = ?5,
+                         updated_at = CURRENT_TIMESTAMP
+                     WHERE id = ?6",
                     rusqlite::params![
                         label,
                         THREAD_KIND_WORKFLOW_STEP,
                         &prepared.agent_id,
+                        thread_session_config,
+                        thread_context,
                         &prepared.task_id
                     ],
                 )
             });
+            let _ = self.instances.link_execution_thread_and_attempt(
+                &execution.id,
+                &prepared.task_id,
+                None,
+            );
+        }
+        self.dispatch_task_step(step, &prepared, &execution)?;
+        if use_threads {
             let active_attempt: Option<String> = self
                 .db
                 .with_conn(|conn| {
@@ -1082,48 +1112,36 @@ impl WorkflowEngine {
     ) -> Result<StepExecution> {
         let (agent_id, label, full_prompt, rendered_session_config) =
             self.render_task_step_fields(instance, step, ctx)?;
-        let thread = TaskThreadManager::new(self.db.clone()).create(
-            root_task_id,
-            &CreateTaskThread {
-                title: Some(label.clone()),
-                kind: Some(THREAD_KIND_WORKFLOW_STEP.to_string()),
-                agent_id: Some(agent_id.clone()),
-                fork_source_thread_id: None,
-                workflow_step_execution_id: None,
-                session_config: (!rendered_session_config.is_empty())
-                    .then(|| serde_json::json!(rendered_session_config)),
-                context: Some(serde_json::json!({
-                    "origin": "workflow",
-                    "kind": "workflow",
-                    "source_id": instance.id,
-                    "flow": flow_name,
-                    "step": step.id,
-                    "session_mode": if step.new_session { "new" } else { "continue" },
-                    "session_config": rendered_session_config,
-                    "project_id": instance.project_id,
-                    "conversation_id": instance.conversation_id,
-                })),
-            },
-        )?;
-        let _ = TaskBoard::new(self.db.clone()).set_stage(root_task_id, Some(&label));
-        let _ = SessionManager::new(self.db.clone()).ensure(&agent_id, Some(&agent_id));
-        let (_, queued) = TaskConversation::new(self.db.clone())
-            .add_user_message_for_thread_with_attachments_and_enqueue(
-                root_task_id,
-                Some(&thread.id),
-                Some(&agent_id),
-                &full_prompt,
-                &[],
-            )?;
-        let attempt_id = queued.and_then(|item| item.attempt_id);
-        let execution = self.instances.create_thread_execution(
+        let create_thread = CreateTaskThread {
+            title: Some(label.clone()),
+            kind: Some(THREAD_KIND_WORKFLOW_STEP.to_string()),
+            agent_id: Some(agent_id.clone()),
+            fork_source_thread_id: None,
+            workflow_step_execution_id: None,
+            session_config: (!rendered_session_config.is_empty())
+                .then(|| serde_json::json!(rendered_session_config)),
+            context: Some(serde_json::json!({
+                "origin": "workflow",
+                "kind": "workflow",
+                "source_id": instance.id,
+                "flow": flow_name,
+                "step": step.id,
+                "session_mode": if step.new_session { "new" } else { "continue" },
+                "session_config": rendered_session_config,
+                "project_id": instance.project_id,
+                "conversation_id": instance.conversation_id,
+            })),
+        };
+        let (thread, execution) = self.instances.create_and_dispatch_thread_execution(
             &instance.id,
             flow_name,
             &step.id,
             Some(ctx_json),
             root_task_id,
-            &thread.id,
-            attempt_id.as_deref(),
+            &label,
+            &agent_id,
+            &full_prompt,
+            &create_thread,
         )?;
         info!(
             instance_id = instance.id.as_str(),
@@ -1340,6 +1358,17 @@ impl WorkflowEngine {
         step: &Step,
         ctx: &Value,
     ) -> Result<PreparedTaskStep> {
+        self.prepare_task_step_with_mode(instance_id, flow_name, step, ctx, false)
+    }
+
+    fn prepare_task_step_with_mode(
+        &self,
+        instance_id: &str,
+        flow_name: &str,
+        step: &Step,
+        ctx: &Value,
+        for_threads: bool,
+    ) -> Result<PreparedTaskStep> {
         let agent_id = self.resolve_step_agent(step, ctx)?;
         let workflow_context = self.instances.get_instance(instance_id)?;
         if let Some(project_id) = workflow_context.project_id.as_deref() {
@@ -1446,6 +1475,34 @@ impl WorkflowEngine {
 
         let label = step.label.as_deref().unwrap_or(&step.id).to_string();
 
+        let session_mode = if step.new_session { "new" } else { "continue" };
+        // In thread mode, stage-specific `session_config` and `session_mode`
+        // live on the adopted stage thread so subsequent stages on the same
+        // root task never inherit stage 1's model or runner overrides.
+        let task_context = if for_threads {
+            serde_json::json!({
+                "origin": "workflow",
+                "kind": "workflow",
+                "source_id": instance_id,
+                "flow": flow_name,
+                "step": step.id,
+                "project_id": workflow_context.project_id,
+                "conversation_id": workflow_context.conversation_id,
+            })
+        } else {
+            serde_json::json!({
+                "origin": "workflow",
+                "kind": "workflow",
+                "source_id": instance_id,
+                "flow": flow_name,
+                "step": step.id,
+                "session_mode": session_mode,
+                "session_config": rendered_session_config,
+                "project_id": workflow_context.project_id,
+                "conversation_id": workflow_context.conversation_id,
+            })
+        };
+
         let board = TaskBoard::new(self.db.clone());
         let task = board.create(&CreateTask {
             backlog: false,
@@ -1457,22 +1514,16 @@ impl WorkflowEngine {
             sop_id: step.procedure.clone(),
             conversation_id: workflow_context.conversation_id.clone(),
             priority: None,
-            context: Some(serde_json::json!({
-                "origin": "workflow",
-                "kind": "workflow",
-                "source_id": instance_id,
-                "flow": flow_name,
-                "step": step.id,
-                "session_mode": if step.new_session { "new" } else { "continue" },
-                "session_config": rendered_session_config,
-                "project_id": workflow_context.project_id,
-                "conversation_id": workflow_context.conversation_id,
-            })),
+            context: Some(task_context),
         })?;
 
         Ok(PreparedTaskStep {
             task_id: task.id,
             agent_id,
+            session_config: rendered_session_config,
+            session_mode,
+            project_id: workflow_context.project_id,
+            conversation_id: workflow_context.conversation_id,
         })
     }
 
@@ -2480,11 +2531,16 @@ impl WorkflowEngine {
                     );
                 }
             } else {
-                // No declared outputs — store the JSON as-is if it's an object,
-                // otherwise wrap it so @step.output works
+                // No declared outputs — keep JSON object fields addressable
+                // (`{{step.field}}`) while also preserving `{{step.output}}`
+                // so pipeline handoffs never drop structured responses.
                 match &output_value {
-                    Value::Object(_) => {
-                        var_store.insert(exec.step_id.clone(), output_value.clone());
+                    Value::Object(map) => {
+                        let mut stored = map.clone();
+                        stored
+                            .entry("output".to_string())
+                            .or_insert_with(|| Value::String(task_output.to_string()));
+                        var_store.insert(exec.step_id.clone(), Value::Object(stored));
                     }
                     _ => {
                         var_store.insert(
@@ -2496,8 +2552,12 @@ impl WorkflowEngine {
             }
         } else {
             match &output_value {
-                Value::Object(_) => {
-                    var_store.insert(exec.step_id.clone(), output_value.clone());
+                Value::Object(map) => {
+                    let mut stored = map.clone();
+                    stored
+                        .entry("output".to_string())
+                        .or_insert_with(|| Value::String(task_output.to_string()));
+                    var_store.insert(exec.step_id.clone(), Value::Object(stored));
                 }
                 _ => {
                     var_store.insert(
@@ -6042,8 +6102,10 @@ flows:
             .into_iter()
             .next()
             .unwrap();
-        let task = TaskBoard::new(db)
-            .get(execution.task_id.as_deref().unwrap())
+        let task_id = execution.task_id.as_deref().unwrap();
+        let task = TaskBoard::new(db.clone()).get(task_id).unwrap();
+        let thread = TaskThreadManager::new(db)
+            .get_for_task(task_id, execution.thread_id.as_deref().unwrap_or(task_id))
             .unwrap();
 
         let description = task.description.as_deref().unwrap();
@@ -6051,10 +6113,17 @@ flows:
             .starts_with("/loop Call the MCP tool 'audit_page' from the attached 'seo' server"));
         assert!(description.contains("\"page\": \"the pricing page\""));
         assert!(description.ends_with("Improve the pricing page"));
-        assert_eq!(task.context.as_ref().unwrap()["session_mode"], "new");
+        // In thread mode, stage-specific session_mode & session_config live on the
+        // stage thread so later stages on the same root task do not inherit them.
+        assert!(task
+            .context
+            .as_ref()
+            .and_then(|c| c.get("session_config"))
+            .is_none());
+        assert_eq!(thread.context.as_ref().unwrap()["session_mode"], "new");
         assert_eq!(
-            task.context.as_ref().unwrap()["session_config"],
-            json!({
+            thread.session_config.as_ref().unwrap(),
+            &json!({
                 "mode": "build",
                 "thought_level": "high",
                 "use_fast_tools": true
@@ -7594,10 +7663,12 @@ flows:
             .unwrap();
         assert!(planner_msgs
             .iter()
-            .any(|m| m.content.contains("Agreed spec: two-tier LRU with SWR.")));
+            .any(|m| m.content.contains("Brainstormed notes")
+                && m.content.contains("Agreed spec: two-tier LRU with SWR.")));
 
+        // JSON object responses from a stage must still resolve in the next stage's handoff.
         engine
-            .on_task_completed(&task.id, "completed", "Plan ready: 3 steps")
+            .on_task_completed(&task.id, "completed", r#"{"plan":"3 steps"}"#)
             .unwrap();
         assert_eq!(
             board.get(&task.id).unwrap().stage.as_deref(),
@@ -7609,6 +7680,13 @@ flows:
         assert_eq!(threads[1].status, "completed");
         assert_eq!(threads[2].title, "Implementer");
         assert_eq!(threads[2].agent_id.as_deref(), Some("dev"));
+        let impl_msgs = conv
+            .get_messages_after_for_thread(&task.id, Some(&threads[2].id), Some(0))
+            .unwrap();
+        assert!(impl_msgs
+            .iter()
+            .any(|m| m.content.contains(r#"{"plan":"3 steps"}"#)
+                && !m.content.contains("{{planner.output}}")));
 
         engine
             .on_task_completed(&task.id, "completed", "Implemented cleanly")
@@ -7684,5 +7762,99 @@ flows:
         let e2 = engine.instances.list_step_executions(&sep_inst).unwrap();
         let standalone_id = e2[1].task_id.clone().unwrap();
         assert_ne!(standalone_id, root_id);
+
+        // Stage 1 session_config lives on its adopted thread, not on tasks.context,
+        // so stage 2 does not inherit stage 1's model/mode settings.
+        let config_wf = create_workflow(
+            &db,
+            r#"
+name: isolated-stage-config
+version: 1
+flows:
+  main:
+    steps:
+      - id: s1
+        label: "Planner"
+        agent: atlas
+        prompt: "Plan"
+        new_session: true
+        session_config:
+          model: gpt-5-planner
+      - id: s2
+        label: "Implementer"
+        agent: dev
+        prompt: "Build"
+"#,
+        );
+        let cfg_inst = engine
+            .start_instance(&config_wf, serde_json::json!({}))
+            .unwrap();
+        let cfg_execs = engine.instances.list_step_executions(&cfg_inst).unwrap();
+        let cfg_root_id = cfg_execs[0].task_id.clone().unwrap();
+        let cfg_root_task = board.get(&cfg_root_id).unwrap();
+        assert!(cfg_root_task
+            .context
+            .as_ref()
+            .and_then(|c| c.get("session_config"))
+            .is_none());
+        let stage1_thread = TaskThreadManager::new(db.clone())
+            .get_for_task(&cfg_root_id, &cfg_root_id)
+            .unwrap();
+        assert_eq!(
+            stage1_thread
+                .session_config
+                .as_ref()
+                .and_then(|c| c.get("model"))
+                .and_then(|v| v.as_str()),
+            Some("gpt-5-planner")
+        );
+        engine
+            .on_task_completed(&cfg_root_id, "completed", "plan done")
+            .unwrap();
+        let cfg_threads = TaskThreadManager::new(db.clone())
+            .list(&cfg_root_id)
+            .unwrap();
+        assert_eq!(cfg_threads.len(), 2);
+        assert!(cfg_threads[1].session_config.is_none());
+
+        // Atomic dispatch rejects creating a stage thread/attempt on a cancelled instance.
+        engine.cancel_instance(&cfg_inst, "Stop").unwrap();
+        let queue_before: i64 = db
+            .conn()
+            .query_row(
+                "SELECT COUNT(*) FROM task_queue WHERE task_id = ?1",
+                [&cfg_root_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let err = engine.instances.create_and_dispatch_thread_execution(
+            &cfg_inst,
+            "main",
+            "s3",
+            None,
+            &cfg_root_id,
+            "Late stage",
+            "dev",
+            "Should not queue",
+            &CreateTaskThread {
+                title: Some("Late stage".into()),
+                kind: Some(THREAD_KIND_WORKFLOW_STEP.into()),
+                agent_id: Some("dev".into()),
+                fork_source_thread_id: None,
+                workflow_step_execution_id: None,
+                session_config: None,
+                context: None,
+            },
+        );
+        assert!(err.is_err());
+        let queue_after: i64 = db
+            .conn()
+            .query_row(
+                "SELECT COUNT(*) FROM task_queue WHERE task_id = ?1",
+                [&cfg_root_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(queue_before, queue_after);
     }
 }
