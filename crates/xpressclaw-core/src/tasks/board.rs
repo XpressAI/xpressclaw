@@ -1210,6 +1210,10 @@ impl TaskBoard {
                        WHERE queued.task_id = parent.id
                          AND queued.status IN ('queued', 'running')
                    )
+                   AND (
+                       SELECT COUNT(*) FROM task_threads tt
+                       WHERE tt.task_id = parent.id
+                   ) <= 1
                    AND 'completed' = (
                        SELECT latest.status FROM work_attempts latest
                        WHERE latest.task_id = parent.id

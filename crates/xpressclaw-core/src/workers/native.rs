@@ -2876,33 +2876,14 @@ fn session_start(db: &Arc<Database>, item: &QueueItem, runner: &str) -> Result<A
         };
     }
 
-    let fork_source_thread_id = thread
+    if let Some(fork_source_thread_id) = thread
         .as_ref()
         .and_then(|t| t.fork_source_thread_id.as_deref())
-        .or_else(|| {
-            task.context
-                .as_ref()
-                .and_then(|context| context.get("fork_source_thread_id"))
-                .and_then(Value::as_str)
-        })
-        .map(str::trim)
-        .filter(|id| !id.is_empty());
-    if let Some(fork_source_thread_id) = fork_source_thread_id {
-        let source_session =
-            sessions.thread_fork_source_session(fork_source_thread_id, &item.agent_id, runner)?;
-        return Ok(source_session.map_or(AcpSessionStart::New, AcpSessionStart::Fork));
-    }
-
-    if let Some(fork_source_task_id) = task
-        .context
-        .as_ref()
-        .and_then(|context| context.get("fork_source_task_id"))
-        .and_then(Value::as_str)
         .map(str::trim)
         .filter(|id| !id.is_empty())
     {
         let source_session =
-            sessions.task_fork_source_session(fork_source_task_id, &item.agent_id, runner)?;
+            sessions.thread_fork_source_session(fork_source_thread_id, &item.agent_id, runner)?;
         return Ok(source_session.map_or(AcpSessionStart::New, AcpSessionStart::Fork));
     }
 
@@ -2914,6 +2895,46 @@ fn session_start(db: &Arc<Database>, item: &QueueItem, runner: &str) -> Result<A
         == Some("new");
     if thread_start_new {
         return Ok(AcpSessionStart::New);
+    }
+
+    let is_default_thread = thread
+        .as_ref()
+        .map(|t| {
+            t.id == task
+                .default_thread_id
+                .as_deref()
+                .unwrap_or(task.id.as_str())
+        })
+        .unwrap_or(true);
+    if is_default_thread {
+        if let Some(fork_source_thread_id) = task
+            .context
+            .as_ref()
+            .and_then(|context| context.get("fork_source_thread_id"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+        {
+            let source_session = sessions.thread_fork_source_session(
+                fork_source_thread_id,
+                &item.agent_id,
+                runner,
+            )?;
+            return Ok(source_session.map_or(AcpSessionStart::New, AcpSessionStart::Fork));
+        }
+
+        if let Some(fork_source_task_id) = task
+            .context
+            .as_ref()
+            .and_then(|context| context.get("fork_source_task_id"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+        {
+            let source_session =
+                sessions.task_fork_source_session(fork_source_task_id, &item.agent_id, runner)?;
+            return Ok(source_session.map_or(AcpSessionStart::New, AcpSessionStart::Fork));
+        }
     }
 
     let dependency_session: Option<String> = db.with_conn(|conn| {

@@ -554,6 +554,26 @@ impl TaskThreadManager {
             )?;
         }
         if let Some(status) = req.status.as_deref() {
+            if matches!(status, "completed" | "cancelled") {
+                let has_active_work: bool = tx.query_row(
+                    "SELECT EXISTS(
+                        SELECT 1 FROM task_queue
+                        WHERE task_id = ?1 AND COALESCE(thread_id, task_id) = ?2
+                          AND status IN ('queued', 'running')
+                     ) OR EXISTS(
+                        SELECT 1 FROM work_attempts
+                        WHERE task_id = ?1 AND COALESCE(thread_id, task_id) = ?2
+                          AND status IN ('queued', 'preparing', 'running', 'waiting_for_input')
+                     )",
+                    rusqlite::params![task_id, resolved_id],
+                    |row| row.get(0),
+                )?;
+                if has_active_work {
+                    return Err(Error::Task(format!(
+                        "cannot mark thread as '{status}' while work is active; stop or wait for the active turn first"
+                    )));
+                }
+            }
             tx.execute(
                 "UPDATE task_threads
                  SET status = ?1,
