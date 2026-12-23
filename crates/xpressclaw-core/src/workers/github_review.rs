@@ -1002,6 +1002,14 @@ fn require_user_attention(db: &Arc<Database>, item: &TaskPullRequest, reason: &s
                 updated_at = CURRENT_TIMESTAMP WHERE id = ?1",
             [&item.task_id],
         )?;
+        transaction.execute(
+            "UPDATE task_threads
+             SET status = 'waiting_for_input',
+                 updated_at = CURRENT_TIMESTAMP
+             WHERE id = ?1 AND task_id = ?2
+               AND status NOT IN ('completed', 'cancelled', 'queued', 'in_progress')",
+            rusqlite::params![target_thread_id, item.task_id],
+        )?;
         transaction.commit()?;
         Ok(Some(agent_id))
     })?;

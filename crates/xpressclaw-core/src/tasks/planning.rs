@@ -68,9 +68,27 @@ pub(super) const ELIGIBLE: &str = "
       SELECT 1 FROM tasks child
       WHERE child.parent_task_id = t.id AND child.blocks_parent = 1 AND child.status != 'completed'
     ) OR ({recovery_grant}) OR (
-      candidate.session_id = t.agent_id AND q.agent_id = t.agent_id
+      (
+        (
+          COALESCE(candidate.thread_id, q.thread_id) IS NULL
+          AND candidate.session_id = t.agent_id
+          AND q.agent_id = t.agent_id
+        )
+        OR EXISTS (
+          SELECT 1 FROM task_threads th
+          WHERE th.id = COALESCE(candidate.thread_id, q.thread_id)
+            AND th.task_id = t.id
+            AND th.status != 'cancelled'
+            AND candidate.session_id = COALESCE(th.agent_id, t.agent_id)
+            AND q.agent_id = COALESCE(th.agent_id, t.agent_id)
+        )
+      )
       AND EXISTS (SELECT 1 FROM task_messages message
-                  WHERE message.id = candidate.trigger_message_id AND message.task_id = t.id AND message.role = 'user')
+                  WHERE message.id = candidate.trigger_message_id
+                    AND message.task_id = t.id
+                    AND message.role = 'user'
+                    AND (COALESCE(candidate.thread_id, q.thread_id) IS NULL
+                         OR COALESCE(message.thread_id, t.default_thread_id, t.id) = COALESCE(candidate.thread_id, q.thread_id)))
       AND NOT EXISTS (SELECT 1 FROM connect_work w WHERE w.kind = 'task_turn' AND w.local_id = t.id)
       AND NOT EXISTS (SELECT 1 FROM workflow_step_executions execution
                       WHERE execution.continuation_attempt_id = candidate.id
@@ -1173,6 +1191,89 @@ mod tests {
         );
         db.with_conn(|conn| conn.execute_batch("INSERT INTO projects(id,name,deletion_started_at) VALUES('deleting','Deleting',CURRENT_TIMESTAMP); UPDATE tasks SET project_id = 'deleting' WHERE title = 'C';")).unwrap();
         assert!(queue.enqueue(&c.id, "atlas").is_err());
+    }
+
+    #[test]
+    fn explicit_user_reply_on_secondary_thread_bypasses_blocking_child() {
+        let db = Arc::new(Database::open_memory().unwrap());
+        let agents = crate::agents::registry::AgentRegistry::new(db.clone());
+        agents.ensure("planner", "native").unwrap();
+        agents.ensure("coder", "native").unwrap();
+        db.with_conn(|conn| {
+            conn.execute_batch(
+                "INSERT INTO projects (id, name) VALUES ('shared', 'Shared');
+                 UPDATE agents SET project_id = 'shared' WHERE id IN ('planner', 'coder');",
+            )
+        })
+        .unwrap();
+        let board = TaskBoard::new(db.clone());
+        let queue = TaskQueue::new(db.clone());
+        let threads = crate::tasks::threads::TaskThreadManager::new(db.clone());
+        let conversation = crate::tasks::conversation::TaskConversation::new(db.clone());
+
+        let parent = board
+            .create(&CreateTask {
+                title: "Parent".into(),
+                agent_id: Some("planner".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        let _blocking_child = board
+            .create(&CreateTask {
+                title: "Blocking child".into(),
+                agent_id: Some("planner".into()),
+                parent_task_id: Some(parent.id.clone()),
+                ..Default::default()
+            })
+            .unwrap();
+        let coder_thread = threads
+            .create(
+                &parent.id,
+                &crate::tasks::threads::CreateTaskThread {
+                    title: Some("Coder".into()),
+                    agent_id: Some("coder".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+
+        // A bare enqueue without an explicit user message stays blocked by the child.
+        queue
+            .enqueue_for_thread(&parent.id, &coder_thread.id, "coder")
+            .unwrap();
+        assert!(queue.claim("coder").unwrap().is_none());
+
+        // An explicit user message on the secondary thread admits the coder turn through the child blocker.
+        let msg = conversation
+            .add_message_for_thread(
+                &parent.id,
+                &coder_thread.id,
+                "user",
+                "Help unblock the child task.",
+            )
+            .unwrap();
+        db.with_conn(|conn| {
+            let tx = conn.unchecked_transaction()?;
+            TaskQueue::enqueue_continuation_for_thread_message_in_transaction(
+                &tx,
+                &parent.id,
+                &coder_thread.id,
+                "coder",
+                msg.id,
+                &msg.timestamp,
+            )?;
+            tx.commit()?;
+            Ok::<_, Error>(())
+        })
+        .unwrap();
+
+        let claimed = queue
+            .claim("coder")
+            .unwrap()
+            .expect("explicit user reply on secondary thread should claim past blocking child");
+        assert_eq!(claimed.task_id, parent.id);
+        assert_eq!(claimed.thread_id.as_deref(), Some(coder_thread.id.as_str()));
+        assert_eq!(claimed.agent_id, "coder");
     }
 }
 

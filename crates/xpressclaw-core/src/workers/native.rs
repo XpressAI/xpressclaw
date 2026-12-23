@@ -2398,25 +2398,70 @@ fn finalize_successful_task_attempt(
     ) {
         return Ok(Vec::new());
     }
+    if waiting_for_user {
+        db.with_conn(|conn| {
+            let thread_id: Option<String> = conn
+                .query_row(
+                    "SELECT COALESCE(a.thread_id, t.default_thread_id, t.id)
+                     FROM work_attempts a
+                     JOIN tasks t ON t.id = a.task_id
+                     WHERE a.id = ?1 AND a.task_id = ?2",
+                    rusqlite::params![attempt_id, task_id],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            if let Some(thread_id) = thread_id {
+                let thread_has_active: bool = conn.query_row(
+                    "SELECT EXISTS(
+                         SELECT 1 FROM task_queue
+                         WHERE task_id = ?1
+                           AND COALESCE(thread_id, task_id) = ?2
+                           AND status IN ('queued', 'running')
+                     )",
+                    rusqlite::params![task_id, thread_id],
+                    |row| row.get(0),
+                )?;
+                if !thread_has_active {
+                    conn.execute(
+                        "UPDATE task_threads
+                         SET status = CASE
+                                 WHEN status IN ('completed', 'cancelled') THEN status
+                                 ELSE 'waiting_for_input'
+                             END,
+                             active_attempt_id = NULL,
+                             updated_at = CURRENT_TIMESTAMP
+                         WHERE id = ?1 AND task_id = ?2",
+                        rusqlite::params![thread_id, task_id],
+                    )?;
+                }
+            }
+            Ok::<_, Error>(())
+        })?;
+    }
     let response_active = queue.has_active_response_for_task(task_id)?;
     if !response_active && !waiting_for_user {
         board.defer_reported_subtasks(task_id, "successful_attempt_completed")?;
     }
     let review_gate =
         crate::workers::github_review::GithubReviewManager::new(db.clone()).gate(task_id)?;
-    let multi_thread_task: bool = db.with_conn(|conn| {
-        conn.query_row(
+    let (multi_thread_task, any_thread_waiting): (bool, bool) = db.with_conn(|conn| {
+        let multi: bool = conn.query_row(
             "SELECT COUNT(*) > 1 FROM task_threads WHERE task_id = ?1",
             [task_id],
             |row| row.get(0),
-        )
-        .map_err(Error::from)
+        )?;
+        let waiting: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM task_threads WHERE task_id = ?1 AND status = 'waiting_for_input')",
+            [task_id],
+            |row| row.get(0),
+        )?;
+        Ok::<_, Error>((multi, waiting))
     })?;
     let status_agent = (!multi_thread_task).then_some(agent_id);
     if response_active {
         board.update_status(task_id, "in_progress", status_agent)?;
         Ok(Vec::new())
-    } else if waiting_for_user {
+    } else if waiting_for_user || any_thread_waiting {
         board.update_status(task_id, "waiting_for_input", status_agent)?;
         Ok(Vec::new())
     } else if review_gate == crate::workers::github_review::GithubReviewGate::Waiting {
@@ -7353,6 +7398,94 @@ flows:
                 )
                 .count(),
             1
+        );
+    }
+
+    #[test]
+    fn finalize_successful_attempt_marks_owning_thread_waiting_for_input() {
+        use crate::tasks::board::CreateTask;
+        use crate::tasks::conversation::FinalAssistantAttempt;
+        use crate::tasks::threads::{CreateTaskThread, TaskThreadManager};
+
+        let db = Arc::new(Database::open_memory().unwrap());
+        let agents = crate::agents::registry::AgentRegistry::new(db.clone());
+        agents.ensure("planner", "native").unwrap();
+        agents.ensure("coder", "native").unwrap();
+        db.with_conn(|conn| {
+            conn.execute_batch(
+                "INSERT INTO projects (id, name) VALUES ('shared', 'Shared');
+                 UPDATE agents SET project_id = 'shared' WHERE id IN ('planner', 'coder');",
+            )
+        })
+        .unwrap();
+        let board = TaskBoard::new(db.clone());
+        let queue = TaskQueue::new(db.clone());
+        let threads = TaskThreadManager::new(db.clone());
+
+        let task = board
+            .create(&CreateTask {
+                title: "Ask clarifying question".into(),
+                agent_id: Some("planner".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        let coder_thread = threads
+            .create(
+                &task.id,
+                &CreateTaskThread {
+                    title: Some("Coder".into()),
+                    agent_id: Some("coder".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        queue
+            .enqueue_for_thread(&task.id, &coder_thread.id, "coder")
+            .unwrap();
+        let item = queue.claim("coder").unwrap().unwrap();
+        let attempt_id = item.attempt_id.clone().unwrap();
+        let question = "Should I target staging or production?";
+        TaskConversation::new(db.clone())
+            .complete_final_assistant_attempt(FinalAssistantAttempt {
+                task_id: &task.id,
+                queue_id: item.id,
+                attempt_id: &attempt_id,
+                completion_summary: question,
+                content: question,
+                visualizations: &[],
+                published_files: &[],
+            })
+            .unwrap()
+            .unwrap();
+
+        assert_eq!(
+            threads
+                .get_for_task(&task.id, &coder_thread.id)
+                .unwrap()
+                .status,
+            "idle"
+        );
+        let completed =
+            finalize_successful_task_attempt(&db, &task.id, "coder", &attempt_id, question)
+                .unwrap();
+        assert!(completed.is_empty());
+        assert_eq!(
+            board.get(&task.id).unwrap().status,
+            crate::tasks::board::TaskStatus::WaitingForInput
+        );
+        assert_eq!(
+            threads
+                .get_for_task(&task.id, &coder_thread.id)
+                .unwrap()
+                .status,
+            "waiting_for_input"
+        );
+        assert_eq!(
+            threads
+                .get_for_task(&task.id, task.default_thread_id.as_deref().unwrap())
+                .unwrap()
+                .status,
+            "idle"
         );
     }
 
