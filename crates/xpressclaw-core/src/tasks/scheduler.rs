@@ -13,7 +13,7 @@ use crate::db::Database;
 use crate::error::{Error, Result};
 use crate::projects::ensure_project_accepts_work;
 use crate::sessions::{NewEvent, SessionManager};
-use crate::tasks::board::{CreateTask, Task, TaskBoard, TaskStatus};
+use crate::tasks::board::{CreateTask, Task, TaskBoard};
 use crate::tasks::conversation::TaskConversation;
 use crate::tasks::queue::TaskQueue;
 use crate::usage::{resolve_agent_provider, QuotaGateDecision, QuotaGatePolicy, UsageService};
@@ -640,22 +640,16 @@ impl ScheduleManager {
             .filter(|value| !value.is_empty())
             .unwrap_or(title);
         let content = format!("Scheduled wake-up: {}\n\n{instruction}", schedule.name);
-        let conversation = TaskConversation::new(self.db.clone());
-        let message =
-            conversation.add_message_for_thread(task_id, &target_thread_id, "user", &content)?;
-        let queue = TaskQueue::new(self.db.clone());
-        if let Err(error) = queue.enqueue_continuation_for_thread_message(
-            task_id,
-            &target_thread_id,
-            &schedule.agent_id,
-            message.id,
-            &message.timestamp,
-        ) {
-            let _ = self.db.with_conn(|conn| {
-                conn.execute("DELETE FROM task_messages WHERE id = ?1", [message.id])
-            });
-            return Err(error);
-        }
+        // Commit the wake-up and its response together. Admission rechecks
+        // ownership and reopens parked work under the same writer lock.
+        TaskConversation::new(self.db.clone())
+            .add_user_message_for_thread_with_attachments_and_enqueue(
+                task_id,
+                Some(&target_thread_id),
+                Some(&schedule.agent_id),
+                &content,
+                &[],
+            )?;
 
         if let Err(error) = SessionManager::new(self.db.clone()).append_event_for_thread(
             &schedule.agent_id,
@@ -681,23 +675,6 @@ impl ScheduleManager {
                 error = %error,
                 "failed to record scheduled wake-up event"
             );
-        }
-
-        if matches!(
-            task.status,
-            TaskStatus::WaitingForInput
-                | TaskStatus::Blocked
-                | TaskStatus::Completed
-                | TaskStatus::Cancelled
-        ) {
-            if let Err(error) = board.update_status(task_id, "pending", Some(&schedule.agent_id)) {
-                warn!(
-                    task_id,
-                    schedule_id = schedule.id,
-                    error = %error,
-                    "failed to reopen task for scheduled wake-up"
-                );
-            }
         }
 
         board.get(task_id)
@@ -1148,6 +1125,7 @@ fn resolve_one_shot_deadline(req: &CreateOneShotSchedule) -> Result<DateTime<Utc
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tasks::board::TaskStatus;
 
     fn setup() -> (Arc<Database>, ScheduleManager, TaskBoard) {
         let db = Arc::new(Database::open_memory().unwrap());

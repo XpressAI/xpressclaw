@@ -60,29 +60,18 @@ pub(super) const ELIGIBLE: &str = "
     AND t.backlog = 0
     AND (t.start_after IS NULL OR julianday(t.start_after) <= julianday(?1))
     AND NOT EXISTS (SELECT 1 FROM projects p WHERE p.id = t.project_id AND p.deletion_started_at IS NOT NULL)
-    AND NOT EXISTS (
-      SELECT 1 FROM agents exec_agent
-      WHERE exec_agent.id = q.agent_id
-        AND t.project_id IS NOT NULL
-        AND exec_agent.project_id IS NOT NULL
-        AND exec_agent.project_id != t.project_id
-    )
-    AND (
-      COALESCE(candidate.thread_id, q.thread_id) IS NULL
-      OR EXISTS (
-        SELECT 1 FROM task_threads th
-        WHERE th.id = COALESCE(candidate.thread_id, q.thread_id)
-          AND th.task_id = t.id
-          AND th.status != 'cancelled'
-          AND candidate.session_id = CASE
-              WHEN th.id = COALESCE(t.default_thread_id, t.id) THEN COALESCE(t.agent_id, th.agent_id)
-              ELSE COALESCE(th.agent_id, t.agent_id)
-          END
-          AND q.agent_id = CASE
-              WHEN th.id = COALESCE(t.default_thread_id, t.id) THEN COALESCE(t.agent_id, th.agent_id)
-              ELSE COALESCE(th.agent_id, t.agent_id)
-          END
-      )
+    AND candidate.task_id = t.id AND candidate.session_id = q.agent_id
+    AND COALESCE(candidate.thread_id, t.default_thread_id, t.id) = COALESCE(q.thread_id, t.default_thread_id, t.id)
+    AND EXISTS (
+      SELECT 1 FROM task_threads th
+      JOIN agents exec_agent ON exec_agent.id = q.agent_id
+      WHERE th.id = COALESCE(q.thread_id, t.default_thread_id, t.id) AND th.task_id = t.id
+        AND th.status NOT IN ('completed', 'cancelled')
+        AND exec_agent.project_id IS t.project_id
+        AND q.agent_id = CASE
+            WHEN th.id = COALESCE(t.default_thread_id, t.id) THEN COALESCE(t.agent_id, th.agent_id)
+            ELSE COALESCE(th.agent_id, t.agent_id)
+        END
     )
     AND NOT EXISTS (
       SELECT 1 FROM task_dependencies d JOIN tasks dependency ON dependency.id = d.depends_on_id
@@ -92,33 +81,10 @@ pub(super) const ELIGIBLE: &str = "
       SELECT 1 FROM tasks child
       WHERE child.parent_task_id = t.id AND child.blocks_parent = 1 AND child.status != 'completed'
     ) OR ({recovery_grant}) OR (
-      (
-        (
-          COALESCE(candidate.thread_id, q.thread_id) IS NULL
-          AND candidate.session_id = t.agent_id
-          AND q.agent_id = t.agent_id
-        )
-        OR EXISTS (
-          SELECT 1 FROM task_threads th
-          WHERE th.id = COALESCE(candidate.thread_id, q.thread_id)
-            AND th.task_id = t.id
-            AND th.status != 'cancelled'
-            AND candidate.session_id = CASE
-                WHEN th.id = COALESCE(t.default_thread_id, t.id) THEN COALESCE(t.agent_id, th.agent_id)
-                ELSE COALESCE(th.agent_id, t.agent_id)
-            END
-            AND q.agent_id = CASE
-                WHEN th.id = COALESCE(t.default_thread_id, t.id) THEN COALESCE(t.agent_id, th.agent_id)
-                ELSE COALESCE(th.agent_id, t.agent_id)
-            END
-        )
-      )
-      AND EXISTS (SELECT 1 FROM task_messages message
-                  WHERE message.id = candidate.trigger_message_id
-                    AND message.task_id = t.id
-                    AND message.role = 'user'
-                    AND (COALESCE(candidate.thread_id, q.thread_id) IS NULL
-                         OR COALESCE(message.thread_id, t.default_thread_id, t.id) = COALESCE(candidate.thread_id, q.thread_id)))
+      EXISTS (SELECT 1 FROM task_messages message
+              WHERE message.id = candidate.trigger_message_id
+                AND message.task_id = t.id AND message.role = 'user'
+                AND COALESCE(message.thread_id, t.default_thread_id, t.id) = COALESCE(q.thread_id, t.default_thread_id, t.id))
       AND NOT EXISTS (SELECT 1 FROM connect_work w WHERE w.kind = 'task_turn' AND w.local_id = t.id)
       AND NOT EXISTS (SELECT 1 FROM workflow_step_executions execution
                       WHERE execution.continuation_attempt_id = candidate.id
@@ -373,16 +339,17 @@ impl TaskPlanner {
             crate::projects::require_project_task(conn, &project, id)?;
             let task = read_planning(conn, id)?;
             let mut statement = conn.prepare(
-                "SELECT id,role,content,timestamp FROM task_messages WHERE task_id=?1 ORDER BY id DESC LIMIT 20"
+                "SELECT id,role,content,timestamp,COALESCE(thread_id,task_id),agent_id FROM task_messages WHERE task_id=?1 ORDER BY id DESC LIMIT 20"
             )?;
             let mut messages = statement.query_map([id], |row| Ok(serde_json::json!({
                 "id": row.get::<_, i64>(0)?, "role": row.get::<_, String>(1)?,
                 "content": row.get::<_, String>(2)?, "timestamp": row.get::<_, String>(3)?,
+                "thread_id":row.get::<_,String>(4)?, "agent_id":row.get::<_,Option<String>>(5)?,
             })))?.collect::<std::result::Result<Vec<_>, _>>()?;
             messages.reverse();
             let latest_attempt = conn.query_row(
-                "SELECT id,status,COALESCE(result,error_message,'') FROM work_attempts WHERE task_id=?1 ORDER BY created_at DESC,rowid DESC LIMIT 1", [id],
-                |row| Ok(serde_json::json!({"id":row.get::<_,String>(0)?,"status":row.get::<_,String>(1)?,"result":row.get::<_,String>(2)?})),
+                "SELECT id,status,COALESCE(result,error_message,''),COALESCE(thread_id,task_id),session_id FROM work_attempts WHERE task_id=?1 ORDER BY created_at DESC,rowid DESC LIMIT 1", [id],
+                |row| Ok(serde_json::json!({"id":row.get::<_,String>(0)?,"status":row.get::<_,String>(1)?,"result":row.get::<_,String>(2)?, "thread_id":row.get::<_,String>(3)?, "agent_id":row.get::<_,String>(4)?})),
             ).optional()?;
             Ok(serde_json::json!({"task": task, "messages": messages, "latest_attempt":latest_attempt}))
         })

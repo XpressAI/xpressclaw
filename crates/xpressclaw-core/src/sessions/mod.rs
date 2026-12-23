@@ -1051,6 +1051,8 @@ impl SessionManager {
         let attempt = self.get_attempt(attempt_id)?;
         let is_terminal = matches!(status, "completed" | "failed" | "cancelled" | "interrupted");
         let transitioned = self.db.with_conn(|conn| {
+            let tx = conn.unchecked_transaction()?;
+            let conn = &tx;
             let updated = conn.execute(
                 "UPDATE work_attempts SET status = ?1,
                     started_at = CASE WHEN ?1 IN ('preparing', 'running')
@@ -1074,6 +1076,22 @@ impl SessionManager {
             if updated == 0 {
                 return Ok::<_, Error>(false);
             }
+            if status == "cancelled" {
+                conn.execute(
+                    "UPDATE task_queue SET status = 'failed', completed_at = CURRENT_TIMESTAMP,
+                         harness_response = 'cancelled by user'
+                     WHERE attempt_id = ?1 AND status = 'queued'",
+                    [attempt_id],
+                )?;
+            }
+            if let Some(thread_id) = attempt.thread_id.as_deref().or(attempt.task_id.as_deref()) {
+                crate::tasks::threads::TaskThreadManager::sync_thread_status_in_transaction(
+                    &tx,
+                    thread_id,
+                    status,
+                    Some(attempt_id),
+                )?;
+            }
             let session_status = self.derive_status_with_conn(conn, &attempt.session_id)?;
             conn.execute(
                 "UPDATE logical_sessions SET status = ?1, latest_summary = ?2,
@@ -1087,14 +1105,7 @@ impl SessionManager {
                     rusqlite::params![attempt.task_id, attempt_id],
                 )?;
             }
-            if let Some(thread_id) = attempt.thread_id.as_deref().or(attempt.task_id.as_deref()) {
-                crate::tasks::threads::TaskThreadManager::sync_thread_status_on_conn(
-                    conn,
-                    thread_id,
-                    status,
-                    Some(attempt_id),
-                )?;
-            }
+            tx.commit()?;
             Ok::<_, Error>(true)
         })?;
         if !transitioned {
@@ -1165,22 +1176,15 @@ impl SessionManager {
             .transpose()
     }
 
-    /// Apply the durable half of whole-task cancellation inside a caller-owned
-    /// transaction.
-    pub(crate) fn cancel_task_attempts_in_transaction(
+    /// Retire work under the writer lock. Only the returned attempts can need
+    /// runtime cleanup. Keep their running queue rows until stop or worker exit.
+    pub(crate) fn retire_task_attempts(
         &self,
         transaction: &rusqlite::Transaction<'_>,
         task_id: &str,
-        summary: &str,
-    ) -> Result<Option<Vec<WorkAttempt>>> {
-        let task_status: String =
-            transaction.query_row("SELECT status FROM tasks WHERE id = ?1", [task_id], |row| {
-                row.get(0)
-            })?;
-        if task_status == "completed" {
-            return Ok(None);
-        }
-
+        reason: Option<&str>,
+        queue_reason: &str,
+    ) -> Result<Vec<WorkAttempt>> {
         let mut statement = transaction.prepare(
             "SELECT id, session_id, task_id, queue_id, kind, runner, status, prompt,
                         native_session_id, container_id, result, error_message,
@@ -1199,10 +1203,10 @@ impl SessionManager {
 
         transaction.execute(
             "UPDATE work_attempts SET status = 'cancelled',
-                    completed_at = CURRENT_TIMESTAMP, error_message = NULL
+                    completed_at = CURRENT_TIMESTAMP, error_message = ?2
                  WHERE task_id = ?1
                    AND status NOT IN ('completed', 'failed', 'cancelled', 'interrupted')",
-            [task_id],
+            rusqlite::params![task_id, reason],
         )?;
         for attempt in &attempts {
             let prompt_message_id = transaction
@@ -1228,10 +1232,31 @@ impl SessionManager {
         // container lease until the caller finishes asynchronous cleanup.
         transaction.execute(
             "UPDATE task_queue SET status = 'failed', completed_at = CURRENT_TIMESTAMP,
-                    harness_response = 'cancelled by user'
+                    harness_response = ?2
                  WHERE task_id = ?1 AND status = 'queued'",
-            [task_id],
+            rusqlite::params![task_id, queue_reason],
         )?;
+        Ok(attempts)
+    }
+
+    /// Apply the durable half of whole-task cancellation inside a caller-owned
+    /// transaction.
+    pub(crate) fn cancel_task_attempts_in_transaction(
+        &self,
+        transaction: &rusqlite::Transaction<'_>,
+        task_id: &str,
+        summary: &str,
+    ) -> Result<Option<Vec<WorkAttempt>>> {
+        let task_status: String =
+            transaction.query_row("SELECT status FROM tasks WHERE id = ?1", [task_id], |row| {
+                row.get(0)
+            })?;
+        if task_status == "completed" {
+            return Ok(None);
+        }
+
+        let attempts =
+            self.retire_task_attempts(transaction, task_id, None, "cancelled by user")?;
         transaction.execute(
             "UPDATE tasks SET status = 'cancelled', completed_at = NULL,
                     active_attempt_id = NULL,
@@ -1508,6 +1533,30 @@ impl SessionManager {
             cancelled.push(self.get_attempt(&attempt.id)?);
         }
         Ok(cancelled)
+    }
+
+    /// Clear only the cancelled attempt's own lease. A worker may have
+    /// acquired its container after the cancellation snapshot was taken.
+    pub fn release_cancelled_dispatch(&self, attempt: &WorkAttempt, reason: &str) -> Result<()> {
+        self.db.with_conn(|conn| {
+            let tx = conn.unchecked_transaction()?;
+            let released = tx.execute(
+                "UPDATE work_attempts SET container_id = NULL
+                 WHERE id = ?1 AND session_id = ?2 AND status = 'cancelled'
+                   AND container_id IS ?3",
+                rusqlite::params![attempt.id, attempt.session_id, attempt.container_id],
+            )?;
+            if released == 1 {
+                tx.execute(
+                    "UPDATE task_queue SET status = 'failed', completed_at = CURRENT_TIMESTAMP,
+                         harness_response = ?3
+                     WHERE id = ?1 AND attempt_id = ?2 AND status IN ('queued','running')",
+                    rusqlite::params![attempt.queue_id, attempt.id, reason],
+                )?;
+            }
+            tx.commit()?;
+            Ok(())
+        })
     }
 
     pub fn set_container(&self, attempt_id: &str, container_id: &str) -> Result<()> {

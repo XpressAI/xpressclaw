@@ -1106,62 +1106,6 @@ async fn delete_task(
     Ok(StatusCode::NO_CONTENT)
 }
 
-/// Signal and clean up any live attempts that raced with atomic force-completion.
-/// A running queue row acts as the lease on a retained container, so it is only
-/// finalized after the container has been stopped (or when no container existed);
-/// otherwise the lease is preserved for worker-exit cleanup.
-async fn release_raced_force_complete_attempts(
-    state: &AppState,
-    raced_live_attempts: &[(String, String, Option<i64>, bool)],
-) {
-    let sessions = SessionManager::new(state.db.clone());
-    let mut sessions_to_stop = std::collections::BTreeMap::<String, bool>::new();
-    for (attempt_id, session_id, _, has_container) in raced_live_attempts {
-        state.turn_controls.request_interrupt(
-            attempt_id,
-            xpressclaw_core::workers::acp::AcpInterruptMode::Immediate,
-        );
-        state.elicitations.cancel_attempt(attempt_id);
-        sessions_to_stop
-            .entry(session_id.clone())
-            .and_modify(|flag| *flag |= *has_container)
-            .or_insert(*has_container);
-    }
-    let docker = state.docker().await;
-    let mut stopped_sessions = std::collections::BTreeSet::new();
-    for (session_id, has_container) in sessions_to_stop {
-        let stopped = if !has_container {
-            true
-        } else if let Some(docker) = docker.as_ref() {
-            docker.stop_preserving(&session_id).await.is_ok()
-        } else {
-            false
-        };
-        if stopped {
-            stopped_sessions.insert(session_id);
-        }
-    }
-    for (attempt_id, session_id, queue_id, _) in raced_live_attempts {
-        if stopped_sessions.contains(session_id) {
-            let _ = sessions.clear_container(attempt_id);
-            if let Some(queue_id) = queue_id {
-                let _ = state.db.with_conn(|conn| {
-                    conn.execute(
-                        "UPDATE task_queue
-                         SET status = 'failed', completed_at = CURRENT_TIMESTAMP,
-                             harness_response = 'completed by user'
-                         WHERE id = ?1 AND status = 'running'",
-                        [queue_id],
-                    )
-                });
-            }
-        }
-    }
-    for session_id in stopped_sessions {
-        let _ = sessions.refresh_status(&session_id);
-    }
-}
-
 async fn update_task_status(
     State(state): State<AppState>,
     Path(id): Path<String>,
@@ -1188,32 +1132,8 @@ async fn update_task_status(
     }
     if req.status == "completed" {
         if req.force {
-            // Check non-overridable gates before stopping live workers or mutating state.
-            board.ensure_force_completable(&id).map_err(|e| match &e {
-                xpressclaw_core::error::Error::TaskNotFound { .. } => (
-                    StatusCode::NOT_FOUND,
-                    Json(json!({ "error": e.to_string() })),
-                ),
-                xpressclaw_core::error::Error::Task(_) => (
-                    StatusCode::CONFLICT,
-                    Json(json!({ "error": e.to_string() })),
-                ),
-                _ => internal_error(e),
-            })?;
-            // Interrupt live workers/containers *before* terminalizing attempts.
-            let (live_children, live_attempts) = board
-                .list_active_attempts_for_force_completion(&id)
-                .map_err(internal_error)?;
-            state.elicitations.cancel_task(&id);
-            for child_id in live_children {
-                state.elicitations.cancel_task(&child_id);
-            }
-            for attempt_id in live_attempts {
-                let _ = state.interrupt_attempt(&attempt_id).await;
-            }
-            // Atomically fence new admissions, retire descendants/PR monitors, and
-            // mark the task completed in a single transaction.
-            let (completed_task, closed_children, raced_live_attempts) = board
+            // Fence dispatch and capture all runtime owners before awaiting I/O.
+            let (completed_task, closed_children, cancelled) = board
                 .force_complete_in_transaction(&id)
                 .map_err(|e| match &e {
                     xpressclaw_core::error::Error::TaskNotFound { .. } => (
@@ -1230,9 +1150,10 @@ async fn update_task_status(
             for child_id in closed_children {
                 state.elicitations.cancel_task(&child_id);
             }
-            if !raced_live_attempts.is_empty() {
-                release_raced_force_complete_attempts(&state, &raced_live_attempts).await;
-            }
+            state
+                .cleanup_cancelled_attempts(&cancelled, "completed by user")
+                .await
+                .map_err(internal_error)?;
             let conversation = TaskConversation::new(state.db.clone());
             let workflows = WorkflowEngine::new(state.db.clone());
             let output = conversation
@@ -1323,103 +1244,47 @@ async fn update_task_status(
         }
         state.elicitations.cancel_task(&id);
 
-        let mut sessions_to_stop = std::collections::BTreeMap::<String, bool>::new();
-        for attempt in &cancelled {
-            state.elicitations.cancel_attempt(&attempt.id);
-            sessions_to_stop
-                .entry(attempt.session_id.clone())
-                .and_modify(|has_container| {
-                    *has_container |= attempt.container_id.is_some();
-                })
-                .or_insert(attempt.container_id.is_some());
-        }
-        let docker = state.docker().await;
-        let mut stopped_sessions = std::collections::BTreeSet::new();
-        for (session_id, has_container) in sessions_to_stop {
-            let stopped = if !has_container {
-                true
-            } else if let Some(docker) = docker.as_ref() {
-                docker.stop_preserving(&session_id).await.is_ok()
-            } else {
-                false
-            };
-            if stopped {
-                stopped_sessions.insert(session_id);
-            }
-        }
-        for attempt in &cancelled {
-            if stopped_sessions.contains(&attempt.session_id) {
-                let _ = sessions.clear_container(&attempt.id);
-            }
-        }
-        // Running dispatch rows are the lease on a retained project
-        // container. Release them only after every affected session has had
-        // its stop attempt; queued rows were failed in the atomic transition.
         state
-            .db
-            .with_conn(|conn| {
-                for queue_id in cancelled.iter().filter_map(|attempt| attempt.queue_id) {
-                    conn.execute(
-                        "UPDATE task_queue SET status = 'failed', completed_at = CURRENT_TIMESTAMP,
-                            harness_response = 'cancelled by user'
-                         WHERE id = ?1 AND status = 'running'",
-                        [queue_id],
-                    )?;
-                }
-                Ok::<_, xpressclaw_core::error::Error>(())
-            })
+            .cleanup_cancelled_attempts(&cancelled, "cancelled by user")
+            .await
             .map_err(internal_error)?;
         return Ok(Json(json!(board.get(&id).map_err(internal_error)?)));
     }
-    let target_thread = if req.status == "in_progress" {
-        match req
+    if req.status == "in_progress" {
+        if let Some(tid) = req
             .thread_id
             .as_deref()
             .map(str::trim)
             .filter(|v| !v.is_empty())
         {
-            Some(tid) => {
-                let thread = TaskThreadManager::new(state.db.clone())
-                    .get_for_task(&id, tid)
-                    .map_err(|e| match &e {
-                        xpressclaw_core::error::Error::TaskNotFound { .. } => (
-                            StatusCode::NOT_FOUND,
-                            Json(json!({ "error": e.to_string() })),
-                        ),
-                        _ => internal_error(e),
-                    })?;
-                if let Some(requested_agent) = req
-                    .agent_id
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|v| !v.is_empty())
-                {
-                    let current_task = board.get(&id).map_err(internal_error)?;
-                    let effective_agent = thread
-                        .agent_id
-                        .as_deref()
-                        .or(current_task.agent_id.as_deref());
-                    if effective_agent != Some(requested_agent) {
-                        return Err((
-                            StatusCode::BAD_REQUEST,
-                            Json(json!({
-                                "error": "agent_id does not match the selected thread's assignment"
-                            })),
-                        ));
-                    }
-                }
-                Some(thread)
+            let thread = TaskThreadManager::new(state.db.clone())
+                .get_for_task(&id, tid)
+                .map_err(task_write_error)?;
+            let task = board.get(&id).map_err(internal_error)?;
+            let agent = thread
+                .agent_id
+                .as_deref()
+                .or(task.agent_id.as_deref())
+                .filter(|agent| !agent.is_empty())
+                .ok_or_else(|| bad_request("Assign an Agent before retrying this thread"))?;
+            if req
+                .agent_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+                .is_some_and(|id| id != agent)
+            {
+                return Err(bad_request(
+                    "agent_id does not match the selected thread's assignment",
+                ));
             }
-            None => None,
+            TaskQueue::new(state.db.clone())
+                .ensure_enqueued_for_thread(&id, Some(&thread.id), agent)
+                .map_err(task_write_error)?;
+            return Ok(Json(json!(board.get(&id).map_err(internal_error)?)));
         }
-    } else {
-        None
-    };
-    let task_level_agent = if target_thread.is_some() {
-        None
-    } else {
-        req.agent_id.as_deref()
-    };
+    }
+    let task_level_agent = req.agent_id.as_deref();
     let agent_repository = if req.status == "completed" {
         None
     } else if let Some(agent_id) = task_level_agent {
@@ -1481,19 +1346,7 @@ async fn update_task_status(
     // Starting or retrying must create dispatchable work. Reuse an existing
     // queued/running attempt so repeated requests cannot create extra turns.
     if req.status == "in_progress" && !task.backlog {
-        if let Some(ref target_thread) = target_thread {
-            if let Some(agent_id) = target_thread
-                .agent_id
-                .as_deref()
-                .or(task.agent_id.as_deref())
-                .filter(|aid| !aid.is_empty())
-            {
-                TaskQueue::new(state.db.clone())
-                    .ensure_enqueued_for_thread(&id, Some(&target_thread.id), agent_id)
-                    .map_err(task_write_error)?;
-                task = board.get(&id).map_err(internal_error)?;
-            }
-        } else if let Some(agent_id) = task.agent_id.as_deref().filter(|id| !id.is_empty()) {
+        if let Some(agent_id) = task.agent_id.as_deref().filter(|id| !id.is_empty()) {
             TaskQueue::new(state.db.clone())
                 .ensure_enqueued(&id, agent_id)
                 .map_err(task_write_error)?;
@@ -1914,7 +1767,7 @@ async fn add_message(
             &content,
             &attachments,
         )
-        .map_err(internal_error)?;
+        .map_err(task_write_error)?;
 
     let mut delivery = "stored";
     if let Some(agent_id) = target_agent_id.as_ref().filter(|_| !task.backlog) {
@@ -2041,7 +1894,8 @@ fn internal_error(e: impl std::fmt::Display) -> (StatusCode, Json<Value>) {
 
 fn task_write_error(error: xpressclaw_core::error::Error) -> (StatusCode, Json<Value>) {
     match &error {
-        xpressclaw_core::error::Error::AgentNotFound { .. }
+        xpressclaw_core::error::Error::TaskNotFound { .. }
+        | xpressclaw_core::error::Error::AgentNotFound { .. }
         | xpressclaw_core::error::Error::ProjectNotFound { .. } => (
             StatusCode::NOT_FOUND,
             Json(json!({ "error": error.to_string() })),
@@ -5517,10 +5371,11 @@ flows:
         let mut combined = raced_container;
         combined.extend(raced_host);
 
-        // In unit tests `state.docker()` is None, simulating a failed stop for
-        // the container-backed attempt while the containerless attempt can
-        // safely finalize its running dispatch lease immediately.
-        release_raced_force_complete_attempts(&state, &combined).await;
+        // Explicitly simulate an unavailable engine, including on Docker-enabled hosts.
+        state
+            .release_cancelled_dispatches(&combined, "completed by user", None)
+            .await
+            .unwrap();
 
         assert_eq!(queue.get(claimed_container.id).unwrap().status, "running");
         assert_eq!(

@@ -54,7 +54,7 @@ use crate::repositories::{
     AgentRepositoryManager, RepositoryBoundaryResult, RepositoryInspection,
 };
 use crate::sessions::SessionManager;
-use crate::tasks::board::{Task, TaskBoard};
+use crate::tasks::board::{Task, TaskBoard, TaskStatus};
 use crate::tasks::conversation::{FinalAssistantAttempt, PromptImageAttachment, TaskConversation};
 use crate::tasks::queue::{QueueItem, TaskQueue};
 use crate::visualizations::{
@@ -1855,17 +1855,7 @@ async fn execute_item_once(runtime: NativeAttemptRuntime, item: QueueItem) -> Re
     let control_task_id = continuation_task_id(&task).map(str::to_owned);
     let github_review_lifecycle =
         !connected && control_task_id.is_some() && github_review_lifecycle_enabled(&task);
-    let is_default_thread = item.thread_id.as_deref().is_none_or(|tid| {
-        task.default_thread_id
-            .as_deref()
-            .unwrap_or(task.id.as_str())
-            == tid
-    });
-    let _ = board.update_status(
-        &item.task_id,
-        "in_progress",
-        is_default_thread.then_some(item.agent_id.as_str()),
-    );
+    board.refresh_execution_status(&item.task_id, TaskStatus::InProgress)?;
 
     if let AcpSessionStart::Resume(native_session_id) = &session_start {
         sessions.set_native_session(attempt_id, native_session_id)?;
@@ -2194,11 +2184,7 @@ async fn execute_item_once(runtime: NativeAttemptRuntime, item: QueueItem) -> Re
             // Command output is data, so it must not enter the model's
             // user-question or review heuristics.
             advance_workflow_attempt(&db, &item.task_id, attempt_id, "completed", &output);
-            board.update_status(
-                &item.task_id,
-                "completed",
-                is_default_thread.then_some(item.agent_id.as_str()),
-            )?;
+            board.update_status(&item.task_id, "completed", None)?;
             advance_workflow(&db, &item.task_id, "completed", &output);
             sessions.refresh_status(&item.agent_id)?;
             publish_conversation_result(
@@ -2312,16 +2298,7 @@ async fn execute_item_once(runtime: NativeAttemptRuntime, item: QueueItem) -> Re
             "interrupted",
             "Agent interrupted to apply new guidance",
         );
-        let next_status = if queue.has_queued_for_task(&item.task_id)? {
-            "in_progress"
-        } else {
-            "pending"
-        };
-        board.update_status(
-            &item.task_id,
-            next_status,
-            is_default_thread.then_some(item.agent_id.as_str()),
-        )?;
+        board.refresh_execution_status(&item.task_id, TaskStatus::Pending)?;
         sessions.refresh_status(&item.agent_id)?;
         return Ok(TurnOutcome::Finished);
     }
@@ -2509,18 +2486,16 @@ fn finalize_successful_task_attempt(
         )?;
         Ok::<_, Error>((multi, waiting))
     })?;
-    let status_agent = (!multi_thread_task).then_some(agent_id);
-    if response_active {
-        board.update_status(task_id, "in_progress", status_agent)?;
-        Ok(Vec::new())
-    } else if waiting_for_user || any_thread_waiting {
-        board.update_status(task_id, "waiting_for_input", status_agent)?;
-        Ok(Vec::new())
-    } else if review_gate == crate::workers::github_review::GithubReviewGate::Waiting {
-        board.update_status(task_id, "in_progress", status_agent)?;
-        Ok(Vec::new())
-    } else if review_gate == crate::workers::github_review::GithubReviewGate::NeedsInput {
-        board.update_status(task_id, "waiting_for_input", status_agent)?;
+    if response_active
+        || waiting_for_user
+        || any_thread_waiting
+        || matches!(
+            review_gate,
+            crate::workers::github_review::GithubReviewGate::Waiting
+                | crate::workers::github_review::GithubReviewGate::NeedsInput
+        )
+    {
+        board.refresh_execution_status(task_id, TaskStatus::InProgress)?;
         Ok(Vec::new())
     } else if multi_thread_task {
         // Multi-thread tasks normally remain open until the user or an attached
@@ -2536,7 +2511,7 @@ fn finalize_successful_task_attempt(
                 Ok(())
             })
         } else {
-            board.update_status(task_id, "in_progress", None)?;
+            board.refresh_execution_status(task_id, TaskStatus::InProgress)?;
             Ok(Vec::new())
         }
     } else if board.subtasks_complete(task_id)? {
@@ -2545,7 +2520,7 @@ fn finalize_successful_task_attempt(
             Ok(())
         })
     } else {
-        board.update_status(task_id, "in_progress", status_agent)?;
+        board.refresh_execution_status(task_id, TaskStatus::InProgress)?;
         Ok(Vec::new())
     }
 }
@@ -2565,13 +2540,17 @@ fn fail_item(
             if finish_terminal_dispatch_after_worker_exit(db, item, &attempt.status)? {
                 return Ok(());
             }
-            let _ = sessions.transition_attempt(
+            let failed = sessions.transition_attempt(
                 attempt_id,
                 "failed",
                 "Work attempt failed",
                 None,
                 Some(message),
-            );
+            )?;
+            if failed.status != "failed" {
+                finish_terminal_dispatch_after_worker_exit(db, item, &failed.status)?;
+                return Ok(());
+            }
         }
     }
     let queue = TaskQueue::new(db.clone());
@@ -2599,21 +2578,7 @@ fn fail_item(
     let response_active = queue
         .has_active_response_for_task(&item.task_id)
         .unwrap_or(false);
-    let is_default_thread = item.thread_id.as_deref().is_none_or(|tid| {
-        board
-            .get(&item.task_id)
-            .ok()
-            .is_none_or(|t| t.default_thread_id.as_deref().unwrap_or(t.id.as_str()) == tid)
-    });
-    let _ = board.update_status(
-        &item.task_id,
-        if response_active {
-            "in_progress"
-        } else {
-            "blocked"
-        },
-        is_default_thread.then_some(item.agent_id.as_str()),
-    );
+    let _ = board.refresh_execution_status(&item.task_id, TaskStatus::Blocked);
     let _ = sessions.refresh_status(&item.agent_id);
     if let Some(conversation_id) = conversation_id(db, &item.task_id) {
         event_bus.send(
@@ -10259,6 +10224,7 @@ flows:
     fn terminal_pre_execution_checkpoints_finalize_claimed_dispatches() {
         for checkpoint in ["Preparing runner", "Pulling image", "Starting process"] {
             let db = Arc::new(Database::open_memory().unwrap());
+            add_test_agent(&db, "atlas");
             db.with_conn(|conn| {
                 conn.execute(
                     "INSERT INTO tasks (id,title,agent_id) VALUES ('task','Task','atlas')",
@@ -10290,6 +10256,7 @@ flows:
     #[test]
     fn cancelled_dispatch_releases_only_after_the_worker_exits() {
         let db = Arc::new(Database::open_memory().unwrap());
+        add_test_agent(&db, "atlas");
         db.with_conn(|conn| {
             conn.execute(
                 "INSERT INTO tasks (id, title, agent_id) VALUES ('task-1', 'Cancel me', 'atlas')",

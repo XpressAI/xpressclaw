@@ -100,6 +100,74 @@ impl TaskConversation {
         Self { db }
     }
 
+    /// Pin publication to the calling Agent's live turn before container I/O.
+    /// Older harnesses omit the thread ID, but only one turn can own the lane.
+    pub fn publication_attempt(
+        &self,
+        task_id: &str,
+        agent_id: &str,
+        thread_id: Option<&str>,
+    ) -> Result<Option<String>> {
+        self.db
+            .with_conn(|conn| Self::publication_attempt_on_conn(conn, task_id, agent_id, thread_id))
+    }
+
+    fn publication_attempt_on_conn(
+        conn: &rusqlite::Connection,
+        task_id: &str,
+        agent_id: &str,
+        thread_id: Option<&str>,
+    ) -> Result<Option<String>> {
+        Ok(conn.query_row(
+            "SELECT a.id FROM work_attempts a
+             JOIN tasks t ON t.id=a.task_id
+             JOIN task_threads th ON th.task_id=t.id AND th.id=COALESCE(a.thread_id,t.default_thread_id,t.id)
+             JOIN agents owner ON owner.id=a.session_id
+             WHERE t.id=?1 AND a.session_id=?2 AND a.status='running'
+               AND (?3 IS NULL OR th.id=?3)
+               AND COALESCE(th.agent_id,t.agent_id)=a.session_id
+               AND owner.project_id IS t.project_id
+               AND th.status NOT IN ('cancelled','completed')
+               AND t.status NOT IN ('cancelled','completed')
+               AND NOT EXISTS(SELECT 1 FROM connect_work WHERE kind='task_turn' AND local_id=t.id)",
+            rusqlite::params![task_id, agent_id, thread_id],
+            |row| row.get(0),
+        ).optional()?)
+    }
+
+    pub fn publish_attempt_files(
+        &self,
+        task_id: &str,
+        agent_id: &str,
+        attempt_id: &str,
+        content: &str,
+        attachments: &[DecodedImageAttachment],
+    ) -> Result<Option<TaskMessage>> {
+        let conn = self.db.conn();
+        let tx =
+            rusqlite::Transaction::new_unchecked(&conn, rusqlite::TransactionBehavior::Immediate)?;
+        if Self::publication_attempt_on_conn(&tx, task_id, agent_id, None)?.as_deref()
+            != Some(attempt_id)
+        {
+            return Ok(None);
+        }
+        let message = Self::insert_message_in_transaction(
+            &tx,
+            task_id,
+            "assistant",
+            content,
+            MessageExtras {
+                thread_id: None,
+                image_attachments: attachments,
+                published_files: &[],
+                attempt_id: Some(attempt_id),
+                visualizations: &[],
+            },
+        )?;
+        tx.commit()?;
+        Ok(Some(message))
+    }
+
     pub fn add_message(&self, task_id: &str, role: &str, content: &str) -> Result<TaskMessage> {
         self.add_message_with_attachments(task_id, role, content, &[])
     }
