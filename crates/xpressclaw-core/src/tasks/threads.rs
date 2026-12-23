@@ -674,13 +674,95 @@ impl TaskThreadManager {
     }
 
     /// Update a thread's durable status to reflect a work-attempt lifecycle
-    /// transition.
+    /// transition, preserving any remaining queued/active successor attempt on
+    /// that thread when an older attempt retires.
     pub(crate) fn sync_thread_status_in_transaction(
         tx: &rusqlite::Transaction<'_>,
         thread_id: &str,
         attempt_status: &str,
         attempt_id: Option<&str>,
     ) -> Result<()> {
+        Self::sync_thread_status_on_conn(tx, thread_id, attempt_status, attempt_id)
+    }
+
+    pub(crate) fn sync_thread_status_on_conn(
+        conn: &rusqlite::Connection,
+        thread_id: &str,
+        attempt_status: &str,
+        attempt_id: Option<&str>,
+    ) -> Result<()> {
+        let is_terminal = matches!(
+            attempt_status,
+            "completed" | "interrupted" | "failed" | "cancelled"
+        );
+        if is_terminal {
+            let remaining_attempt: Option<(String, String)> = conn
+                .query_row(
+                    "SELECT id, status FROM work_attempts
+                     WHERE COALESCE(thread_id, task_id) = ?1
+                       AND id != COALESCE(?2, '')
+                       AND status IN ('running', 'preparing', 'review', 'waiting_for_input', 'queued')
+                     ORDER BY CASE status
+                                  WHEN 'running' THEN 0
+                                  WHEN 'preparing' THEN 1
+                                  WHEN 'review' THEN 2
+                                  WHEN 'waiting_for_input' THEN 3
+                                  WHEN 'queued' THEN 4
+                                  ELSE 5
+                              END,
+                              created_at DESC,
+                              id DESC
+                     LIMIT 1",
+                    rusqlite::params![thread_id, attempt_id],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .optional()?;
+            if let Some((next_attempt_id, next_status)) = remaining_attempt {
+                let mapped = match next_status.as_str() {
+                    "queued" => "queued",
+                    "preparing" | "running" | "review" => "in_progress",
+                    "waiting_for_input" => "waiting_for_input",
+                    _ => "in_progress",
+                };
+                conn.execute(
+                    "UPDATE task_threads
+                     SET status = ?1,
+                         active_attempt_id = ?2,
+                         updated_at = CURRENT_TIMESTAMP
+                     WHERE id = ?3",
+                    rusqlite::params![mapped, next_attempt_id, thread_id],
+                )?;
+                return Ok(());
+            }
+            let remaining_queued: Option<(String, Option<String>)> = conn
+                .query_row(
+                    "SELECT status, attempt_id FROM task_queue
+                     WHERE COALESCE(thread_id, task_id) = ?1
+                       AND status IN ('running', 'queued')
+                       AND COALESCE(attempt_id, '') != COALESCE(?2, '')
+                     ORDER BY CASE status WHEN 'running' THEN 0 ELSE 1 END, id DESC
+                     LIMIT 1",
+                    rusqlite::params![thread_id, attempt_id],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .optional()?;
+            if let Some((queue_status, queue_attempt_id)) = remaining_queued {
+                let mapped = if queue_status == "running" {
+                    "in_progress"
+                } else {
+                    "queued"
+                };
+                conn.execute(
+                    "UPDATE task_threads
+                     SET status = ?1,
+                         active_attempt_id = ?2,
+                         updated_at = CURRENT_TIMESTAMP
+                     WHERE id = ?3",
+                    rusqlite::params![mapped, queue_attempt_id, thread_id],
+                )?;
+                return Ok(());
+            }
+        }
         let thread_status = match attempt_status {
             "queued" => "queued",
             "preparing" | "running" | "review" => "in_progress",
@@ -690,11 +772,8 @@ impl TaskThreadManager {
             "completed" | "interrupted" => "idle",
             _ => return Ok(()),
         };
-        let active_attempt = match attempt_status {
-            "queued" | "preparing" | "running" | "waiting_for_input" | "review" => attempt_id,
-            _ => None,
-        };
-        tx.execute(
+        let active_attempt = (!is_terminal).then_some(attempt_id).flatten();
+        conn.execute(
             "UPDATE task_threads
              SET status = CASE
                      WHEN status IN ('completed', 'cancelled') AND ?1 = 'idle' THEN status

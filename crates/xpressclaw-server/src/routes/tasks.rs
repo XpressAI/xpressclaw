@@ -1603,7 +1603,7 @@ async fn respond_to_elicitation(
         )
     })?;
 
-    state
+    let attempt_id = state
         .elicitations
         .respond(&id, &elicitation_id, response)
         .map_err(|error| match error {
@@ -1628,8 +1628,18 @@ async fn respond_to_elicitation(
             .filter(|message| !message.is_empty())
             .map(str::to_string)
             .unwrap_or_else(|| "Answered the agent's question".to_string());
-        if let Err(error) =
-            TaskConversation::new(state.db.clone()).add_message(&id, "user", &message)
+        let thread_id = SessionManager::new(state.db.clone())
+            .get_attempt(&attempt_id)
+            .ok()
+            .and_then(|attempt| attempt.thread_id);
+        if let Err(error) = TaskConversation::new(state.db.clone())
+            .add_message_for_thread_with_attempt(
+                &id,
+                thread_id.as_deref(),
+                Some(&attempt_id),
+                "user",
+                &message,
+            )
         {
             tracing::warn!(%error, task_id = id, "failed to persist elicitation answer in task chat");
         }

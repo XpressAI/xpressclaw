@@ -2835,7 +2835,7 @@ fn cmd_task_elicitation_respond(state: &AppState, payload: &Value) -> Result<Val
     }
     let response: CreateElicitationResponse =
         serde_json::from_value(wire).map_err(|e| format!("invalid elicitation response: {e}"))?;
-    state
+    let attempt_id = state
         .elicitations
         .respond(task_id, elicitation_id, response)
         .map_err(|err| match err {
@@ -2851,7 +2851,17 @@ fn cmd_task_elicitation_respond(state: &AppState, payload: &Value) -> Result<Val
     );
     if action == "accept" {
         let message = optional_str(payload, "message").unwrap_or("Answered the agent's question");
-        let _ = TaskConversation::new(state.db.clone()).add_message(task_id, "user", message);
+        let thread_id = SessionManager::new(state.db.clone())
+            .get_attempt(&attempt_id)
+            .ok()
+            .and_then(|attempt| attempt.thread_id);
+        let _ = TaskConversation::new(state.db.clone()).add_message_for_thread_with_attempt(
+            task_id,
+            thread_id.as_deref(),
+            Some(&attempt_id),
+            "user",
+            message,
+        );
     }
     Ok(json!({ "ok": true }))
 }

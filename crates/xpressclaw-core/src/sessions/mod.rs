@@ -1087,29 +1087,12 @@ impl SessionManager {
                 )?;
             }
             if let Some(thread_id) = attempt.thread_id.as_deref().or(attempt.task_id.as_deref()) {
-                let thread_status = match status {
-                    "queued" => Some("queued"),
-                    "preparing" | "running" | "review" => Some("in_progress"),
-                    "waiting_for_input" => Some("waiting_for_input"),
-                    "failed" => Some("blocked"),
-                    "cancelled" => Some("cancelled"),
-                    "completed" | "interrupted" => Some("idle"),
-                    _ => None,
-                };
-                if let Some(thread_status) = thread_status {
-                    let active_attempt = (!is_terminal).then_some(attempt_id);
-                    conn.execute(
-                        "UPDATE task_threads
-                         SET status = CASE
-                                 WHEN status IN ('completed', 'cancelled') AND ?1 = 'idle' THEN status
-                                 ELSE ?1
-                             END,
-                             active_attempt_id = ?2,
-                             updated_at = CURRENT_TIMESTAMP
-                         WHERE id = ?3",
-                        rusqlite::params![thread_status, active_attempt, thread_id],
-                    )?;
-                }
+                crate::tasks::threads::TaskThreadManager::sync_thread_status_on_conn(
+                    conn,
+                    thread_id,
+                    status,
+                    Some(attempt_id),
+                )?;
             }
             Ok::<_, Error>(true)
         })?;

@@ -775,18 +775,6 @@ impl TaskQueue {
     /// A workflow continuation owns its attempt exclusively: otherwise a user
     /// message could become part of that attempt and be discarded when only
     /// the workflow run is cancelled.
-    fn coalescible_queued_attempt(
-        transaction: &rusqlite::Transaction<'_>,
-        task_id: &str,
-    ) -> Result<Option<Option<String>>> {
-        let thread_id =
-            crate::tasks::threads::TaskThreadManager::ensure_default_thread_in_transaction(
-                transaction,
-                task_id,
-            )?;
-        Self::coalescible_queued_attempt_for_thread(transaction, task_id, &thread_id)
-    }
-
     fn coalescible_queued_attempt_for_thread(
         transaction: &rusqlite::Transaction<'_>,
         task_id: &str,
@@ -842,9 +830,19 @@ impl TaskQueue {
     /// await, so callers must not reuse the agent or status from their older
     /// polling snapshot here. A terminal task returns `None` without adding a
     /// message or creating work.
+    #[cfg(test)]
     pub(crate) fn enqueue_review_follow_up_for_current_agent(
         &self,
         task_id: &str,
+        message: &str,
+    ) -> Result<Option<(String, Option<QueueItem>)>> {
+        self.enqueue_review_follow_up_for_agent(task_id, None, message)
+    }
+
+    pub(crate) fn enqueue_review_follow_up_for_agent(
+        &self,
+        task_id: &str,
+        preferred_agent_id: Option<&str>,
         message: &str,
     ) -> Result<Option<(String, Option<QueueItem>)>> {
         let outcome = self.db.with_conn(|conn| {
@@ -854,14 +852,15 @@ impl TaskQueue {
             )?;
             Self::ensure_locally_scheduled(&transaction, task_id)?;
             ensure_task_project_accepts_work(&transaction, task_id)?;
-            let (agent_id, title, description, context, status): (
+            let (task_agent_id, default_thread_id, title, description, context, status): (
+                Option<String>,
                 Option<String>,
                 String,
                 Option<String>,
                 Option<String>,
                 String,
             ) = transaction.query_row(
-                "SELECT agent_id, title, description, context, status
+                "SELECT agent_id, default_thread_id, title, description, context, status
                  FROM tasks WHERE id = ?1",
                 [task_id],
                 |row| {
@@ -871,6 +870,7 @@ impl TaskQueue {
                         row.get(2)?,
                         row.get(3)?,
                         row.get(4)?,
+                        row.get(5)?,
                     ))
                 },
             )?;
@@ -878,14 +878,40 @@ impl TaskQueue {
                 transaction.commit()?;
                 return Ok::<_, Error>(None);
             }
-            let agent_id = agent_id
-                .filter(|agent_id| !agent_id.trim().is_empty())
-                .ok_or_else(|| {
-                    Error::Task("cannot queue review feedback for an unassigned task".into())
-                })?;
+            let default_thread_id = default_thread_id.unwrap_or_else(|| task_id.to_string());
+            let preferred_thread = preferred_agent_id
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .and_then(|preferred| {
+                    transaction
+                        .query_row(
+                            "SELECT id FROM task_threads
+                             WHERE task_id = ?1 AND agent_id = ?2 AND status NOT IN ('cancelled')
+                             ORDER BY CASE WHEN id = ?3 THEN 0 ELSE 1 END,
+                                      created_at DESC, id DESC
+                             LIMIT 1",
+                            rusqlite::params![task_id, preferred, default_thread_id],
+                            |row| row.get::<_, String>(0),
+                        )
+                        .optional()
+                        .ok()
+                        .flatten()
+                        .map(|thread_id| (preferred.to_string(), thread_id))
+                });
+            let (agent_id, thread_id) = if let Some((agent_id, thread_id)) = preferred_thread {
+                (agent_id, thread_id)
+            } else {
+                let agent_id = task_agent_id
+                    .filter(|agent_id| !agent_id.trim().is_empty())
+                    .ok_or_else(|| {
+                        Error::Task("cannot queue review feedback for an unassigned task".into())
+                    })?;
+                (agent_id, default_thread_id.clone())
+            };
+            let is_default_thread = thread_id == default_thread_id;
             transaction.execute(
-                "INSERT INTO task_messages (task_id, role, content) VALUES (?1, 'user', ?2)",
-                rusqlite::params![task_id, message],
+                "INSERT INTO task_messages (task_id, thread_id, role, content) VALUES (?1, ?2, 'user', ?3)",
+                rusqlite::params![task_id, thread_id, message],
             )?;
             let message_id = transaction.last_insert_rowid();
             let message_timestamp: String = transaction.query_row(
@@ -893,7 +919,9 @@ impl TaskQueue {
                 [message_id],
                 |row| row.get(0),
             )?;
-            if let Some(attempt_id) = Self::coalescible_queued_attempt(&transaction, task_id)? {
+            if let Some(attempt_id) =
+                Self::coalescible_queued_attempt_for_thread(&transaction, task_id, &thread_id)?
+            {
                 let attempt_id = attempt_id.ok_or_else(|| {
                     Error::Task(format!(
                         "queued continuation for task {task_id} has no work attempt"
@@ -916,8 +944,8 @@ impl TaskQueue {
             }
 
             transaction.execute(
-                "INSERT INTO task_queue (task_id, agent_id, status) VALUES (?1, ?2, 'queued')",
-                rusqlite::params![task_id, agent_id],
+                "INSERT INTO task_queue (task_id, thread_id, agent_id, status) VALUES (?1, ?2, ?3, 'queued')",
+                rusqlite::params![task_id, thread_id, agent_id],
             )?;
             let queue_id = transaction.last_insert_rowid();
             let context = context
@@ -951,13 +979,14 @@ impl TaskQueue {
             )?;
             transaction.execute(
                 "INSERT INTO work_attempts
-                 (id, session_id, task_id, queue_id, kind, runner, status, prompt,
+                 (id, session_id, task_id, thread_id, queue_id, kind, runner, status, prompt,
                   trigger_message_id, response_queued_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, 'auto', 'queued', ?6, ?7, ?8)",
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'auto', 'queued', ?7, ?8, ?9)",
                 rusqlite::params![
                     attempt_id,
                     agent_id,
                     task_id,
+                    thread_id,
                     queue_id,
                     kind,
                     prompt,
@@ -969,11 +998,25 @@ impl TaskQueue {
                 "UPDATE task_queue SET attempt_id = ?1 WHERE id = ?2",
                 rusqlite::params![attempt_id, queue_id],
             )?;
-            transaction.execute(
-                "UPDATE tasks SET session_id = ?1, active_attempt_id = ?2,
-                    status = 'in_progress', completed_at = NULL,
-                    updated_at = CURRENT_TIMESTAMP WHERE id = ?3",
-                rusqlite::params![agent_id, attempt_id, task_id],
+            if is_default_thread {
+                transaction.execute(
+                    "UPDATE tasks SET session_id = ?1, active_attempt_id = ?2,
+                        status = 'in_progress', completed_at = NULL,
+                        updated_at = CURRENT_TIMESTAMP WHERE id = ?3",
+                    rusqlite::params![agent_id, attempt_id, task_id],
+                )?;
+            } else {
+                transaction.execute(
+                    "UPDATE tasks SET status = 'in_progress', completed_at = NULL,
+                        updated_at = CURRENT_TIMESTAMP WHERE id = ?1",
+                    [task_id],
+                )?;
+            }
+            crate::tasks::threads::TaskThreadManager::sync_thread_status_in_transaction(
+                &transaction,
+                &thread_id,
+                "queued",
+                Some(&attempt_id),
             )?;
             transaction.execute(
                 "UPDATE logical_sessions SET status = 'queued', updated_at = CURRENT_TIMESTAMP
@@ -982,13 +1025,14 @@ impl TaskQueue {
             )?;
             transaction.execute(
                 "INSERT INTO session_events
-                 (session_id, attempt_id, task_id, source_type, source_id,
+                 (session_id, attempt_id, task_id, thread_id, source_type, source_id,
                   event_type, summary, payload)
-                 VALUES (?1, ?2, ?3, ?4, ?5, 'attempt_queued', 'Work queued', ?6)",
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'attempt_queued', 'Work queued', ?7)",
                 rusqlite::params![
                     agent_id,
                     attempt_id,
                     task_id,
+                    thread_id,
                     source_type,
                     source_id,
                     serde_json::json!({ "runner": "auto", "kind": kind, "queue_id": queue_id })

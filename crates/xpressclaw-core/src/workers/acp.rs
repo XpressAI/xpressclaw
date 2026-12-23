@@ -337,7 +337,7 @@ impl AcpElicitationBroker {
         task_id: &str,
         elicitation_id: &str,
         response: CreateElicitationResponse,
-    ) -> std::result::Result<(), AcpElicitationResponseError> {
+    ) -> std::result::Result<String, AcpElicitationResponseError> {
         let pending = {
             let mut entries = self.pending.lock().unwrap();
             let Some(entry) = entries.get(elicitation_id) else {
@@ -348,10 +348,12 @@ impl AcpElicitationBroker {
             }
             entries.remove(elicitation_id).unwrap()
         };
+        let attempt_id = pending.attempt_id;
         pending
             .responder
             .send(response)
-            .map_err(|_| AcpElicitationResponseError::Closed)
+            .map_err(|_| AcpElicitationResponseError::Closed)?;
+        Ok(attempt_id)
     }
 
     /// Cancel live questions for an attempt before its container is stopped.

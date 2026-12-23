@@ -417,6 +417,19 @@ impl GithubReviewManager {
     fn synchronize_assignment(&self, item: &TaskPullRequest) -> Result<Option<String>> {
         self.db.with_conn(|conn| {
             let transaction = conn.unchecked_transaction()?;
+            let owns_thread: bool = transaction.query_row(
+                "SELECT EXISTS(
+                    SELECT 1 FROM task_threads
+                    WHERE task_id = ?1 AND agent_id = ?2
+                      AND status NOT IN ('cancelled')
+                 )",
+                rusqlite::params![item.task_id, item.agent_id],
+                |row| row.get(0),
+            )?;
+            if owns_thread {
+                transaction.commit()?;
+                return Ok(Some(item.agent_id.clone()));
+            }
             let agent_id: Option<String> = transaction.query_row(
                 "SELECT agent_id FROM tasks WHERE id = ?1",
                 [&item.task_id],
@@ -564,7 +577,17 @@ fn validate_registration_task_in_connection(
             "cannot register a pull request for a finished task".into(),
         ));
     }
-    if assigned_agent.as_deref() != Some(agent_id) {
+    let matches_assigned_or_thread = assigned_agent.as_deref() == Some(agent_id)
+        || conn.query_row(
+            "SELECT EXISTS(
+                SELECT 1 FROM task_threads
+                WHERE task_id = ?1 AND agent_id = ?2
+                  AND status NOT IN ('cancelled')
+             )",
+            rusqlite::params![task_id, agent_id],
+            |row| row.get::<_, bool>(0),
+        )?;
+    if !matches_assigned_or_thread {
         return Err(Error::Task(
             "the pull request was not created by this task's assigned agent".into(),
         ));
@@ -581,7 +604,15 @@ fn activate_registration_task_in_connection(
     let changed = conn.execute(
         "UPDATE tasks SET status = 'in_progress', completed_at = NULL,
             updated_at = CURRENT_TIMESTAMP
-         WHERE id = ?1 AND agent_id = ?2
+         WHERE id = ?1
+           AND (
+               agent_id = ?2
+               OR EXISTS(
+                   SELECT 1 FROM task_threads
+                   WHERE task_id = ?1 AND agent_id = ?2
+                     AND status NOT IN ('cancelled')
+               )
+           )
            AND status NOT IN ('completed', 'cancelled')",
         rusqlite::params![task_id, agent_id],
     )?;
@@ -757,10 +788,14 @@ pub async fn poll_reviews_once(db: &Arc<Database>, config: &Config) -> Result<u3
 fn require_user_attention(db: &Arc<Database>, item: &TaskPullRequest, reason: &str) -> Result<()> {
     let agent_id = db.with_conn(|conn| {
         let transaction = conn.unchecked_transaction()?;
-        let (agent_id, task_status): (Option<String>, String) = transaction.query_row(
-            "SELECT agent_id, status FROM tasks WHERE id = ?1",
+        let (task_agent_id, default_thread_id, task_status): (
+            Option<String>,
+            Option<String>,
+            String,
+        ) = transaction.query_row(
+            "SELECT agent_id, default_thread_id, status FROM tasks WHERE id = ?1",
             [&item.task_id],
-            |row| Ok((row.get(0)?, row.get(1)?)),
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )?;
         if matches!(task_status.as_str(), "completed" | "cancelled") {
             transaction.execute(
@@ -779,9 +814,28 @@ fn require_user_attention(db: &Arc<Database>, item: &TaskPullRequest, reason: &s
             transaction.commit()?;
             return Ok::<_, Error>(None);
         }
-        let agent_id = agent_id
-            .filter(|agent_id| !agent_id.trim().is_empty())
-            .ok_or_else(|| Error::Task("review task no longer has an assigned agent".into()))?;
+        let matching_thread: Option<String> = transaction
+            .query_row(
+                "SELECT id FROM task_threads
+                 WHERE task_id = ?1 AND agent_id = ?2 AND status NOT IN ('cancelled')
+                 ORDER BY CASE WHEN id = COALESCE(?3, ?1) THEN 0 ELSE 1 END,
+                          created_at DESC, id DESC
+                 LIMIT 1",
+                rusqlite::params![item.task_id, item.agent_id, default_thread_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let (agent_id, target_thread_id) = if let Some(thread_id) = matching_thread {
+            (item.agent_id.clone(), thread_id)
+        } else {
+            let agent_id = task_agent_id
+                .filter(|agent_id| !agent_id.trim().is_empty())
+                .ok_or_else(|| Error::Task("review task no longer has an assigned agent".into()))?;
+            (
+                agent_id,
+                default_thread_id.unwrap_or_else(|| item.task_id.clone()),
+            )
+        };
         let changed = transaction.execute(
             "UPDATE task_pull_requests SET agent_id = ?1, status = 'attention',
                 next_poll_at = NULL, last_checked_at = ?2, last_error = ?3
@@ -802,9 +856,10 @@ fn require_user_attention(db: &Arc<Database>, item: &TaskPullRequest, reason: &s
             return Ok(None);
         }
         transaction.execute(
-            "INSERT INTO task_messages (task_id, role, content) VALUES (?1, 'assistant', ?2)",
+            "INSERT INTO task_messages (task_id, thread_id, role, content) VALUES (?1, ?2, 'assistant', ?3)",
             rusqlite::params![
                 item.task_id,
+                target_thread_id,
                 format!("GitHub review monitoring needs your input. {reason}"),
             ],
         )?;
@@ -835,8 +890,11 @@ fn enqueue_review_follow_up(
         "Automated GitHub review follow-up for {}\n\n{}\n\nInspect the entire pull request, all unresolved review threads, conversation comments, requested changes, and CI—not just the activity quoted above. Address every actionable comment, run the relevant validation, commit and push the fixes, reply to reviewers, and resolve each thread once its fix is published. Keep the pull request ready for review. If the configured automated reviewer requires an explicit re-review request after fixes, send it (for example, comment `@codex review`). Do not mark this task complete while it awaits review; XpressClaw will continue monitoring until the pull request is approved or merged.",
         item.url, activity
     );
-    let Some((agent_id, _)) = TaskQueue::new(db.clone())
-        .enqueue_review_follow_up_for_current_agent(&item.task_id, &message)?
+    let Some((agent_id, _)) = TaskQueue::new(db.clone()).enqueue_review_follow_up_for_agent(
+        &item.task_id,
+        Some(&item.agent_id),
+        &message,
+    )?
     else {
         return Ok(());
     };
