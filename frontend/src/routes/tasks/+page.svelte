@@ -60,11 +60,13 @@
     });
   }
   type View = "board" | "timeline" | "graph" | "list";
+  type BoardGroup = "lanes" | "stages";
   type Sort = "planning" | "newest";
   let root: HTMLDivElement;
   let scroller: HTMLDivElement;
   let filters: HTMLDialogElement;
   let view = $state<View>("list");
+  let boardGroup = $state<BoardGroup>("lanes");
   let projectId = $state("");
   let agentId = $state("");
   let status = $state("active");
@@ -107,6 +109,66 @@
         status === l.id,
     ),
   );
+  const CANONICAL_STAGE_ORDER = ["Planner", "Implementer", "QA", "Reviewer"];
+  const STAGE_COLORS = ["#8b5cf6", "#3b82f6", "#06b6d4", "#10b981", "#f59e0b", "#ec4899"];
+  const stageColumns = $derived.by(() => {
+    const activeByStage = new Map<string, Task[]>();
+    const unstaged: Task[] = [];
+    const finished: Task[] = [];
+    for (const task of taskList) {
+      if (task.status === "completed" || task.status === "cancelled") {
+        finished.push(task);
+        continue;
+      }
+      const stage = task.stage?.trim();
+      if (stage) {
+        const list = activeByStage.get(stage) ?? [];
+        list.push(task);
+        activeByStage.set(stage, list);
+      } else {
+        unstaged.push(task);
+      }
+    }
+    const stageNames = Array.from(activeByStage.keys()).sort((a, b) => {
+      const idxA = CANONICAL_STAGE_ORDER.findIndex((s) => s.toLowerCase() === a.toLowerCase());
+      const idxB = CANONICAL_STAGE_ORDER.findIndex((s) => s.toLowerCase() === b.toLowerCase());
+      if (idxA !== -1 && idxB !== -1) return idxA - idxB;
+      if (idxA !== -1) return -1;
+      if (idxB !== -1) return 1;
+      return a.localeCompare(b);
+    });
+    const cols: Array<{ id: string; label: string; color: string; tasks: Task[] }> = stageNames.map(
+      (name, index) => ({
+        id: `stage:${name}`,
+        label: name,
+        color: STAGE_COLORS[index % STAGE_COLORS.length],
+        tasks: activeByStage.get(name) ?? [],
+      }),
+    );
+    cols.push({
+      id: "stage:__none__",
+      label: "Unstaged",
+      color: "#94a3b8",
+      tasks: unstaged,
+    });
+    if (finished.length > 0 || status === "all" || status === "done") {
+      cols.push({
+        id: "stage:__done__",
+        label: "Done",
+        color: "#10b981",
+        tasks: finished,
+      });
+    }
+    return cols;
+  });
+  function setBoardGroup(next: BoardGroup) {
+    boardGroup = next;
+    try {
+      localStorage.setItem("xpressclaw.tasks.boardGroup", next);
+    } catch {
+      /* Storage may be unavailable. */
+    }
+  }
   const canReorder = $derived(view !== "list" || sort === "planning");
   const selectedNeighbors = $derived.by(() => {
     if (!selected || !canReorder) return {};
@@ -129,6 +191,11 @@
       localStorage.getItem("xpressclaw.tasks.view");
     if (["board", "timeline", "graph", "list"].includes(saved ?? ""))
       view = saved as View;
+    const savedGroup =
+      url.searchParams.get("group") ??
+      localStorage.getItem("xpressclaw.tasks.boardGroup");
+    if (savedGroup === "lanes" || savedGroup === "stages")
+      boardGroup = savedGroup;
     applyRouteFilters(url);
     void Promise.all([agents.list(), projects.list()])
       .then(([a, p]) => {
@@ -537,10 +604,47 @@
       </p>{:else if !taskList.length}<p class="empty">
         {search ? `No tasks match “${search}”.` : "No tasks in this view."}
       </p>{/if}
-    {#if view === "board"}<p class="hint">
-        Drag to reorder, move between Backlog and To do, or schedule. Use Actions or Alt + ↑ / ↓
-        from a card for keyboard controls.
-      </p>
+    {#if view === "board"}
+      <div class="board-header-row">
+        <p class="hint">
+          {#if boardGroup === "stages"}
+            Grouped by active pipeline stage across tasks. Switch to Lanes for scheduling and drag-and-drop ordering.
+          {:else}
+            Drag to reorder, move between Backlog and To do, or schedule. Use Actions or Alt + ↑ / ↓
+            from a card for keyboard controls.
+          {/if}
+        </p>
+        <div class="board-group-toggle" role="group" aria-label="Board grouping" data-board-grouping>
+          <button type="button" aria-pressed={boardGroup === "lanes"} onclick={() => setBoardGroup("lanes")}>Lanes</button>
+          <button type="button" aria-pressed={boardGroup === "stages"} onclick={() => setBoardGroup("stages")}>Stages</button>
+        </div>
+      </div>
+      {#if boardGroup === "stages"}
+        <div class="board" data-task-stage-board>
+          {#each stageColumns as col (col.id)}
+            <section class="lane" data-stage-lane={col.label} aria-label={col.label}>
+              <h2>
+                <span style:background={col.color}></span>{col.label}<small>{col.tasks.length}</small>
+              </h2>
+              <div class="cards">
+                {#each col.tasks as task (task.id)}
+                  <TaskCard
+                    {task}
+                    draggable={false}
+                    project={projectName(task)}
+                    agent={agentName(task)}
+                    onactions={openActions}
+                    ondrag={startDrag}
+                  />
+                {/each}
+              </div>
+              {#if col.tasks.length === 0}
+                <p class="lane-empty">No tasks in this stage</p>
+              {/if}
+            </section>
+          {/each}
+        </div>
+      {:else}
       <div class="board" data-task-board>
         {#each columns as lane}<section
             class="lane"
@@ -580,7 +684,8 @@
                 No tasks on this page
               </p>{/if}
           </section>{/each}
-      </div>{:else if view === "timeline"}<p class="hint">
+      </div>
+      {/if}{:else if view === "timeline"}<p class="hint">
         Dates shown in {timezone()}. Drag a start marker to change its date; use
         Schedule / actions for precise times.
       </p>
@@ -839,6 +944,28 @@
     color: hsl(var(--muted-foreground));
     line-height: 1.5;
     margin-bottom: 12px;
+  }
+  .board-header-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    flex-wrap: wrap;
+    margin-bottom: 12px;
+  }
+  .board-header-row .hint {
+    margin-bottom: 0;
+  }
+  .board-group-toggle {
+    display: inline-flex;
+    gap: 4px;
+    flex-shrink: 0;
+  }
+  .board-group-toggle button {
+    min-height: 28px;
+    padding: 4px 10px;
+    font-size: 11px;
+    border-radius: 16px;
   }
   .board {
     height: max(250px, calc(var(--planner-height, 100dvh) - 320px));

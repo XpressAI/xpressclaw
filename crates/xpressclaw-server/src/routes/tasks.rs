@@ -377,7 +377,11 @@ async fn list_planning(
     let page = xpressclaw_core::tasks::planning::TaskPlanner::new(state.db.clone())
         .list(&filter)
         .map_err(planning_error)?;
-    Ok(Json(json!(page)))
+    let mut payload = json!(page);
+    if let Some(items) = payload.get_mut("tasks").and_then(Value::as_array_mut) {
+        attach_thread_summaries(&state.db, items);
+    }
+    Ok(Json(payload))
 }
 async fn get_planning(
     State(state): State<AppState>,
@@ -460,10 +464,40 @@ async fn list_tasks(
     }
     .map_err(internal_error)?;
 
+    let mut enriched = enrich_tasks(&board, &tasks);
+    attach_thread_summaries(&state.db, &mut enriched);
     Ok(Json(json!({
-        "tasks": enrich_tasks(&board, &tasks),
+        "tasks": enriched,
         "counts": counts,
     })))
+}
+
+fn attach_thread_summaries(
+    db: &std::sync::Arc<xpressclaw_core::db::Database>,
+    tasks: &mut [Value],
+) {
+    let ids: Vec<String> = tasks
+        .iter()
+        .filter_map(|item| item.get("id").and_then(Value::as_str).map(str::to_string))
+        .collect();
+    if ids.is_empty() {
+        return;
+    }
+    let summary_map = TaskThreadManager::new(db.clone())
+        .summarize_counts(&ids)
+        .unwrap_or_default();
+
+    for item in tasks.iter_mut() {
+        let Some(obj) = item.as_object_mut() else {
+            continue;
+        };
+        let Some(id) = obj.get("id").and_then(Value::as_str) else {
+            continue;
+        };
+        let (count, active) = summary_map.get(id).copied().unwrap_or((1, 0));
+        obj.insert("thread_count".into(), json!(count));
+        obj.insert("active_thread_count".into(), json!(active));
+    }
 }
 
 fn parse_comma_separated(value: Option<&str>) -> Vec<&str> {
@@ -5750,5 +5784,60 @@ flows:
         assert_eq!(body["threads"].as_array().unwrap().len(), 2);
         assert_eq!(body["threads"][1]["kind"], "workflow_step");
         assert_eq!(body["threads"][1]["title"], "Planner");
+    }
+
+    #[tokio::test]
+    async fn planning_list_includes_stage_and_thread_counts() {
+        let (app, db) = test_app_with_db();
+        db.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO agents (id, name, backend, config) VALUES ('planner', 'Planner', 'native', '{}')",
+                [],
+            )
+        })
+        .unwrap();
+        let board = TaskBoard::new(db.clone());
+        let task = board
+            .create(&CreateTask {
+                title: "Stage board task".into(),
+                agent_id: Some("planner".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        board.set_stage(&task.id, Some("Implementer")).unwrap();
+        TaskThreadManager::new(db.clone())
+            .create(
+                &task.id,
+                &CreateTaskThread {
+                    title: Some("Implementer".into()),
+                    kind: Some("workflow_step".into()),
+                    agent_id: Some("planner".into()),
+                    fork_source_thread_id: None,
+                    workflow_step_execution_id: None,
+                    session_config: None,
+                    context: None,
+                },
+            )
+            .unwrap();
+
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .uri("/tasks/planning?status=all")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = body_json(resp.into_body()).await;
+        let found = body["tasks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["id"] == task.id)
+            .unwrap();
+        assert_eq!(found["stage"], "Implementer");
+        assert_eq!(found["thread_count"], 2);
     }
 }

@@ -849,6 +849,42 @@ impl TaskThreadManager {
         )?;
         Ok(())
     }
+
+    /// Batch-query `(total_threads, active_threads)` per task ID for board/list
+    /// summaries in a single SQL query (ADR-050).
+    pub fn summarize_counts(
+        &self,
+        task_ids: &[String],
+    ) -> Result<std::collections::HashMap<String, (i64, i64)>> {
+        if task_ids.is_empty() {
+            return Ok(std::collections::HashMap::new());
+        }
+        let placeholders = std::iter::repeat_n("?", task_ids.len())
+            .collect::<Vec<_>>()
+            .join(", ");
+        let sql = format!(
+            "SELECT task_id,
+                    COUNT(*) AS thread_count,
+                    SUM(CASE WHEN status IN ('queued', 'in_progress', 'waiting_for_input') THEN 1 ELSE 0 END) AS active_count
+             FROM task_threads
+             WHERE task_id IN ({placeholders})
+             GROUP BY task_id"
+        );
+        self.db.with_conn(|conn| {
+            let mut stmt = conn.prepare(&sql)?;
+            let params: Vec<&dyn rusqlite::ToSql> = task_ids
+                .iter()
+                .map(|id| id as &dyn rusqlite::ToSql)
+                .collect();
+            let rows = stmt.query_map(params.as_slice(), |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    (row.get::<_, i64>(1)?, row.get::<_, i64>(2)?),
+                ))
+            })?;
+            Ok(rows.filter_map(|r| r.ok()).collect())
+        })
+    }
 }
 
 fn row_to_thread(row: &rusqlite::Row<'_>) -> rusqlite::Result<TaskThread> {
