@@ -659,6 +659,7 @@ export interface WorkAttempt {
 	id: string;
 	session_id: string;
 	task_id: string | null;
+	thread_id?: string | null;
 	queue_id: number | null;
 	kind: string;
 	runner: string;
@@ -684,6 +685,7 @@ export interface SessionEvent {
 	session_id: string;
 	attempt_id: string | null;
 	task_id: string | null;
+	thread_id?: string | null;
 	source_type: string;
 	source_id: string | null;
 	event_type: string;
@@ -1084,6 +1086,24 @@ export const workspaces = {
 
 // -- Tasks --
 
+export interface TaskThread {
+	id: string;
+	task_id: string;
+	title: string;
+	kind: string;
+	agent_id: string | null;
+	status: string;
+	fork_source_thread_id: string | null;
+	workflow_step_execution_id: string | null;
+	session_config: unknown;
+	context: unknown;
+	active_attempt_id: string | null;
+	sort_order: number;
+	created_at: string;
+	updated_at: string;
+	completed_at: string | null;
+}
+
 export interface Task {
 	parent_title?: string | null;
 	error_message?: string | null;
@@ -1102,6 +1122,9 @@ export interface Task {
 	sop_id: string | null;
 	conversation_id: string | null;
 	project_id?: string | null;
+	default_thread_id?: string | null;
+	stage?: string | null;
+	threads?: TaskThread[];
 	created_at: string;
 	updated_at: string;
 	completed_at: string | null;
@@ -1212,25 +1235,63 @@ export const tasks = {
 			method: 'PATCH',
 			body: JSON.stringify(data)
 		}),
-	updateStatus: (id: string, status: string) =>
+	updateStatus: (id: string, status: string, options?: { force?: boolean }) =>
 		request<Task>(`/api/tasks/${id}/status`, {
 			method: 'PATCH',
-			body: JSON.stringify({ status })
+			body: JSON.stringify(options?.force ? { status, force: true } : { status })
 		}),
 	delete: (id: string) => request<void>(`/api/tasks/${id}`, { method: 'DELETE' }),
-	messages: (id: string, afterId?: number) =>
-		request<TaskMessage[]>(
-			`/api/tasks/${id}/messages${afterId !== undefined ? `?after_id=${encodeURIComponent(afterId)}` : ''}`
-		),
+	threads: {
+		list: (taskId: string) =>
+			request<{ threads: TaskThread[] }>(`/api/tasks/${taskId}/threads`),
+		create: (
+			taskId: string,
+			data: {
+				title?: string;
+				kind?: string;
+				agent_id?: string;
+				session_mode?: string;
+				session_config?: Record<string, unknown>;
+				prompt?: string;
+				handoff_from_thread_id?: string;
+			},
+		) =>
+			request<{ thread: TaskThread; message: TaskMessage | null; queued: boolean }>(
+				`/api/tasks/${taskId}/threads`,
+				{ method: 'POST', body: JSON.stringify(data) },
+			),
+		update: (
+			taskId: string,
+			threadId: string,
+			data: { title?: string; agent_id?: string; status?: string },
+		) =>
+			request<TaskThread>(`/api/tasks/${taskId}/threads/${encodeURIComponent(threadId)}`, {
+				method: 'PATCH',
+				body: JSON.stringify(data),
+			}),
+		fork: (taskId: string, threadId: string, data: { title?: string; prompt: string }) =>
+			request<{ thread: TaskThread; message: TaskMessage; queued: boolean }>(
+				`/api/tasks/${taskId}/threads/${encodeURIComponent(threadId)}/fork`,
+				{ method: 'POST', body: JSON.stringify(data) },
+			),
+	},
+	messages: (id: string, afterId?: number, threadId?: string) => {
+		const params = new URLSearchParams();
+		if (afterId !== undefined) params.set('after_id', String(afterId));
+		if (threadId) params.set('thread_id', threadId);
+		const qs = params.toString();
+		return request<TaskMessage[]>(`/api/tasks/${id}/messages${qs ? `?${qs}` : ''}`);
+	},
 	messagesPage: async (
 		id: string,
-		options: { after_id?: number; before_id?: number; limit?: number } = {},
+		options: { after_id?: number; before_id?: number; limit?: number; thread_id?: string } = {},
 	): Promise<TaskMessagesPage> => {
 		const params = new URLSearchParams();
 		params.set('paginated', 'true');
 		if (options.after_id !== undefined) params.set('after_id', String(options.after_id));
 		if (options.before_id !== undefined) params.set('before_id', String(options.before_id));
 		if (options.limit !== undefined) params.set('limit', String(options.limit));
+		if (options.thread_id) params.set('thread_id', options.thread_id);
 		const response = await request<TaskMessagesPage | TaskMessage[]>(`/api/tasks/${id}/messages?${params}`);
 		if (Array.isArray(response)) {
 			return {
@@ -1244,25 +1305,28 @@ export const tasks = {
 	},
 	visualizationUrl: (taskId: string, messageId: number, artifactId: string) =>
 		`/api/tasks/${encodeURIComponent(taskId)}/messages/${messageId}/visualizations/${encodeURIComponent(artifactId)}`,
-	activity: (id: string, options: { after?: number; before?: number; limit?: number } = {}) => {
+	activity: (id: string, options: { after?: number; before?: number; limit?: number; thread_id?: string } = {}) => {
 		const params = new URLSearchParams();
 		if (options.after !== undefined) params.set('after', String(options.after));
 		if (options.before !== undefined) params.set('before', String(options.before));
 		if (options.limit !== undefined) params.set('limit', String(options.limit));
+		if (options.thread_id) params.set('thread_id', options.thread_id);
 		const query = params.size ? `?${params}` : '';
 		return request<TaskActivity>(`/api/tasks/${id}/activity${query}`);
 	},
 	dismissAttemptError: (taskId: string, attemptId: string) =>
 		request<WorkAttempt>(`/api/tasks/${encodeURIComponent(taskId)}/attempts/${encodeURIComponent(attemptId)}/error-dismissal`, { method: 'POST' }),
-	config: (id: string) => request<TaskControlSnapshot>(`/api/tasks/${id}/config`),
-	setConfig: (id: string, configId: string | null, value: string | boolean, context: TaskControlContext, revision: string | null) =>
-		request<TaskControlSnapshot>(`/api/tasks/${id}/config`, { method: 'POST', body: JSON.stringify({ config_id: configId ?? undefined, value, context, revision, reset: configId === null }) }),
-	addMessage: (id: string, role: string, content: string, options?: { configOptions?: Record<string, string | boolean>; attachments?: ImageAttachmentUpload[]; delivery?: 'after_tool' | 'immediate' }) =>
+	config: (id: string, threadId?: string) =>
+		request<TaskControlSnapshot>(`/api/tasks/${id}/config${threadId ? `?thread_id=${encodeURIComponent(threadId)}` : ''}`),
+	setConfig: (id: string, configId: string | null, value: string | boolean, context: TaskControlContext, revision: string | null, threadId?: string) =>
+		request<TaskControlSnapshot>(`/api/tasks/${id}/config${threadId ? `?thread_id=${encodeURIComponent(threadId)}` : ''}`, { method: 'POST', body: JSON.stringify({ config_id: configId ?? undefined, value, context, revision, reset: configId === null }) }),
+	addMessage: (id: string, role: string, content: string, options?: { threadId?: string; configOptions?: Record<string, string | boolean>; attachments?: ImageAttachmentUpload[]; delivery?: 'after_tool' | 'immediate' }) =>
 		request<TaskMessageResponse>(`/api/tasks/${id}/messages`, {
 			method: 'POST',
 			body: JSON.stringify({
 				role,
 				content,
+				...(options?.threadId ? { thread_id: options.threadId } : {}),
 				config_options: options?.configOptions ?? {},
 				attachments: options?.attachments ?? [],
 				delivery: options?.delivery ?? 'after_tool'
@@ -1289,6 +1353,7 @@ export const tasks = {
 export interface TaskMessage {
 	id: number;
 	task_id: string;
+	thread_id?: string | null;
 	agent_id?: string | null;
 	role: string;
 	content: string;

@@ -270,6 +270,8 @@ test('forks a task session via dialog and opens the forked task with lineage bad
 	const dialog = page.locator('[data-fork-session-dialog]');
 	await expect(dialog).toBeVisible();
 
+	await dialog.getByLabel('Separate task').check();
+
 	const titleInput = dialog.getByLabel('Title');
 	await expect(titleInput).toHaveValue('Fork: Investigate caching');
 	await titleInput.fill('Caching experiment B');
