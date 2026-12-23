@@ -1472,6 +1472,52 @@ impl TaskBoard {
         Ok(())
     }
 
+    /// List non-terminal local descendant subtask IDs and active (non-queued)
+    /// work attempt IDs on `task_id` and those descendants so callers can
+    /// interrupt live workers and stop containers *before* marking attempts
+    /// cancelled during a force completion (ADR-050).
+    pub fn list_active_attempts_for_force_completion(
+        &self,
+        task_id: &str,
+    ) -> Result<(Vec<String>, Vec<String>)> {
+        self.db.with_conn(|conn| {
+            let mut cstmt = conn.prepare(
+                "WITH RECURSIVE descendants(id) AS (
+                     SELECT id FROM tasks WHERE parent_task_id = ?1
+                     UNION ALL
+                     SELECT t.id FROM tasks t
+                     JOIN descendants d ON t.parent_task_id = d.id
+                 )
+                 SELECT t.id FROM tasks t
+                 JOIN descendants d ON d.id = t.id
+                 WHERE t.provenance != 'native_plan'
+                   AND t.status NOT IN ('completed', 'cancelled')
+                   AND NOT EXISTS (
+                       SELECT 1 FROM connect_work w
+                       WHERE w.kind = 'task_turn' AND w.local_id = t.id
+                   )",
+            )?;
+            let child_ids: Vec<String> = cstmt
+                .query_map([task_id], |row| row.get(0))?
+                .collect::<std::result::Result<_, _>>()?;
+            drop(cstmt);
+
+            let mut active_attempts = Vec::new();
+            let mut astmt = conn.prepare(
+                "SELECT id FROM work_attempts
+                 WHERE task_id = ?1
+                   AND status IN ('preparing', 'running', 'waiting_for_input', 'review')",
+            )?;
+            for tid in std::iter::once(task_id).chain(child_ids.iter().map(String::as_str)) {
+                let rows = astmt
+                    .query_map([tid], |row| row.get::<_, String>(0))?
+                    .collect::<std::result::Result<Vec<_>, _>>()?;
+                active_attempts.extend(rows);
+            }
+            Ok((child_ids, active_attempts))
+        })
+    }
+
     /// Close all non-terminal local descendant subtasks beneath `task_id` and
     /// retire any open attempts/queued turns on `task_id` itself when a user
     /// explicitly overrides completion on the Task (ADR-050). Returns

@@ -1810,7 +1810,17 @@ async fn execute_item_once(runtime: NativeAttemptRuntime, item: QueueItem) -> Re
     let control_task_id = continuation_task_id(&task).map(str::to_owned);
     let github_review_lifecycle =
         !connected && control_task_id.is_some() && github_review_lifecycle_enabled(&task);
-    let _ = board.update_status(&item.task_id, "in_progress", Some(&item.agent_id));
+    let is_default_thread = item.thread_id.as_deref().is_none_or(|tid| {
+        task.default_thread_id
+            .as_deref()
+            .unwrap_or(task.id.as_str())
+            == tid
+    });
+    let _ = board.update_status(
+        &item.task_id,
+        "in_progress",
+        is_default_thread.then_some(item.agent_id.as_str()),
+    );
 
     if let AcpSessionStart::Resume(native_session_id) = &session_start {
         sessions.set_native_session(attempt_id, native_session_id)?;
@@ -2359,6 +2369,12 @@ fn finalize_successful_task_attempt(
     if !waiting_for_user {
         advance_workflow_attempt(db, task_id, attempt_id, "completed", output);
     }
+    if matches!(
+        board.get(task_id)?.status,
+        crate::tasks::board::TaskStatus::Completed | crate::tasks::board::TaskStatus::Cancelled
+    ) {
+        return Ok(Vec::new());
+    }
     let response_active = queue.has_active_response_for_task(task_id)?;
     if !response_active && !waiting_for_user {
         board.defer_reported_subtasks(task_id, "successful_attempt_completed")?;
@@ -2373,17 +2389,18 @@ fn finalize_successful_task_attempt(
         )
         .map_err(Error::from)
     })?;
+    let status_agent = (!multi_thread_task).then_some(agent_id);
     if response_active {
-        board.update_status(task_id, "in_progress", Some(agent_id))?;
+        board.update_status(task_id, "in_progress", status_agent)?;
         Ok(Vec::new())
     } else if waiting_for_user {
-        board.update_status(task_id, "waiting_for_input", Some(agent_id))?;
+        board.update_status(task_id, "waiting_for_input", status_agent)?;
         Ok(Vec::new())
     } else if review_gate == crate::workers::github_review::GithubReviewGate::Waiting {
-        board.update_status(task_id, "in_progress", Some(agent_id))?;
+        board.update_status(task_id, "in_progress", status_agent)?;
         Ok(Vec::new())
     } else if review_gate == crate::workers::github_review::GithubReviewGate::NeedsInput {
-        board.update_status(task_id, "waiting_for_input", Some(agent_id))?;
+        board.update_status(task_id, "waiting_for_input", status_agent)?;
         Ok(Vec::new())
     } else if multi_thread_task {
         // Multi-thread tasks remain open until the user or an attached workflow
@@ -2396,7 +2413,7 @@ fn finalize_successful_task_attempt(
             Ok(())
         })
     } else {
-        board.update_status(task_id, "in_progress", Some(agent_id))?;
+        board.update_status(task_id, "in_progress", status_agent)?;
         Ok(Vec::new())
     }
 }
@@ -2855,12 +2872,18 @@ fn session_start(db: &Arc<Database>, item: &QueueItem, runner: &str) -> Result<A
         };
     }
 
-    if let Some(fork_source_thread_id) = thread
+    let fork_source_thread_id = thread
         .as_ref()
         .and_then(|t| t.fork_source_thread_id.as_deref())
+        .or_else(|| {
+            task.context
+                .as_ref()
+                .and_then(|context| context.get("fork_source_thread_id"))
+                .and_then(Value::as_str)
+        })
         .map(str::trim)
-        .filter(|id| !id.is_empty())
-    {
+        .filter(|id| !id.is_empty());
+    if let Some(fork_source_thread_id) = fork_source_thread_id {
         let source_session =
             sessions.thread_fork_source_session(fork_source_thread_id, &item.agent_id, runner)?;
         return Ok(source_session.map_or(AcpSessionStart::New, AcpSessionStart::Fork));
