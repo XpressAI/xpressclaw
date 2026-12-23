@@ -14,6 +14,7 @@ const OUTCOMES: &str = "
  SELECT reported.* FROM (
  SELECT child.id AS child_id, child.parent_task_id AS parent_id, child.title,
         child.agent_id, COALESCE(a.id, '') AS attempt_id,
+        json_extract(child.context, '$.parent_thread_id') AS parent_thread_id,
         child.status AS task_status, a.status AS response_status,
         CASE WHEN child.status='completed' THEN CASE WHEN a.status='completed' THEN 'completed' END
              WHEN child.status='cancelled' OR a.status='cancelled' THEN 'cancelled'
@@ -32,8 +33,17 @@ const OUTCOMES: &str = "
  ) reported
  WHERE NOT EXISTS (SELECT 1 FROM task_delegation_notifications reviewed
        JOIN tasks parent ON parent.id=reported.parent_id
+       LEFT JOIN task_threads pth
+         ON pth.id = reported.parent_thread_id
+        AND pth.task_id = parent.id
+        AND pth.status != 'cancelled'
        WHERE reviewed.child_task_id=reported.child_id AND reviewed.parent_task_id=reported.parent_id
-         AND reviewed.parent_agent_id=parent.agent_id AND reviewed.child_attempt_id=reported.attempt_id
+         AND reviewed.parent_agent_id=CASE
+             WHEN pth.id IS NULL OR pth.id = COALESCE(parent.default_thread_id, parent.id)
+                 THEN COALESCE(parent.agent_id, pth.agent_id)
+             ELSE COALESCE(pth.agent_id, parent.agent_id)
+         END
+         AND reviewed.child_attempt_id=reported.attempt_id
          AND reviewed.decision IS NOT NULL
          AND (reviewed.child_status=reported.outcome
               OR (reviewed.decision='wait' AND reviewed.child_status='completed'
@@ -237,9 +247,19 @@ pub(crate) fn prompt(db: &Database, task_id: &str, attempt_id: &str) -> Result<O
     db.with_conn(|conn| {
         let mut stmt = conn.prepare(&format!(
             "SELECT m.content, EXISTS(SELECT 1 FROM ({OUTCOMES}) outcome
+                LEFT JOIN task_threads pth
+                  ON pth.id = outcome.parent_thread_id
+                 AND pth.task_id = t.id
+                 AND pth.status != 'cancelled'
                 WHERE outcome.child_id=n.child_task_id AND outcome.parent_id=n.parent_task_id
                   AND outcome.attempt_id=n.child_attempt_id AND outcome.outcome=n.child_status
-                  AND t.agent_id=n.parent_agent_id AND a.session_id=n.parent_agent_id)
+                  AND CASE
+                      WHEN pth.id IS NULL OR pth.id = COALESCE(t.default_thread_id, t.id)
+                          THEN COALESCE(t.agent_id, pth.agent_id)
+                      ELSE COALESCE(pth.agent_id, t.agent_id)
+                  END = n.parent_agent_id
+                  AND a.session_id=n.parent_agent_id
+                  AND COALESCE(a.thread_id, a.task_id)=COALESCE(pth.id, t.default_thread_id, t.id))
              FROM task_delegation_notifications n
              JOIN task_delegation_responses r ON r.notification_id=n.id
              JOIN tasks t ON t.id=n.parent_task_id
@@ -1054,5 +1074,114 @@ mod tests {
             .unwrap()
             .contains("container settings"));
         assert_eq!(count(&db, "task_delegation_notifications"), 2);
+    }
+
+    #[test]
+    fn secondary_thread_delegation_delivers_live_recovery_prompt_and_allows_review() {
+        let db = Arc::new(Database::open_memory().unwrap());
+        for agent in ["planner", "coder", "worker"] {
+            AgentRegistry::new(db.clone())
+                .ensure(agent, "native")
+                .unwrap();
+        }
+        db.conn()
+            .execute_batch(
+                "UPDATE agents SET project_id='planner' WHERE id IN ('coder', 'worker');",
+            )
+            .unwrap();
+        let board = TaskBoard::new(db.clone());
+        let queue = TaskQueue::new(db.clone());
+        let threads = crate::tasks::threads::TaskThreadManager::new(db.clone());
+
+        let parent = board
+            .create(&CreateTask {
+                title: "Multi-agent feature".into(),
+                agent_id: Some("planner".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        let coder_thread = threads
+            .create(
+                &parent.id,
+                &crate::tasks::threads::CreateTaskThread {
+                    title: Some("Coder".into()),
+                    agent_id: Some("coder".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let children = board
+            .create_batch_for_agent_thread(
+                &[crate::tasks::board::BatchTaskInput {
+                    ref_name: None,
+                    title: "Run targeted benchmark".into(),
+                    description: None,
+                    agent_id: Some("worker".into()),
+                    priority: None,
+                    backlog: false,
+                    start_after: None,
+                    depends_on: None,
+                    new_session: false,
+                }],
+                Some(&parent.id),
+                Some(&coder_thread.id),
+                "coder",
+            )
+            .unwrap();
+        let child = &children[0];
+        let child_item = queue.claim("worker").unwrap().unwrap();
+        let child_attempt = child_item.attempt_id.clone().unwrap();
+        SessionManager::new(db.clone())
+            .transition_attempt(
+                &child_attempt,
+                "completed",
+                "Benchmark passed",
+                Some("All 12 benchmarks passed."),
+                None,
+            )
+            .unwrap();
+        queue
+            .complete(child_item.id, "All 12 benchmarks passed.")
+            .unwrap();
+        board.complete_and_roll_up(&child.id, None).unwrap();
+
+        reconcile(&db);
+        // Main's planner should not receive coder's delegated result; coder should.
+        assert!(queue.claim("planner").unwrap().is_none());
+        let coder_item = queue.claim("coder").unwrap().unwrap();
+        assert_eq!(
+            coder_item.thread_id.as_deref(),
+            Some(coder_thread.id.as_str())
+        );
+        let text = prompt(&db, &parent.id, coder_item.attempt_id.as_deref().unwrap())
+            .unwrap()
+            .unwrap();
+        assert!(
+            text.contains("All 12 benchmarks passed."),
+            "expected live delegation report, got: {text}"
+        );
+        assert!(
+            !text.contains("no longer current"),
+            "secondary thread prompt should remain current: {text}"
+        );
+
+        // Coder can accept the delegated result, and OUTCOMES stops reporting it.
+        let revision = board.get(&child.id).unwrap().revision;
+        let (accepted, _) = crate::tasks::delegation_review::review(
+            db.clone(),
+            "coder",
+            &child.id,
+            &crate::tasks::delegation_review::ReviewRequest {
+                parent_task_id: parent.id.clone(),
+                expected_attempt_id: child_attempt,
+                expected_revision: revision,
+                decision: crate::tasks::delegation_review::ReviewDecision::Accept,
+                guidance: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(accepted.status, crate::tasks::board::TaskStatus::Completed);
+        reconcile(&db);
+        assert_eq!(count(&db, "task_delegation_notifications"), 1);
     }
 }
