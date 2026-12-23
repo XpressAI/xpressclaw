@@ -773,7 +773,7 @@ impl TaskQueue {
                    AND COALESCE(execution.thread_id, task.default_thread_id, task.id) = ?2
                    AND execution.status = 'running'
                    AND instance.status = 'running'
-                   AND (thread.status = 'waiting_for_input' OR task.status = 'waiting_for_input')
+                   AND (thread.status = 'waiting_for_input' OR execution.thread_id IS NOT NULL OR task.status = 'waiting_for_input')
                    AND attempt.status = 'completed'
                  ORDER BY execution.started_at ASC, execution.rowid ASC
                  LIMIT 1",

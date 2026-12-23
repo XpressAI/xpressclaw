@@ -1314,7 +1314,14 @@ impl WorkflowEngine {
                     .and_then(|c| c.get("origin"))
                     .and_then(Value::as_str)
                     == Some("workflow");
+                let review_clear = matches!(
+                    crate::workers::github_review::GithubReviewManager::new(self.db.clone())
+                        .gate(&root_task_id),
+                    Ok(crate::workers::github_review::GithubReviewGate::None
+                        | crate::workers::github_review::GithubReviewGate::Satisfied)
+                );
                 if is_workflow_owned
+                    && review_clear
                     && !matches!(task.status, TaskStatus::Completed | TaskStatus::Cancelled)
                 {
                     let _ = board.update_status(&root_task_id, "completed", None);
@@ -2551,6 +2558,60 @@ impl WorkflowEngine {
                 // before the task was durably parked and could not adopt the
                 // execution's ownership marker. Use this later callback's
                 // status/output, never the earlier question.
+            }
+        }
+
+        if !source_task_cancelled
+            && exec.thread_id.is_some()
+            && definition
+                .find_step(&exec.flow_name, &exec.step_id)
+                .is_none_or(|step| step.step_type != "continue")
+        {
+            if let Some(owned_attempt_id) = exec.continuation_attempt_id.as_deref() {
+                if completion_attempt_id == Some(owned_attempt_id) {
+                    if step_status == "completed"
+                        && crate::workers::native::needs_user_input(task_output)
+                    {
+                        return Ok(());
+                    }
+                } else if completion_attempt_id.is_some() {
+                    return Ok(());
+                } else if task_status != "completed" && task_status != "cancelled" {
+                    // Task-wide failure callbacks (e.g. from an unrelated
+                    // sibling thread) must not fail a thread-backed stage
+                    // whose own attempt is parked awaiting user input, or still
+                    // active on a multi-thread task where another thread failed.
+                    let exec_thread_id = exec.thread_id.as_deref().unwrap_or(task_id);
+                    if let Some((status, output)) =
+                        self.terminal_attempt_completion(owned_attempt_id)?
+                    {
+                        if status == "completed"
+                            && crate::workers::native::needs_user_input(&output)
+                        {
+                            return Ok(());
+                        }
+                        return self.on_execution_task_completed(
+                            exec,
+                            task_id,
+                            &status,
+                            &output,
+                            Some(owned_attempt_id),
+                        );
+                    }
+                    let sibling_thread_exists: bool = self.db.with_conn(|conn| {
+                        conn.query_row(
+                            "SELECT EXISTS(
+                                SELECT 1 FROM task_threads
+                                WHERE task_id = ?1 AND id != ?2
+                             )",
+                            rusqlite::params![task_id, exec_thread_id],
+                            |row| row.get(0),
+                        )
+                    })?;
+                    if sibling_thread_exists {
+                        return Ok(());
+                    }
+                }
             }
         }
 
@@ -8020,6 +8081,40 @@ flows:
         assert_eq!(
             after_sibling.continuation_attempt_id.as_deref(),
             Some(replacement_attempt.as_str())
+        );
+
+        // An unrelated sibling thread failure must NOT fail the parked stage,
+        // and answering on the stage's own thread still adopts ownership even
+        // though the sibling message moved the parent task off waiting_for_input.
+        engine
+            .on_task_completed(&guidance_task.id, "failed", "Sibling thread failed")
+            .unwrap();
+        assert_eq!(
+            engine
+                .instances
+                .get_instance(&guidance_inst_id)
+                .unwrap()
+                .status,
+            "running"
+        );
+        let (_, answer_q) = conv
+            .add_user_message_for_thread_with_attachments_and_enqueue(
+                &guidance_task.id,
+                Some(&stage_tid),
+                Some("atlas"),
+                "Use port 8080",
+                &[],
+            )
+            .unwrap();
+        let answer_attempt = answer_q.unwrap().attempt_id.unwrap();
+        assert_eq!(
+            engine
+                .instances
+                .get_step_execution(&orig_exec.id)
+                .unwrap()
+                .continuation_attempt_id
+                .as_deref(),
+            Some(answer_attempt.as_str())
         );
 
         // separate_task: true opts a step out to its own standalone Task
