@@ -111,15 +111,26 @@ impl TaskConversation {
         role: &str,
         content: &str,
     ) -> Result<TaskMessage> {
+        self.add_message_for_thread_with_attempt(task_id, Some(thread_id), None, role, content)
+    }
+
+    pub fn add_message_for_thread_with_attempt(
+        &self,
+        task_id: &str,
+        thread_id: Option<&str>,
+        attempt_id: Option<&str>,
+        role: &str,
+        content: &str,
+    ) -> Result<TaskMessage> {
         self.add_message_with_attachments_and_visualizations(
             task_id,
             role,
             content,
             MessageExtras {
-                thread_id: Some(thread_id),
+                thread_id,
                 image_attachments: &[],
                 published_files: &[],
-                attempt_id: None,
+                attempt_id,
                 visualizations: &[],
             },
         )

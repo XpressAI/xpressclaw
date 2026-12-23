@@ -2144,7 +2144,11 @@ async fn execute_item_once(runtime: NativeAttemptRuntime, item: QueueItem) -> Re
             // Command output is data, so it must not enter the model's
             // user-question or review heuristics.
             advance_workflow_attempt(&db, &item.task_id, attempt_id, "completed", &output);
-            board.update_status(&item.task_id, "completed", Some(&item.agent_id))?;
+            board.update_status(
+                &item.task_id,
+                "completed",
+                is_default_thread.then_some(item.agent_id.as_str()),
+            )?;
             advance_workflow(&db, &item.task_id, "completed", &output);
             sessions.refresh_status(&item.agent_id)?;
             publish_conversation_result(
@@ -2263,7 +2267,11 @@ async fn execute_item_once(runtime: NativeAttemptRuntime, item: QueueItem) -> Re
         } else {
             "pending"
         };
-        board.update_status(&item.task_id, next_status, Some(&item.agent_id))?;
+        board.update_status(
+            &item.task_id,
+            next_status,
+            is_default_thread.then_some(item.agent_id.as_str()),
+        )?;
         sessions.refresh_status(&item.agent_id)?;
         return Ok(TurnOutcome::Finished);
     }
@@ -2452,9 +2460,13 @@ fn fail_item(
         "The worker could not complete this turn.\n\n{}",
         truncate(message, 2_000)
     );
-    if let Err(error) =
-        TaskConversation::new(db.clone()).add_message(&item.task_id, "assistant", &chat_message)
-    {
+    if let Err(error) = TaskConversation::new(db.clone()).add_message_for_thread_with_attempt(
+        &item.task_id,
+        item.thread_id.as_deref(),
+        item.attempt_id.as_deref(),
+        "assistant",
+        &chat_message,
+    ) {
         warn!(%error, task_id = item.task_id, "failed to persist native task failure");
     }
     if let Some(attempt_id) = item.attempt_id.as_deref() {
