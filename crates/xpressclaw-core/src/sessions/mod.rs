@@ -1185,7 +1185,8 @@ impl SessionManager {
             "SELECT id, session_id, task_id, queue_id, kind, runner, status, prompt,
                         native_session_id, container_id, result, error_message,
                         created_at, started_at, completed_at, context_used, context_size,
-                        trigger_message_id, response_queued_at, response_started_at, error_dismissed_at
+                        trigger_message_id, response_queued_at, response_started_at, error_dismissed_at,
+                        thread_id
                  FROM work_attempts
                  WHERE task_id = ?1
                    AND status NOT IN ('completed', 'failed', 'cancelled', 'interrupted')
@@ -1291,7 +1292,8 @@ impl SessionManager {
                 "SELECT id, session_id, task_id, queue_id, kind, runner, status, prompt,
                         native_session_id, container_id, result, error_message,
                         created_at, started_at, completed_at, context_used, context_size,
-                        trigger_message_id, response_queued_at, response_started_at, error_dismissed_at
+                        trigger_message_id, response_queued_at, response_started_at, error_dismissed_at,
+                        thread_id
                  FROM work_attempts WHERE id = ?1",
                 [attempt_id],
                 row_to_attempt,
@@ -1355,16 +1357,43 @@ impl SessionManager {
                 |row| row.get::<_, String>(0),
             )
             .optional()?;
-        let current_task_status: String =
-            transaction.query_row("SELECT status FROM tasks WHERE id = ?1", [task_id], |row| {
-                row.get(0)
-            })?;
+        let (current_task_status, default_thread_id): (String, String) = transaction.query_row(
+            "SELECT status, COALESCE(default_thread_id, id) FROM tasks WHERE id = ?1",
+            [task_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        let owning_thread_id = attempt
+            .thread_id
+            .as_deref()
+            .unwrap_or(default_thread_id.as_str());
         let next_task_status = if matches!(current_task_status.as_str(), "completed" | "cancelled")
             || replacement_attempt_id.is_some()
         {
             current_task_status
         } else {
             restore_task_status.to_string()
+        };
+        let main_replacement_attempt_id = if owning_thread_id == default_thread_id {
+            transaction
+                .query_row(
+                    "SELECT id FROM work_attempts
+                     WHERE task_id = ?1
+                       AND COALESCE(thread_id, task_id) = ?2
+                       AND status IN ('queued', 'preparing', 'running',
+                                      'waiting_for_input', 'review')
+                     ORDER BY rowid DESC LIMIT 1",
+                    rusqlite::params![task_id, default_thread_id],
+                    |row| row.get::<_, String>(0),
+                )
+                .optional()?
+        } else {
+            transaction
+                .query_row(
+                    "SELECT active_attempt_id FROM tasks WHERE id = ?1",
+                    [task_id],
+                    |row| row.get::<_, Option<String>>(0),
+                )?
+                .filter(|active_id| active_id != attempt_id)
         };
         transaction.execute(
             "UPDATE tasks
@@ -1374,8 +1403,33 @@ impl SessionManager {
                      ELSE NULL END,
                  updated_at = CURRENT_TIMESTAMP
              WHERE id = ?3",
-            rusqlite::params![next_task_status, replacement_attempt_id, task_id],
+            rusqlite::params![next_task_status, main_replacement_attempt_id, task_id],
         )?;
+        if matches!(next_task_status.as_str(), "completed" | "cancelled") {
+            let now = chrono::Utc::now()
+                .naive_utc()
+                .format("%Y-%m-%d %H:%M:%S")
+                .to_string();
+            crate::tasks::threads::TaskThreadManager::close_open_threads_in_transaction(
+                transaction,
+                task_id,
+                &next_task_status,
+                &now,
+            )?;
+        } else {
+            let reconciled_attempt_status =
+                if next_task_status == "blocked" && replacement_attempt_id.is_none() {
+                    "failed"
+                } else {
+                    "interrupted"
+                };
+            crate::tasks::threads::TaskThreadManager::sync_thread_status_in_transaction(
+                transaction,
+                owning_thread_id,
+                reconciled_attempt_status,
+                None,
+            )?;
+        }
 
         let session_status = self.derive_status_with_conn(transaction, &attempt.session_id)?;
         transaction.execute(

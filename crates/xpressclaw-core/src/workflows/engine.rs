@@ -3918,6 +3918,11 @@ flows:
             TaskBoard::new(db.clone()).get(&task.id).unwrap().status,
             crate::tasks::board::TaskStatus::Completed
         );
+        let restored_thread = crate::tasks::threads::TaskThreadManager::new(db.clone())
+            .get_for_task(&task.id, task.default_thread_id.as_deref().unwrap())
+            .unwrap();
+        assert_eq!(restored_thread.status, "completed");
+        assert!(restored_thread.active_attempt_id.is_none());
         assert_eq!(
             sessions.get_attempt(&question_attempt_id).unwrap().status,
             "completed"
@@ -4282,6 +4287,11 @@ flows:
             TaskBoard::new(db.clone()).get(&task.id).unwrap().status,
             crate::tasks::board::TaskStatus::Blocked
         );
+        let restored_thread = crate::tasks::threads::TaskThreadManager::new(db.clone())
+            .get_for_task(&task.id, task.default_thread_id.as_deref().unwrap())
+            .unwrap();
+        assert_eq!(restored_thread.status, "blocked");
+        assert!(restored_thread.active_attempt_id.is_none());
         assert_eq!(
             SessionManager::new(db.clone())
                 .get_attempt(&continuation_attempt_id)
