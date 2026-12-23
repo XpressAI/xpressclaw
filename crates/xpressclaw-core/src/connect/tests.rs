@@ -907,6 +907,12 @@ fn cancelled_or_expired_claimed_task_accepts_next_command_after_worker_exit() {
                 .unwrap();
             journal.collect("instance").unwrap();
             assert_eq!(queue.get(claimed.id).unwrap().status, "running");
+            let thread = crate::tasks::threads::TaskThreadManager::new(db.clone())
+                .get(execution.task_id.as_deref().unwrap())
+                .unwrap();
+            let expected_thread_status = if expire { "blocked" } else { "cancelled" };
+            assert_eq!(thread.status, expected_thread_status);
+            assert_eq!(thread.active_attempt_id, None);
             command.id = Uuid::new_v4().to_string();
             assert!(!journal.can_admit("instance", &command).unwrap());
             if phase == "running" {

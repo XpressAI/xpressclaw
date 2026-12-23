@@ -1427,7 +1427,7 @@ impl SessionManager {
                 transaction,
                 owning_thread_id,
                 reconciled_attempt_status,
-                None,
+                Some(attempt_id),
             )?;
         }
 

@@ -555,7 +555,7 @@ impl TaskConversation {
             &tx,
             &resolved_thread_id,
             "completed",
-            None,
+            Some(completion.attempt_id),
         )?;
         tx.execute(
             "UPDATE logical_sessions

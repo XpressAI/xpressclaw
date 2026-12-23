@@ -112,7 +112,7 @@ pub(super) fn retire_stale_in_transaction(
             tx,
             &thread_id,
             "interrupted",
-            None,
+            Some(&attempt),
         )?;
         super::board::refresh_logical_session_status(tx, &agent)?;
         tx.execute(

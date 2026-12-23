@@ -203,7 +203,7 @@ impl ConnectJournal {
                 &tx,
                 thread_id.as_deref().unwrap_or(&task),
                 attempt_next,
-                None,
+                Some(&attempt),
             )?;
             tx.commit()?;
             Ok(Some(attempt))
