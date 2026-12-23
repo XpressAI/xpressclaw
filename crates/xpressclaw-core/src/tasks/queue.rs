@@ -1133,6 +1133,14 @@ impl TaskQueue {
                     })?;
                 (agent_id, default_thread_id.clone())
             };
+            // Automated feedback is not an answer. Keep the review cursor
+            // pending until the user has resumed this particular thread.
+            if transaction.query_row(
+                "SELECT EXISTS(SELECT 1 FROM task_threads WHERE task_id=?1 AND id=?2 AND status='waiting_for_input')",
+                rusqlite::params![task_id, thread_id], |row| row.get::<_, bool>(0),
+            )? {
+                return Ok(None);
+            }
             let is_default_thread = thread_id == default_thread_id;
             transaction.execute(
                 "INSERT INTO task_messages (task_id, thread_id, role, content) VALUES (?1, ?2, 'user', ?3)",

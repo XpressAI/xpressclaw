@@ -1003,8 +1003,9 @@ pub async fn poll_reviews_once(db: &Arc<Database>, config: &Config) -> Result<u3
                         })
                         .unwrap_or(true)
                     && !task_has_dispatch_in_flight(db, &item.task_id)?;
-                if latest.is_some() || reminder_due {
-                    enqueue_review_follow_up(db, &item, latest, snapshot.unresolved_threads)?;
+                if (latest.is_some() || reminder_due)
+                    && enqueue_review_follow_up(db, &item, latest, snapshot.unresolved_threads)?
+                {
                     manager.record_feedback(&item, latest)?;
                     changes += 1;
                 } else {
@@ -1117,7 +1118,7 @@ fn enqueue_review_follow_up(
     item: &TaskPullRequest,
     latest: Option<&ReviewActivity>,
     unresolved_threads: usize,
-) -> Result<()> {
+) -> Result<bool> {
     let activity = latest.map(format_activity).unwrap_or_else(|| {
         format!("GitHub still reports {unresolved_threads} unresolved review thread(s).")
     });
@@ -1128,10 +1129,10 @@ fn enqueue_review_follow_up(
     let Some((agent_id, _)) =
         TaskQueue::new(db.clone()).enqueue_review_follow_up_for_pr(item, &message)?
     else {
-        return Ok(());
+        return Ok(false);
     };
     SessionManager::new(db.clone()).refresh_status(&agent_id)?;
-    Ok(())
+    Ok(true)
 }
 
 fn format_activity(activity: &ReviewActivity) -> String {
@@ -1243,6 +1244,13 @@ fn finalize_if_satisfied(
             |row| row.get(0),
         )?;
         if !item_satisfied || !gate_satisfied {
+            transaction.commit()?;
+            return Ok(None);
+        }
+        // Keep the real review outcome, but don't retire a question, defer its
+        // plan, publish a completion message or advance the workflow.
+        if crate::tasks::threads::TaskThreadManager::has_pending_input(&transaction, &item.task_id, None)? {
+            TaskBoard::refresh_execution_status_on_conn(&transaction, &item.task_id, TaskStatus::InProgress)?;
             transaction.commit()?;
             return Ok(None);
         }
@@ -1822,6 +1830,143 @@ mod tests {
             })
             .unwrap();
         (db, task.id)
+    }
+
+    #[test]
+    fn review_preserves_unanswered_thread_until_the_user_responds() {
+        use crate::tasks::conversation::FinalAssistantAttempt;
+        use crate::tasks::threads::{CreateTaskThread, TaskThreadManager};
+        for outcome in [ReviewOutcome::Approved, ReviewOutcome::Merged] {
+            let (db, task_id) = setup_task(None);
+            let board = TaskBoard::new(db.clone());
+            let threads = TaskThreadManager::new(db.clone());
+            let side = threads
+                .create(
+                    &task_id,
+                    &CreateTaskThread {
+                        agent_id: Some("reviewer-codex".into()),
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+            let manager = GithubReviewManager::new(db.clone());
+            let pr = manager
+                .register(
+                    &task_id,
+                    "project-codex",
+                    "XpressAI/xpressclaw",
+                    "https://github.com/XpressAI/xpressclaw/pull/151",
+                )
+                .unwrap();
+            let queue = TaskQueue::new(db.clone());
+            let chat = TaskConversation::new(db.clone());
+            queue
+                .enqueue_for_thread(&task_id, &side.id, "reviewer-codex")
+                .unwrap();
+            let turn = queue.claim("reviewer-codex").unwrap().unwrap();
+            let question = "NEEDS_USER_INPUT: Which environment?";
+            chat.complete_final_assistant_attempt(FinalAssistantAttempt {
+                task_id: &task_id,
+                queue_id: turn.id,
+                attempt_id: turn.attempt_id.as_deref().unwrap(),
+                completion_summary: question,
+                content: question,
+                visualizations: &[],
+                published_files: &[],
+            })
+            .unwrap()
+            .unwrap();
+            // Poll before the native worker runs its post-commit callbacks.
+            finalize_if_satisfied(&db, &pr, outcome).unwrap();
+            assert_eq!(manager.gate(&task_id).unwrap(), GithubReviewGate::Satisfied);
+            assert_eq!(
+                board.get(&task_id).unwrap().status,
+                TaskStatus::WaitingForInput
+            );
+            assert_eq!(threads.get(&side.id).unwrap().status, "waiting_for_input");
+            assert!(chat.get_messages(&task_id).unwrap().is_empty());
+            assert!(!queue.has_active_response_for_task(&task_id).unwrap());
+
+            chat.add_user_message_for_thread_with_attachments_and_enqueue(
+                &task_id,
+                Some(&side.id),
+                Some("reviewer-codex"),
+                "Staging",
+                &[],
+            )
+            .unwrap();
+            let answer = queue.claim("reviewer-codex").unwrap().unwrap();
+            assert_eq!(answer.thread_id.as_deref(), Some(side.id.as_str()));
+            let attempt = answer.attempt_id.as_deref().unwrap();
+            chat.complete_final_assistant_attempt(FinalAssistantAttempt {
+                task_id: &task_id,
+                queue_id: answer.id,
+                attempt_id: attempt,
+                completion_summary: "Deployed",
+                content: "Deployed",
+                visualizations: &[],
+                published_files: &[],
+            })
+            .unwrap()
+            .unwrap();
+            native::finalize_successful_task_attempt(
+                &db,
+                &task_id,
+                "reviewer-codex",
+                attempt,
+                "Deployed",
+            )
+            .unwrap();
+            assert_eq!(board.get(&task_id).unwrap().status, TaskStatus::Completed);
+        }
+    }
+
+    #[test]
+    fn review_feedback_waits_for_the_owner_but_not_an_unrelated_question() {
+        use crate::tasks::threads::{TaskThreadManager, UpdateTaskThread};
+        let (db, task_id) = setup_task(None);
+        let manager = GithubReviewManager::new(db.clone());
+        let pr = manager
+            .register(
+                &task_id,
+                "project-codex",
+                "XpressAI/xpressclaw",
+                "https://github.com/XpressAI/xpressclaw/pull/151",
+            )
+            .unwrap();
+        let threads = TaskThreadManager::new(db.clone());
+        let side = threads.create(&task_id, &Default::default()).unwrap();
+        let change = |id: &str, status: &str| {
+            threads
+                .update(
+                    &task_id,
+                    id,
+                    &UpdateTaskThread {
+                        status: Some(status.into()),
+                        ..Default::default()
+                    },
+                )
+                .unwrap()
+        };
+        change(&task_id, "waiting_for_input");
+        assert!(!enqueue_review_follow_up(&db, &pr, None, 1).unwrap());
+        assert!(TaskConversation::new(db.clone())
+            .get_messages(&task_id)
+            .unwrap()
+            .is_empty());
+        change(&side.id, "waiting_for_input");
+        change(&task_id, "idle");
+        assert!(enqueue_review_follow_up(&db, &pr, None, 1).unwrap());
+        assert_eq!(threads.get(&side.id).unwrap().status, "waiting_for_input");
+        let board = TaskBoard::new(db.clone());
+        assert_eq!(
+            board.list_attention(Some("project-codex")).unwrap().len(),
+            1
+        );
+        let planning = crate::tasks::planning::TaskPlanner::new(db)
+            .get(&task_id)
+            .unwrap();
+        assert_eq!(planning.planning.lane, "input");
     }
 
     #[test]

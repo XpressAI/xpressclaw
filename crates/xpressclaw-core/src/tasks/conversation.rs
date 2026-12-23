@@ -539,6 +539,23 @@ impl TaskConversation {
         &self,
         completion: FinalAssistantAttempt<'_>,
     ) -> Result<Option<TaskMessage>> {
+        let waiting = crate::workers::native::needs_user_input(completion.content);
+        self.complete_final_attempt(completion, waiting)
+    }
+
+    /// A command result is data even if its output contains a question.
+    pub(crate) fn complete_final_command_attempt(
+        &self,
+        completion: FinalAssistantAttempt<'_>,
+    ) -> Result<Option<TaskMessage>> {
+        self.complete_final_attempt(completion, false)
+    }
+
+    fn complete_final_attempt(
+        &self,
+        completion: FinalAssistantAttempt<'_>,
+        waiting: bool,
+    ) -> Result<Option<TaskMessage>> {
         let conn = self.db.conn();
         let tx =
             rusqlite::Transaction::new_unchecked(&conn, rusqlite::TransactionBehavior::Immediate)?;
@@ -625,6 +642,20 @@ impl TaskConversation {
             "completed",
             Some(completion.attempt_id),
         )?;
+        // Publish the question and its input requirement in one commit. A
+        // queued successor already owns the thread and must keep its status.
+        if waiting {
+            tx.execute(
+                "UPDATE task_threads SET status='waiting_for_input', updated_at=CURRENT_TIMESTAMP
+                 WHERE id=?1 AND task_id=?2 AND status='idle' AND active_attempt_id IS NULL",
+                rusqlite::params![resolved_thread_id, completion.task_id],
+            )?;
+            super::board::TaskBoard::refresh_execution_status_on_conn(
+                &tx,
+                completion.task_id,
+                super::board::TaskStatus::InProgress,
+            )?;
+        }
         tx.execute(
             "UPDATE logical_sessions
              SET status = CASE
@@ -1210,6 +1241,41 @@ mod tests {
         assert_eq!(messages[0].agent_id.as_deref(), Some("atlas"));
         assert_eq!(messages[1].agent_id.as_deref(), Some("atlas"));
         assert!(messages[2].agent_id.is_none());
+    }
+
+    #[test]
+    fn command_output_cannot_answer_a_sibling_or_ask_a_question() {
+        use crate::tasks::threads::{TaskThreadManager, UpdateTaskThread};
+        let db = Arc::new(Database::open_memory().unwrap());
+        let (task_id, queue_id, attempt_id) = running_attempt(&db);
+        let threads = TaskThreadManager::new(db.clone());
+        let side = threads.create(&task_id, &Default::default()).unwrap();
+        threads
+            .update(
+                &task_id,
+                &side.id,
+                &UpdateTaskThread {
+                    status: Some("waiting_for_input".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        TaskConversation::new(db.clone())
+            .complete_final_command_attempt(FinalAssistantAttempt {
+                task_id: &task_id,
+                queue_id,
+                attempt_id: &attempt_id,
+                completion_summary: "Command succeeded",
+                content: "NEEDS_USER_INPUT: test fixture",
+                visualizations: &[],
+                published_files: &[],
+            })
+            .unwrap()
+            .unwrap();
+        let board = TaskBoard::new(db);
+        assert!(!board.complete_command_if_ready(&task_id).unwrap());
+        assert_eq!(threads.get(&task_id).unwrap().status, "idle");
+        assert_eq!(threads.get(&side.id).unwrap().status, "waiting_for_input");
     }
 
     #[test]

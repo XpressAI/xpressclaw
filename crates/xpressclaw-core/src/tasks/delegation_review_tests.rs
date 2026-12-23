@@ -735,6 +735,29 @@ fn wait_is_idempotent_and_a_later_response_from_the_same_parked_attempt_notifies
 }
 
 #[test]
+fn parent_acceptance_preserves_unanswered_thread_on_the_worker_task() {
+    use crate::tasks::threads::{TaskThreadManager, UpdateTaskThread};
+    let (db, board, queue, parent, child) = setup();
+    let attempt = finish_child(&db, &board, &queue, &child, "Worker report");
+    let threads = TaskThreadManager::new(db.clone());
+    let side = threads.create(&child.id, &Default::default()).unwrap();
+    threads
+        .update(
+            &child.id,
+            &side.id,
+            &UpdateTaskThread {
+                status: Some("waiting_for_input".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let accept = request(&board, &parent, &child, &attempt, ReviewDecision::Accept);
+    assert!(review(db.clone(), "manager", &child.id, &accept).is_err());
+    assert_eq!(threads.get(&side.id).unwrap().status, "waiting_for_input");
+    assert!(board.get(&child.id).unwrap().parent_review_required);
+}
+
+#[test]
 fn revisions_continue_same_child_and_require_new_acceptance() {
     let (db, board, queue, parent, child) = setup();
     let old = finish_child(&db, &board, &queue, &child, "Not deployed yet.");

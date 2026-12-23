@@ -129,6 +129,9 @@ pub fn review(
         }
         match request.decision {
             ReviewDecision::Accept => {
+                if crate::tasks::threads::TaskThreadManager::has_pending_input(&tx, child_id, None)? {
+                    return Err(Error::Task("Resolve the worker's unanswered question before accepting this result".into()));
+                }
                 if status != "completed" && !attempt.is_empty() {
                     return Err(Error::Task("Only a finished worker response can be accepted; request revisions or wait for the blocker instead".into()));
                 }

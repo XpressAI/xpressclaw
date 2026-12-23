@@ -2167,7 +2167,7 @@ async fn execute_item_once(runtime: NativeAttemptRuntime, item: QueueItem) -> Re
             return Ok(TurnOutcome::Finished);
         }
         if TaskConversation::new(db.clone())
-            .complete_final_assistant_attempt(FinalAssistantAttempt {
+            .complete_final_command_attempt(FinalAssistantAttempt {
                 task_id: &item.task_id,
                 queue_id: item.id,
                 attempt_id,
@@ -2184,8 +2184,9 @@ async fn execute_item_once(runtime: NativeAttemptRuntime, item: QueueItem) -> Re
             // Command output is data, so it must not enter the model's
             // user-question or review heuristics.
             advance_workflow_attempt(&db, &item.task_id, attempt_id, "completed", &output);
-            board.update_status(&item.task_id, "completed", None)?;
-            advance_workflow(&db, &item.task_id, "completed", &output);
+            if board.complete_command_if_ready(&item.task_id)? {
+                advance_workflow(&db, &item.task_id, "completed", &output);
+            }
             sessions.refresh_status(&item.agent_id)?;
             publish_conversation_result(
                 &db,
@@ -2395,7 +2396,7 @@ fn finish_terminal_dispatch_after_worker_exit(
 /// The callback may synchronously enqueue another fixed prompt, so the active-
 /// response snapshot must be taken afterwards. Source gates advance only from
 /// the ordered completion callback below, after review and subtask gates pass.
-fn finalize_successful_task_attempt(
+pub(super) fn finalize_successful_task_attempt(
     db: &Arc<Database>,
     task_id: &str,
     agent_id: &str,
@@ -2448,19 +2449,6 @@ fn finalize_successful_task_attempt(
             rusqlite::params![task_id, thread_id, default_thread_id],
             |row| row.get(0),
         )?;
-        if waiting_for_user && !has_active {
-            conn.execute(
-                "UPDATE task_threads
-                 SET status = CASE
-                         WHEN status IN ('completed', 'cancelled') THEN status
-                         ELSE 'waiting_for_input'
-                     END,
-                     active_attempt_id = NULL,
-                     updated_at = CURRENT_TIMESTAMP
-                 WHERE id = ?1 AND task_id = ?2",
-                rusqlite::params![thread_id, task_id],
-            )?;
-        }
         Ok::<_, Error>((Some(thread_id), has_active))
     })?;
     let response_active = queue.has_active_response_for_task(task_id)?;
@@ -2479,11 +2467,8 @@ fn finalize_successful_task_attempt(
             [task_id],
             |row| row.get(0),
         )?;
-        let waiting: bool = conn.query_row(
-            "SELECT EXISTS(SELECT 1 FROM task_threads WHERE task_id = ?1 AND status = 'waiting_for_input')",
-            [task_id],
-            |row| row.get(0),
-        )?;
+        let waiting =
+            crate::tasks::threads::TaskThreadManager::has_pending_input(conn, task_id, None)?;
         Ok::<_, Error>((multi, waiting))
     })?;
     if response_active
@@ -7503,7 +7488,7 @@ flows:
                 .get_for_task(&task.id, &coder_thread.id)
                 .unwrap()
                 .status,
-            "idle"
+            "waiting_for_input"
         );
         let completed =
             finalize_successful_task_attempt(&db, &task.id, "coder", &attempt_id, question)
@@ -7689,7 +7674,7 @@ flows:
     }
 
     #[test]
-    fn failed_answer_queued_before_question_parking_releases_continuation() {
+    fn failed_answer_queued_before_worker_callback_releases_continuation() {
         use crate::workflows::instance::InstanceManager;
 
         let (db, task, instance_id) = setup_default_completion_gate_task();
@@ -7727,8 +7712,8 @@ flows:
             .unwrap()
             .unwrap();
 
-        // The answer wins the narrow race before finalization parks the task,
-        // so it cannot adopt the workflow execution's attempt marker.
+        // The question is already durable, so the answer adopts the workflow
+        // even before the questioning worker runs its final callback.
         let answer_message = conversation
             .add_message(&task.id, "user", "Review the Agent Work screen.")
             .unwrap();
@@ -7750,7 +7735,7 @@ flows:
             .unwrap();
         assert_eq!(
             continuation.continuation_attempt_id.as_deref(),
-            Some(question_attempt_id)
+            Some(answer_attempt_id)
         );
 
         assert!(finalize_successful_task_attempt(

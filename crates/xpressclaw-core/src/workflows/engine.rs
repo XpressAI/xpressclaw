@@ -1615,6 +1615,15 @@ impl WorkflowEngine {
         task_status: &str,
         task_output: &str,
     ) -> Result<()> {
+        // A workflow cancellation can emit an idle callback for a shared task.
+        // It must not finish another workflow while a thread awaits input.
+        if task_status == "completed"
+            && self.db.with_conn(|conn| {
+                crate::tasks::threads::TaskThreadManager::has_pending_input(conn, task_id, None)
+            })?
+        {
+            return Ok(());
+        }
         let executions = self.instances.find_running_executions_by_task(task_id)?;
         let mut errors = Vec::new();
         for execution in executions {
@@ -3813,6 +3822,16 @@ flows:
 
     #[test]
     fn cancelling_a_parked_continuation_restores_the_source_task() {
+        check_parked_continuation_cancellation(false);
+    }
+
+    #[test]
+    fn cancelling_a_parked_continuation_preserves_unanswered_thread_on_the_source() {
+        check_parked_continuation_cancellation(true);
+    }
+
+    fn check_parked_continuation_cancellation(with_sibling: bool) {
+        use crate::tasks::threads::{TaskThreadManager, UpdateTaskThread};
         let (db, engine) = setup();
         let workflow_id = create_workflow(
             &db,
@@ -3909,19 +3928,43 @@ flows:
             TaskBoard::new(db.clone()).get(&task.id).unwrap().status,
             crate::tasks::board::TaskStatus::WaitingForInput
         );
+        let threads = TaskThreadManager::new(db.clone());
+        let sibling = with_sibling.then(|| {
+            let branch = threads.create(&task.id, &Default::default()).unwrap();
+            threads
+                .update(
+                    &task.id,
+                    &branch.id,
+                    &UpdateTaskThread {
+                        status: Some("waiting_for_input".into()),
+                        ..Default::default()
+                    },
+                )
+                .unwrap()
+        });
         let cancellation = engine
             .cancel_instance(&instance_id, "Workflow cancelled by user")
             .unwrap();
 
         assert!(cancellation.cancelled_attempts.is_empty());
-        assert_eq!(
-            TaskBoard::new(db.clone()).get(&task.id).unwrap().status,
-            crate::tasks::board::TaskStatus::Completed
-        );
-        let restored_thread = crate::tasks::threads::TaskThreadManager::new(db.clone())
+        let restored_thread = threads
             .get_for_task(&task.id, task.default_thread_id.as_deref().unwrap())
             .unwrap();
-        assert_eq!(restored_thread.status, "completed");
+        let source = TaskBoard::new(db.clone()).get(&task.id).unwrap();
+        if let Some(sibling) = sibling {
+            assert_eq!(
+                source.status,
+                crate::tasks::board::TaskStatus::WaitingForInput
+            );
+            assert_eq!(
+                threads.get(&sibling.id).unwrap().status,
+                "waiting_for_input"
+            );
+            assert_eq!(restored_thread.status, "idle");
+        } else {
+            assert_eq!(source.status, crate::tasks::board::TaskStatus::Completed);
+            assert_eq!(restored_thread.status, "completed");
+        }
         assert!(restored_thread.active_attempt_id.is_none());
         assert_eq!(
             sessions.get_attempt(&question_attempt_id).unwrap().status,

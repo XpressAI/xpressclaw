@@ -124,6 +124,8 @@ fn snapshot_sql() -> String {
 
 const SNAPSHOT: &str = "WITH facts AS (
  SELECT tasks.*,
+   EXISTS(SELECT 1 FROM task_threads th WHERE th.task_id=tasks.id AND th.status='waiting_for_input')
+   OR EXISTS(SELECT 1 FROM work_attempts a WHERE a.task_id=tasks.id AND a.status='waiting_for_input') AS needs_input,
    EXISTS(SELECT 1 FROM task_queue q WHERE q.task_id = tasks.id AND q.status = 'running') AS claimed,
    EXISTS(SELECT 1 FROM work_attempts a WHERE a.task_id = tasks.id AND a.status IN ('preparing','running')) AS live,
    EXISTS(SELECT 1 FROM task_queue q WHERE q.task_id = tasks.id AND q.status = 'queued') AS queued,
@@ -140,7 +142,7 @@ const SNAPSHOT: &str = "WITH facts AS (
  SELECT facts.*,
  CASE
    WHEN status IN ('completed','cancelled') THEN 'done'
-   WHEN status = 'waiting_for_input' OR EXISTS(SELECT 1 FROM work_attempts a WHERE a.task_id = facts.id AND a.status = 'waiting_for_input') THEN 'input'
+   WHEN status = 'waiting_for_input' OR needs_input THEN 'input'
    WHEN live THEN 'working'
    WHEN reviewing THEN 'review'
    WHEN claimed THEN 'working'
@@ -155,7 +157,7 @@ const SNAPSHOT: &str = "WITH facts AS (
    WHEN status IN ('completed','cancelled') THEN 'Finished tasks cannot be planned. Open task details to reopen work.'
    WHEN claimed OR live THEN 'This task has an active turn. Planning cannot interrupt it.'
    WHEN reviewing THEN 'Pull-request review must be handled in task details.'
-   WHEN status IN ('waiting_for_input','blocked') OR EXISTS(SELECT 1 FROM work_attempts a WHERE a.task_id = facts.id AND a.status = 'waiting_for_input') THEN 'Respond or retry in task details before planning another turn.'
+   WHEN status IN ('waiting_for_input','blocked') OR needs_input THEN 'Respond or retry in task details before planning another turn.'
    ELSE NULL
  END AS planning_disabled_reason
  FROM facts

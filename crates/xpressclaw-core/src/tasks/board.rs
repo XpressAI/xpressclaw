@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use super::queue::TaskQueue;
+use super::threads::TaskThreadManager;
 use crate::db::Database;
 use crate::error::{Error, Result};
 use crate::projects::ensure_project_accepts_work;
@@ -187,6 +188,13 @@ struct TaskListFilter<'a> {
     agent_id: Option<&'a str>,
     excluded_statuses: &'a [&'a str],
     search: Option<&'a str>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CompletionSource {
+    Automatic,
+    User,
+    Ancestor,
 }
 
 /// Kanban task board with CRUD operations and status transitions.
@@ -785,7 +793,7 @@ impl TaskBoard {
             .with_conn(|conn| Self::refresh_execution_status_on_conn(conn, task_id, fallback))
     }
 
-    pub(super) fn refresh_execution_status_on_conn(
+    pub(crate) fn refresh_execution_status_on_conn(
         conn: &rusqlite::Connection,
         task_id: &str,
         fallback: TaskStatus,
@@ -1294,6 +1302,8 @@ impl TaskBoard {
                  JOIN tasks parent ON parent.id = plan.parent_task_id
                  WHERE plan.provenance = 'native_plan'
                    AND parent.status = 'in_progress'
+                   AND NOT EXISTS (SELECT 1 FROM task_threads th
+                                   WHERE th.task_id=parent.id AND th.status='waiting_for_input')
                    AND NOT EXISTS (
                        SELECT 1 FROM work_attempts active
                        WHERE active.task_id = parent.id
@@ -1338,6 +1348,14 @@ impl TaskBoard {
     /// Derive what the UI should say from actual attempts, queue entries,
     /// review gates, and durable blocking descendants.
     pub fn activity_status(&self, task: &Task) -> Result<String> {
+        // Other threads may still be working when a completed turn needs input.
+        if matches!(task.status, TaskStatus::Pending | TaskStatus::InProgress)
+            && self
+                .db
+                .with_conn(|conn| TaskThreadManager::has_pending_input(conn, &task.id, None))?
+        {
+            return Ok("waiting_for_input".into());
+        }
         if matches!(task.status, TaskStatus::Pending | TaskStatus::InProgress)
             && (task.backlog || super::planning::is_scheduled(task.start_after.as_deref()))
         {
@@ -1448,12 +1466,24 @@ impl TaskBoard {
     where
         F: FnMut(&Task) -> Result<()>,
     {
-        self.complete_and_roll_up_inner(task_id, false, agent_id, on_completed)
+        // Completion never changes assignment. Retain the argument for callers
+        // that refresh their Agent's session after completion.
+        let _ = agent_id;
+        self.complete_and_roll_up_inner(task_id, CompletionSource::Automatic, on_completed)
+    }
+
+    /// A user's decision applies to the selected task only. Ancestors must
+    /// still pass automatic completion checks, including unanswered questions.
+    pub fn complete_manually_with<F>(&self, task_id: &str, on_completed: F) -> Result<Vec<Task>>
+    where
+        F: FnMut(&Task) -> Result<()>,
+    {
+        self.complete_and_roll_up_inner(task_id, CompletionSource::User, on_completed)
     }
 
     /// Roll up automatic completion starting from the parent of an already-
     /// completed child task. Every visited task (including `first_ancestor_id`)
-    /// is evaluated with `is_ancestor = true` so multi-thread parents remain
+    /// follows the ancestor rules so multi-thread parents remain
     /// open until explicitly completed.
     pub fn complete_ancestors_with<F>(
         &self,
@@ -1463,14 +1493,13 @@ impl TaskBoard {
     where
         F: FnMut(&Task) -> Result<()>,
     {
-        self.complete_and_roll_up_inner(first_ancestor_id, true, None, on_completed)
+        self.complete_and_roll_up_inner(first_ancestor_id, CompletionSource::Ancestor, on_completed)
     }
 
     fn complete_and_roll_up_inner<F>(
         &self,
         start_id: &str,
-        start_is_ancestor: bool,
-        agent_id: Option<&str>,
+        mut source: CompletionSource,
         mut on_completed: F,
     ) -> Result<Vec<Task>>
     where
@@ -1480,8 +1509,7 @@ impl TaskBoard {
         let mut current_id = Some(start_id.to_string());
 
         while let Some(id) = current_id {
-            let is_ancestor = start_is_ancestor || id != start_id;
-            let Some(task) = self.complete_if_ready(&id, is_ancestor)? else {
+            let Some(task) = self.complete_if_ready(&id, source)? else {
                 break;
             };
             let parent_task_id = task.parent_task_id.clone();
@@ -1492,18 +1520,22 @@ impl TaskBoard {
                 break;
             }
             current_id = parent_task_id;
+            source = CompletionSource::Ancestor;
         }
-
-        // Completion does not change assignment. Keep this argument for API
-        // compatibility with callers that refresh the first task's session.
-        let _ = agent_id;
-
         Ok(completed)
+    }
+
+    /// A command step owns only its task. The workflow advances that step
+    /// from its saved command result once the task is ready to close.
+    pub(crate) fn complete_command_if_ready(&self, task_id: &str) -> Result<bool> {
+        Ok(self
+            .complete_if_ready(task_id, CompletionSource::Automatic)?
+            .is_some())
     }
 
     /// Complete one task only while every precondition and the nonterminal
     /// status still hold in the same transaction.
-    fn complete_if_ready(&self, task_id: &str, is_ancestor: bool) -> Result<Option<Task>> {
+    fn complete_if_ready(&self, task_id: &str, source: CompletionSource) -> Result<Option<Task>> {
         let now = Utc::now()
             .naive_utc()
             .format("%Y-%m-%d %H:%M:%S")
@@ -1519,7 +1551,18 @@ impl TaskBoard {
                 transaction.commit()?;
                 return Ok(None);
             }
-            if is_ancestor {
+            if source != CompletionSource::User
+                && TaskThreadManager::has_pending_input(&transaction, task_id, None)?
+            {
+                Self::refresh_execution_status_on_conn(
+                    &transaction,
+                    task_id,
+                    TaskStatus::InProgress,
+                )?;
+                transaction.commit()?;
+                return Ok(None);
+            }
+            if source == CompletionSource::Ancestor {
                 let multi_thread: bool = transaction.query_row(
                     "SELECT COUNT(*) > 1 FROM task_threads WHERE task_id = ?1",
                     [task_id],
@@ -1874,6 +1917,7 @@ impl TaskBoard {
                    OR (status IN ('pending','in_progress') AND (
                      EXISTS(SELECT 1 FROM tasks child WHERE child.parent_task_id=tasks.id
                        AND child.blocks_parent=1 AND child.status IN ('blocked','waiting_for_input','cancelled'))
+                     OR EXISTS(SELECT 1 FROM task_threads WHERE task_id=tasks.id AND status='waiting_for_input')
                      OR EXISTS(SELECT 1 FROM work_attempts WHERE task_id=tasks.id AND status='waiting_for_input'))))
                  ORDER BY updated_at DESC, created_at DESC, id DESC",
             )?;
@@ -4213,6 +4257,52 @@ mod tests {
             .unwrap()
             .is_empty());
         assert_eq!(board.get(&task.id).unwrap().status, TaskStatus::Cancelled);
+    }
+
+    #[test]
+    fn child_roll_up_preserves_unanswered_thread_on_a_single_thread_parent() {
+        let (db, board) = setup();
+        let parent = board
+            .create(&CreateTask {
+                title: "Waiting parent".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        let child = board
+            .create(&CreateTask {
+                title: "Only child".into(),
+                parent_task_id: Some(parent.id.clone()),
+                ..Default::default()
+            })
+            .unwrap();
+        TaskThreadManager::new(db)
+            .update(
+                &parent.id,
+                &parent.id,
+                &super::super::threads::UpdateTaskThread {
+                    status: Some("waiting_for_input".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let completed = board.complete_and_roll_up(&child.id, None).unwrap();
+        assert_eq!(completed.len(), 1);
+        assert_eq!(
+            board.get(&parent.id).unwrap().status,
+            TaskStatus::WaitingForInput
+        );
+        assert!(board
+            .complete_ancestors_with(&parent.id, |_| Ok(()))
+            .unwrap()
+            .is_empty());
+        assert_eq!(
+            board
+                .complete_manually_with(&parent.id, |_| Ok(()))
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(board.get(&parent.id).unwrap().status, TaskStatus::Completed);
     }
 
     #[test]

@@ -1395,6 +1395,14 @@ impl SessionManager {
             || replacement_attempt_id.is_some()
         {
             current_task_status
+        } else if crate::tasks::threads::TaskThreadManager::has_pending_input(
+            transaction,
+            task_id,
+            Some(owning_thread_id),
+        )? {
+            // Cancelling the continuation may discard its own question but
+            // cannot restore a terminal source status over a sibling's question.
+            "waiting_for_input".to_string()
         } else {
             restore_task_status.to_string()
         };

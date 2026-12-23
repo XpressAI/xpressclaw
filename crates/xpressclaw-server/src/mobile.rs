@@ -2727,7 +2727,7 @@ async fn cmd_task_status(state: &AppState, payload: &Value) -> Result<Value, Str
         let conversation = TaskConversation::new(state.db.clone());
         let workflows = WorkflowEngine::new(state.db.clone());
         board
-            .complete_and_roll_up_with(task_id, None, |completed| {
+            .complete_manually_with(task_id, |completed| {
                 let output = conversation
                     .get_messages(&completed.id)
                     .unwrap_or_default()

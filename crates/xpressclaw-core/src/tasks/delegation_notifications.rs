@@ -20,6 +20,7 @@ const OUTCOMES: &str = "
              WHEN child.status='cancelled' OR a.status='cancelled' THEN 'cancelled'
              WHEN child.status='blocked' OR a.status IN ('failed','interrupted') THEN 'blocked'
              WHEN child.status='waiting_for_input' OR a.status='waiting_for_input'
+                  OR EXISTS(SELECT 1 FROM task_threads input WHERE input.task_id=child.id AND input.status='waiting_for_input')
              THEN 'waiting_for_input'
              WHEN a.status='completed' OR child.status='completed' THEN 'completed' END AS outcome,
         CASE WHEN a.status IN ('failed','interrupted') THEN substr(a.error_message,1,1500) ELSE substr(a.result,1,1500) END AS error_message
@@ -143,6 +144,9 @@ pub(super) fn reconcile_in_transaction(tx: &Transaction<'_>) -> Result<()> {
          JOIN agents owner ON owner.id = COALESCE(pth.agent_id, parent.agent_id)
           AND owner.project_id = parent.project_id
          WHERE outcome.outcome IS NOT NULL
+           AND NOT EXISTS (SELECT 1 FROM task_threads input
+               WHERE input.id=COALESCE(pth.id,parent.default_thread_id,parent.id)
+                 AND input.task_id=parent.id AND input.status='waiting_for_input')
            AND parent.status NOT IN ('completed','cancelled') AND parent.hidden=0
            AND parent.provenance!='native_plan'
            AND NOT EXISTS (SELECT 1 FROM projects p WHERE p.id=parent.project_id
@@ -952,6 +956,38 @@ mod tests {
         reconcile(&db);
         assert_eq!(queue.pending_count("parent").unwrap(), 1);
         assert_eq!(queue.get(work.id).unwrap().status, "queued");
+    }
+
+    #[test]
+    fn child_notifications_cannot_answer_a_parked_parent_question() {
+        use crate::tasks::threads::{TaskThreadManager, UpdateTaskThread};
+        let (db, board, queue, parent, child) = setup();
+        let threads = TaskThreadManager::new(db.clone());
+        threads
+            .update(
+                &parent.id,
+                &parent.id,
+                &UpdateTaskThread {
+                    status: Some("waiting_for_input".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        fail(&db, &board, &queue, &child);
+        reconcile(&db);
+        assert_eq!(count(&db, "task_delegation_notifications"), 0);
+        assert_eq!(threads.get(&parent.id).unwrap().status, "waiting_for_input");
+        TaskConversation::new(db.clone())
+            .add_user_message_with_attachments_and_enqueue(
+                &parent.id,
+                Some("parent"),
+                "Proceed",
+                &[],
+            )
+            .unwrap();
+        reconcile(&db);
+        assert_eq!(count(&db, "task_delegation_notifications"), 1);
+        assert_eq!(queue.pending_count("parent").unwrap(), 1);
     }
 
     #[test]

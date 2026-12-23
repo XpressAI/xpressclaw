@@ -694,6 +694,22 @@ impl TaskThreadManager {
         Ok(updated)
     }
 
+    /// An ACP turn can finish by asking a question. The attempt is terminal
+    /// while its thread still needs input. Check under the same writer lock
+    /// as the action that would close the conversation.
+    pub(crate) fn has_pending_input(
+        conn: &rusqlite::Connection,
+        task_id: &str,
+        except_thread: Option<&str>,
+    ) -> Result<bool> {
+        Ok(conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM task_threads
+             WHERE task_id = ?1 AND status = 'waiting_for_input' AND id IS NOT ?2)",
+            rusqlite::params![task_id, except_thread],
+            |row| row.get(0),
+        )?)
+    }
+
     /// Close all non-terminal threads under `task_id` when a user marks the
     /// parent Task completed or cancelled, ensuring no dangling blocked or
     /// needs-attention threads remain.

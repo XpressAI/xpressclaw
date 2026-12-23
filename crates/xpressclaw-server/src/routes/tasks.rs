@@ -1296,7 +1296,7 @@ async fn update_task_status(
         let conversation = TaskConversation::new(state.db.clone());
         let workflows = WorkflowEngine::new(state.db.clone());
         board
-            .complete_and_roll_up_with(&id, req.agent_id.as_deref(), |completed| {
+            .complete_manually_with(&id, |completed| {
                 let output = conversation
                     .latest_assistant_content(&completed.id)
                     .unwrap_or_default()
