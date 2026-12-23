@@ -607,6 +607,25 @@ impl InstanceManager {
                 rusqlite::TransactionBehavior::Immediate,
             )?;
             ensure_instance_accepts_work(&transaction, instance_id)?;
+            let root_status: String = transaction.query_row(
+                "SELECT status FROM tasks WHERE id = ?1",
+                [root_task_id],
+                |row| row.get(0),
+            )?;
+            if root_status == "cancelled" {
+                transaction.execute(
+                    "UPDATE workflow_instances
+                     SET status = 'cancelled',
+                         completed_at = COALESCE(completed_at, ?1),
+                         error_message = COALESCE(error_message, 'Root task was cancelled')
+                     WHERE id = ?2 AND status IN ('running', 'waiting')",
+                    rusqlite::params![now, instance_id],
+                )?;
+                transaction.commit()?;
+                return Err(Error::Workflow(format!(
+                    "workflow instance '{instance_id}' cannot dispatch stage because root task '{root_task_id}' was cancelled"
+                )));
+            }
             let mut thread = crate::tasks::threads::TaskThreadManager::create_in_transaction(
                 &transaction,
                 root_task_id,

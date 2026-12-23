@@ -317,7 +317,7 @@ impl WorkflowDefinition {
                     parts.push(format!("Execute the {label} stage for this task."));
                 }
                 parts.push(
-                    "Task context: {{task.title}}\n{{task.description}}\n{{task.handoff_summary}}"
+                    "Task context: {{task_title}}\n{{task_description}}\n{{handoff_summary}}"
                         .to_string(),
                 );
                 parts.join("\n\n")
@@ -355,6 +355,38 @@ impl WorkflowDefinition {
             prev_id = Some(step_id);
         }
 
+        let mut inputs = HashMap::new();
+        inputs.insert(
+            "task_title".to_string(),
+            WorkflowInput {
+                input_type: WorkflowInputType::String,
+                description: Some("Task title or work summary".to_string()),
+                required: true,
+                default: None,
+                primary: false,
+            },
+        );
+        inputs.insert(
+            "task_description".to_string(),
+            WorkflowInput {
+                input_type: WorkflowInputType::String,
+                description: Some("Task requirements and context".to_string()),
+                required: false,
+                default: Some(Value::String(String::new())),
+                primary: false,
+            },
+        );
+        inputs.insert(
+            "handoff_summary".to_string(),
+            WorkflowInput {
+                input_type: WorkflowInputType::String,
+                description: Some("Optional handoff summary from prior work".to_string()),
+                required: false,
+                default: Some(Value::String(String::new())),
+                primary: false,
+            },
+        );
+
         let mut flows = HashMap::new();
         flows.insert("main".to_string(), SubWorkflow { color: None, steps });
         Ok(WorkflowDefinition {
@@ -364,7 +396,7 @@ impl WorkflowDefinition {
             task_mode: WorkflowTaskMode::Threads,
             trigger: None,
             schedule: None,
-            inputs: HashMap::new(),
+            inputs,
             variables: HashMap::new(),
             flows,
         })

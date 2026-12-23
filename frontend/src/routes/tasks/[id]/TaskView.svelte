@@ -2413,7 +2413,11 @@
 		const seeded: Record<string, string> = {};
 		let agentIdx = 0;
 		for (const [name, spec] of entries) {
-			if (spec.default !== undefined && spec.default !== null) {
+			if (name === 'task_title' && (spec.type ?? 'string') === 'string' && task) {
+				seeded[name] = task.title;
+			} else if (name === 'task_description' && (spec.type ?? 'string') === 'string' && task) {
+				seeded[name] = task.description?.trim() || '';
+			} else if (spec.default !== undefined && spec.default !== null) {
 				seeded[name] = formatSavedWorkflowDefault(spec.default, spec.type);
 			} else if (spec.type === 'agent') {
 				seeded[name] = defaultStageAgent(agentIdx++);

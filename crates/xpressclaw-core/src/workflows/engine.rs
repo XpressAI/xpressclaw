@@ -2206,6 +2206,35 @@ impl WorkflowEngine {
                 errors.push(format!("{}: {error}", execution.instance_id));
             }
         }
+        if task_status == "cancelled" {
+            let root_var_path = format!("$.{ROOT_TASK_ID_VAR}");
+            let active_instances: Vec<String> = self.db.with_conn(|conn| {
+                let mut stmt = conn.prepare(
+                    "SELECT id FROM workflow_instances
+                     WHERE status IN ('running', 'waiting')
+                       AND (
+                           json_extract(variable_store, ?2) = ?1
+                           OR EXISTS (
+                               SELECT 1 FROM workflow_step_executions e
+                               WHERE e.instance_id = workflow_instances.id
+                                 AND e.task_id = ?1
+                                 AND e.thread_id IS NOT NULL
+                           )
+                       )",
+                )?;
+                let rows = stmt
+                    .query_map(rusqlite::params![task_id, root_var_path], |row| {
+                        row.get::<_, String>(0)
+                    })?
+                    .collect::<std::result::Result<Vec<_>, _>>()?;
+                Ok::<_, Error>(rows)
+            })?;
+            for instance_id in active_instances {
+                if let Err(error) = self.cancel_instance(&instance_id, "Root task was cancelled") {
+                    errors.push(format!("{instance_id}: {error}"));
+                }
+            }
+        }
         if errors.is_empty() {
             Ok(())
         } else {
