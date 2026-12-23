@@ -1320,8 +1320,10 @@ impl WorkflowEngine {
                     Ok(crate::workers::github_review::GithubReviewGate::None
                         | crate::workers::github_review::GithubReviewGate::Satisfied)
                 );
+                let subtasks_clear = board.subtasks_complete(&root_task_id).unwrap_or(false);
                 if is_workflow_owned
                     && review_clear
+                    && subtasks_clear
                     && !matches!(task.status, TaskStatus::Completed | TaskStatus::Cancelled)
                 {
                     let _ = board.update_status(&root_task_id, "completed", None);
@@ -2374,12 +2376,17 @@ impl WorkflowEngine {
             "cancelled" => "failed",
             _ => "failed",
         };
-        let attached_root_cancelled = task_status == "cancelled"
-            && var_store.get(ATTACHED_TASK_VAR).and_then(Value::as_bool) == Some(true)
-            && var_store.get(ROOT_TASK_ID_VAR).and_then(Value::as_str) == Some(task_id);
+        let workflow_root_cancelled = task_status == "cancelled"
+            && (var_store.get(ROOT_TASK_ID_VAR).and_then(Value::as_str) == Some(task_id)
+                || (exec.thread_id.is_some()
+                    && self
+                        .instances
+                        .find_root_task_id(&exec.instance_id)?
+                        .as_deref()
+                        == Some(task_id)));
         let source_task_cancelled = (task_status == "cancelled"
             && instance.source_task_id.as_deref() == Some(task_id))
-            || attached_root_cancelled;
+            || workflow_root_cancelled;
         let persisted_step_status = if source_task_cancelled {
             "cancelled"
         } else {
@@ -2637,7 +2644,7 @@ impl WorkflowEngine {
         }
 
         if source_task_cancelled {
-            if attached_root_cancelled {
+            if workflow_root_cancelled {
                 let _ = TaskBoard::new(self.db.clone()).set_stage(task_id, None);
             }
             return self.cancel_source_task_instance(&instance, task_output);
