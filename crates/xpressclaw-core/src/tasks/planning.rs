@@ -395,16 +395,18 @@ impl TaskPlanner {
                 PlanningAction::Assign { agent_id } => {
                     if agent_id.is_empty() { return Err(Error::Task("Choose an assigned agent".into())); }
                     ensure_task_agent_project(&tx, id, agent_id)?;
+                    let default_thread_id =
+                        crate::tasks::threads::TaskThreadManager::ensure_default_thread_in_transaction(&tx, id)?;
                     tx.execute("INSERT OR IGNORE INTO logical_sessions (id, agent_id) VALUES (?1, ?1)", [agent_id])?;
-                    tx.execute("UPDATE session_events SET session_id = ?1 WHERE attempt_id IN (SELECT attempt_id FROM task_queue WHERE task_id = ?2 AND status = 'queued')", params![agent_id, id])?;
-                    tx.execute("UPDATE attempt_artifacts SET session_id = ?1 WHERE attempt_id IN (SELECT attempt_id FROM task_queue WHERE task_id = ?2 AND status = 'queued')", params![agent_id, id])?;
-                    tx.execute("UPDATE work_attempts SET session_id = ?1 WHERE task_id = ?2 AND status = 'queued'", params![agent_id, id])?;
-                    tx.execute("UPDATE task_queue SET agent_id = ?1 WHERE task_id = ?2 AND status = 'queued'", params![agent_id, id])?;
+                    tx.execute("UPDATE session_events SET session_id = ?1 WHERE attempt_id IN (SELECT attempt_id FROM task_queue WHERE task_id = ?2 AND COALESCE(thread_id, task_id) = ?3 AND status = 'queued')", params![agent_id, id, default_thread_id])?;
+                    tx.execute("UPDATE attempt_artifacts SET session_id = ?1 WHERE attempt_id IN (SELECT attempt_id FROM task_queue WHERE task_id = ?2 AND COALESCE(thread_id, task_id) = ?3 AND status = 'queued')", params![agent_id, id, default_thread_id])?;
+                    tx.execute("UPDATE work_attempts SET session_id = ?1 WHERE task_id = ?2 AND COALESCE(thread_id, task_id) = ?3 AND status = 'queued'", params![agent_id, id, default_thread_id])?;
+                    tx.execute("UPDATE task_queue SET agent_id = ?1 WHERE task_id = ?2 AND COALESCE(thread_id, task_id) = ?3 AND status = 'queued'", params![agent_id, id, default_thread_id])?;
                     tx.execute("UPDATE tasks SET agent_id = ?1, session_id = ?1 WHERE id = ?2", params![agent_id, id])?;
                     tx.execute(
                         "UPDATE task_threads SET agent_id = ?1, updated_at = CURRENT_TIMESTAMP
-                         WHERE id = (SELECT COALESCE(default_thread_id, id) FROM tasks WHERE id = ?2)",
-                        params![agent_id, id],
+                         WHERE id = ?2",
+                        params![agent_id, default_thread_id],
                     )?;
                     if let Some(previous) = current.task.agent_id.as_deref() { refresh_logical_session_status(&tx, previous)?; }
                     refresh_logical_session_status(&tx, agent_id)?;

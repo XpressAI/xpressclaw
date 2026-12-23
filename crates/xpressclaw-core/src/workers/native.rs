@@ -2676,13 +2676,15 @@ fn prepend_unresumed_interrupted_prompt(
     {
         return Ok(());
     }
+    let resolved_thread_id = item.thread_id.as_deref().unwrap_or(item.task_id.as_str());
     let previous_prompt: Option<String> = db.with_conn(|conn| {
         conn.query_row(
             "SELECT prompt FROM work_attempts
-             WHERE task_id = ?1 AND id != ?2 AND status = 'interrupted'
+             WHERE task_id = ?1 AND COALESCE(thread_id, task_id) = ?2
+               AND id != ?3 AND status = 'interrupted'
                AND native_session_id IS NULL AND prompt != ''
              ORDER BY COALESCE(completed_at, created_at) DESC, rowid DESC LIMIT 1",
-            rusqlite::params![item.task_id, attempt_id],
+            rusqlite::params![item.task_id, resolved_thread_id, attempt_id],
             |row| row.get(0),
         )
         .optional()
