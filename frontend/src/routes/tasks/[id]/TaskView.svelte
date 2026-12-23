@@ -2536,28 +2536,29 @@
 					</div>
 				{/if}
 
-				{#if current.agent_id && (taskDirectories || workspaceGit || workspaceGitError)}
+				{#if activeAgentId && (taskDirectories || workspaceGit || workspaceGitError)}
+					{@const changedFilesAgentId = activeAgentId}
 					<div class="space-y-2" data-task-changed-files>
 						<div class="flex items-center justify-between gap-2">
 							<h3 class="text-xs font-medium uppercase tracking-wide text-muted-foreground">Changed files</h3>
-							{#if !taskDirectories}<a href={workspaceFileUrl(current.agent_id)} class="text-[11px] text-muted-foreground hover:text-foreground">Open files</a>{/if}
+							{#if !taskDirectories}<a href={workspaceFileUrl(changedFilesAgentId)} class="text-[11px] text-muted-foreground hover:text-foreground">Open files</a>{/if}
 						</div>
 						{#if workspaceGitError}
 							<p class="text-xs text-muted-foreground" role="status">Could not refresh changed files. {workspaceGitError}
-								<button class="underline" onclick={() => current.agent_id && refreshWorkspaceGit(current.agent_id, true)}>Retry</button>
+								<button class="underline" onclick={() => refreshWorkspaceGit(changedFilesAgentId, true)}>Retry</button>
 							</p>
 						{/if}
 						{#if taskDirectories}
 							{#each taskDirectories as directory (directory.id)}
 								<div class="space-y-1">
-									<a class="block truncate text-xs font-medium underline" title={directory.path} href={directoryUrl(current.agent_id, directory)}>{directory.path}</a>
+									<a class="block truncate text-xs font-medium underline" title={directory.path} href={directoryUrl(changedFilesAgentId, directory)}>{directory.path}</a>
 									{#if directory.notice}<p class="text-xs text-muted-foreground" role="status">{directory.notice}</p>{/if}
 									{#if directory.files.length === 0 && !directory.notice}<p class="text-xs text-muted-foreground">No changes recorded</p>{/if}
 									{#snippet entry(file: TaskDirectoryFile)}
 										{#if file.status === 'D' && !file.has_version}
 											<span class="block truncate px-1.5 text-xs text-muted-foreground" title={file.path}>D {file.path}</span>
 										{:else}
-											<a href={directoryUrl(current.agent_id ?? '', directory, file)} onclick={openChangedFile} title={file.path}
+											<a href={directoryUrl(changedFilesAgentId, directory, file)} onclick={openChangedFile} title={file.path}
 												class="flex items-center gap-2 rounded px-1.5 py-1 text-xs hover:bg-accent">
 												<span class="font-mono text-[10px] text-amber-500">{file.status}</span><span class="truncate">{file.path}</span>
 											</a>
@@ -2575,7 +2576,7 @@
 							<div class="space-y-0.5">
 								{#each workspaceGit.files.slice(0, 12) as change (change.path)}
 									<a
-										href={workspaceFileUrl(current.agent_id, change.path)}
+										href={workspaceFileUrl(changedFilesAgentId, change.path)}
 										onclick={openChangedFile}
 										title={change.path}
 										class="flex items-center gap-2 rounded px-1.5 py-1 text-xs text-muted-foreground hover:bg-accent hover:text-foreground"
@@ -2585,7 +2586,7 @@
 									</a>
 								{/each}
 								{#if workspaceGit.files.length > 12}
-									<a href={workspaceFileUrl(current.agent_id)} class="block px-1.5 pt-1 text-[11px] text-muted-foreground hover:text-foreground">
+									<a href={workspaceFileUrl(changedFilesAgentId)} class="block px-1.5 pt-1 text-[11px] text-muted-foreground hover:text-foreground">
 										+{workspaceGit.files.length - 12} more
 									</a>
 								{/if}
