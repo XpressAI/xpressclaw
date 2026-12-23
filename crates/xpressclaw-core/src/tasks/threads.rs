@@ -573,6 +573,39 @@ impl TaskThreadManager {
                         "cannot mark thread as '{status}' while work is active; stop or wait for the active turn first"
                     )));
                 }
+                if status == "completed" {
+                    let has_active_pull_request: bool = tx.query_row(
+                        "SELECT EXISTS(
+                            SELECT 1 FROM task_pull_requests
+                            WHERE task_id = ?1
+                              AND COALESCE(thread_id, task_id) = ?2
+                              AND status IN ('waiting', 'attention')
+                         )",
+                        rusqlite::params![task_id, resolved_id],
+                        |row| row.get(0),
+                    )?;
+                    if has_active_pull_request {
+                        return Err(Error::Task(
+                            "cannot mark thread as 'completed' while pull-request review monitoring is active"
+                                .into(),
+                        ));
+                    }
+                } else if status == "cancelled" {
+                    // Retire any pull-request review monitor owned by this
+                    // thread atomically so cancelling a secondary thread never
+                    // transfers its PR feedback onto Main.
+                    tx.execute(
+                        "UPDATE task_pull_requests
+                         SET status = 'cancelled',
+                             next_poll_at = NULL,
+                             last_checked_at = ?1,
+                             last_error = NULL
+                         WHERE task_id = ?2
+                           AND COALESCE(thread_id, task_id) = ?3
+                           AND status IN ('waiting', 'attention')",
+                        rusqlite::params![Utc::now().to_rfc3339(), task_id, resolved_id],
+                    )?;
+                }
             }
             tx.execute(
                 "UPDATE task_threads

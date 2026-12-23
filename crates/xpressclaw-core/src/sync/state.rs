@@ -1384,27 +1384,51 @@ fn import_tasks(connection: &Connection, snapshot: &PortableSnapshot) -> Result<
             ],
         )?;
         // Ensure a default thread exists even when importing a legacy snapshot
-        // that predates Task Threads.
+        // that predates Task Threads, and refresh its assignment/status when
+        // the legacy snapshot carries no explicit thread rows.
         let default_status = if task.status == "pending" {
             "idle"
         } else {
             task.status.as_str()
         };
-        connection.execute(
-            "INSERT OR IGNORE INTO task_threads
-                (id, task_id, title, kind, agent_id, status, sort_order,
-                 created_at, updated_at, completed_at)
-             VALUES (?1, ?2, 'Main', 'main', ?3, ?4, 0, ?5, ?6, ?7)",
-            params![
-                default_thread_id,
-                task.id,
-                task.agent_id,
-                default_status,
-                task.created_at,
-                task.updated_at,
-                task.completed_at
-            ],
-        )?;
+        if task.threads.is_empty() {
+            connection.execute(
+                "INSERT INTO task_threads
+                    (id, task_id, title, kind, agent_id, status, sort_order,
+                     created_at, updated_at, completed_at)
+                 VALUES (?1, ?2, 'Main', 'main', ?3, ?4, 0, ?5, ?6, ?7)
+                 ON CONFLICT(id) DO UPDATE SET
+                    agent_id = excluded.agent_id,
+                    status = excluded.status,
+                    updated_at = excluded.updated_at,
+                    completed_at = excluded.completed_at",
+                params![
+                    default_thread_id,
+                    task.id,
+                    task.agent_id,
+                    default_status,
+                    task.created_at,
+                    task.updated_at,
+                    task.completed_at
+                ],
+            )?;
+        } else {
+            connection.execute(
+                "INSERT OR IGNORE INTO task_threads
+                    (id, task_id, title, kind, agent_id, status, sort_order,
+                     created_at, updated_at, completed_at)
+                 VALUES (?1, ?2, 'Main', 'main', ?3, ?4, 0, ?5, ?6, ?7)",
+                params![
+                    default_thread_id,
+                    task.id,
+                    task.agent_id,
+                    default_status,
+                    task.created_at,
+                    task.updated_at,
+                    task.completed_at
+                ],
+            )?;
+        }
         for thread in &task.threads {
             connection.execute(
                 "INSERT INTO task_threads
