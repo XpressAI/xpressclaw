@@ -1106,6 +1106,62 @@ async fn delete_task(
     Ok(StatusCode::NO_CONTENT)
 }
 
+/// Signal and clean up any live attempts that raced with atomic force-completion.
+/// A running queue row acts as the lease on a retained container, so it is only
+/// finalized after the container has been stopped (or when no container existed);
+/// otherwise the lease is preserved for worker-exit cleanup.
+async fn release_raced_force_complete_attempts(
+    state: &AppState,
+    raced_live_attempts: &[(String, String, Option<i64>, bool)],
+) {
+    let sessions = SessionManager::new(state.db.clone());
+    let mut sessions_to_stop = std::collections::BTreeMap::<String, bool>::new();
+    for (attempt_id, session_id, _, has_container) in raced_live_attempts {
+        state.turn_controls.request_interrupt(
+            attempt_id,
+            xpressclaw_core::workers::acp::AcpInterruptMode::Immediate,
+        );
+        state.elicitations.cancel_attempt(attempt_id);
+        sessions_to_stop
+            .entry(session_id.clone())
+            .and_modify(|flag| *flag |= *has_container)
+            .or_insert(*has_container);
+    }
+    let docker = state.docker().await;
+    let mut stopped_sessions = std::collections::BTreeSet::new();
+    for (session_id, has_container) in sessions_to_stop {
+        let stopped = if !has_container {
+            true
+        } else if let Some(docker) = docker.as_ref() {
+            docker.stop_preserving(&session_id).await.is_ok()
+        } else {
+            false
+        };
+        if stopped {
+            stopped_sessions.insert(session_id);
+        }
+    }
+    for (attempt_id, session_id, queue_id, _) in raced_live_attempts {
+        if stopped_sessions.contains(session_id) {
+            let _ = sessions.clear_container(attempt_id);
+            if let Some(queue_id) = queue_id {
+                let _ = state.db.with_conn(|conn| {
+                    conn.execute(
+                        "UPDATE task_queue
+                         SET status = 'failed', completed_at = CURRENT_TIMESTAMP,
+                             harness_response = 'completed by user'
+                         WHERE id = ?1 AND status = 'running'",
+                        [queue_id],
+                    )
+                });
+            }
+        }
+    }
+    for session_id in stopped_sessions {
+        let _ = sessions.refresh_status(&session_id);
+    }
+}
+
 async fn update_task_status(
     State(state): State<AppState>,
     Path(id): Path<String>,
@@ -1175,52 +1231,7 @@ async fn update_task_status(
                 state.elicitations.cancel_task(&child_id);
             }
             if !raced_live_attempts.is_empty() {
-                let sessions = SessionManager::new(state.db.clone());
-                let mut sessions_to_stop = std::collections::BTreeMap::<String, bool>::new();
-                for (attempt_id, session_id, _, has_container) in &raced_live_attempts {
-                    state.turn_controls.request_interrupt(
-                        attempt_id,
-                        xpressclaw_core::workers::acp::AcpInterruptMode::Immediate,
-                    );
-                    state.elicitations.cancel_attempt(attempt_id);
-                    sessions_to_stop
-                        .entry(session_id.clone())
-                        .and_modify(|flag| *flag |= *has_container)
-                        .or_insert(*has_container);
-                }
-                let docker = state.docker().await;
-                let mut stopped_sessions = std::collections::BTreeSet::new();
-                for (session_id, has_container) in sessions_to_stop {
-                    let stopped = if !has_container {
-                        true
-                    } else if let Some(docker) = docker.as_ref() {
-                        docker.stop_preserving(&session_id).await.is_ok()
-                    } else {
-                        false
-                    };
-                    if stopped {
-                        stopped_sessions.insert(session_id);
-                    }
-                }
-                for (attempt_id, session_id, queue_id, _) in &raced_live_attempts {
-                    if stopped_sessions.contains(session_id) {
-                        let _ = sessions.clear_container(attempt_id);
-                    }
-                    if let Some(queue_id) = queue_id {
-                        let _ = state.db.with_conn(|conn| {
-                            conn.execute(
-                                "UPDATE task_queue
-                                 SET status = 'failed', completed_at = CURRENT_TIMESTAMP,
-                                     harness_response = 'completed by user'
-                                 WHERE id = ?1 AND status = 'running'",
-                                [queue_id],
-                            )
-                        });
-                    }
-                }
-                for session_id in stopped_sessions {
-                    let _ = sessions.refresh_status(&session_id);
-                }
+                release_raced_force_complete_attempts(&state, &raced_live_attempts).await;
             }
             let conversation = TaskConversation::new(state.db.clone());
             let workflows = WorkflowEngine::new(state.db.clone());
@@ -5449,5 +5460,94 @@ flows:
         for thread in TaskThreadManager::new(db).list(&mt_parent.id).unwrap() {
             assert_ne!(thread.status, "completed");
         }
+    }
+
+    #[tokio::test]
+    async fn raced_force_complete_retains_dispatch_lease_when_container_stop_fails() {
+        let db = Arc::new(Database::open_memory().unwrap());
+        db.with_conn(|conn| {
+            conn.execute_batch(
+                "INSERT INTO agents (id, name, backend, config) VALUES
+                    ('atlas', 'Atlas', 'native', '{}'),
+                    ('coder', 'Coder', 'native', '{}');",
+            )
+        })
+        .unwrap();
+        let config = Arc::new(Config::load_default().unwrap());
+        let state = AppState::new(
+            config,
+            db.clone(),
+            None,
+            std::path::PathBuf::from("test.yaml"),
+            true,
+        );
+        let board = TaskBoard::new(db.clone());
+        let queue = TaskQueue::new(db.clone());
+        let sessions = SessionManager::new(db.clone());
+
+        let container_task = board
+            .create(&CreateTask {
+                title: "Container-backed raced work".into(),
+                agent_id: Some("atlas".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        let host_task = board
+            .create(&CreateTask {
+                title: "Containerless raced work".into(),
+                agent_id: Some("coder".into()),
+                ..Default::default()
+            })
+            .unwrap();
+
+        let _ = queue.enqueue(&container_task.id, "atlas").unwrap();
+        let _ = queue.enqueue(&host_task.id, "coder").unwrap();
+        let claimed_container = queue.claim("atlas").unwrap().unwrap();
+        let claimed_host = queue.claim("coder").unwrap().unwrap();
+        let container_attempt_id = claimed_container.attempt_id.clone().unwrap();
+        let host_attempt_id = claimed_host.attempt_id.clone().unwrap();
+        sessions
+            .set_container(&container_attempt_id, "live-container-123")
+            .unwrap();
+
+        let (_, _, raced_container) = board
+            .force_complete_in_transaction(&container_task.id)
+            .unwrap();
+        let (_, _, raced_host) = board.force_complete_in_transaction(&host_task.id).unwrap();
+        let mut combined = raced_container;
+        combined.extend(raced_host);
+
+        // In unit tests `state.docker()` is None, simulating a failed stop for
+        // the container-backed attempt while the containerless attempt can
+        // safely finalize its running dispatch lease immediately.
+        release_raced_force_complete_attempts(&state, &combined).await;
+
+        assert_eq!(queue.get(claimed_container.id).unwrap().status, "running");
+        assert_eq!(
+            sessions
+                .get_attempt(&container_attempt_id)
+                .unwrap()
+                .container_id
+                .as_deref(),
+            Some("live-container-123")
+        );
+        // Because the dispatch lease is retained, another queued task for the
+        // same agent cannot enter the still-running container.
+        let follow_up = board
+            .create(&CreateTask {
+                title: "Follow-up task".into(),
+                agent_id: Some("atlas".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        let _ = queue.enqueue(&follow_up.id, "atlas").unwrap();
+        assert!(queue.claim("atlas").unwrap().is_none());
+
+        assert_eq!(queue.get(claimed_host.id).unwrap().status, "failed");
+        assert!(sessions
+            .get_attempt(&host_attempt_id)
+            .unwrap()
+            .container_id
+            .is_none());
     }
 }
