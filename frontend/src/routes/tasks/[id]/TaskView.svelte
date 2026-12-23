@@ -1310,19 +1310,40 @@
 		);
 	}
 
+	let lastObservedRoute: string | undefined = undefined;
+
 	function requestedThreadFromRoute(id: string): string | null {
-		if (route) {
+		if (route !== undefined) {
 			const queryIndex = route.indexOf('?');
 			if (queryIndex !== -1) {
 				const param = new URLSearchParams(route.slice(queryIndex + 1)).get('thread')?.trim();
 				if (param) return param;
 			}
+			return null;
 		}
 		if (typeof window !== 'undefined' && window.location.pathname === `/tasks/${id}`) {
 			return new URLSearchParams(window.location.search).get('thread')?.trim() || null;
 		}
 		return null;
 	}
+
+	$effect(() => {
+		const currentRoute = route;
+		const currentTask = task;
+		if (currentRoute === undefined || !currentTask || initialLoad) return;
+		if (currentRoute === lastObservedRoute) return;
+		lastObservedRoute = currentRoute;
+		const defaultId = currentTask.default_thread_id ?? currentTask.id;
+		const requested = requestedThreadFromRoute(currentTask.id);
+		const targetThreadId = requested ?? defaultId;
+		const currentActive = activeThreadId ?? defaultId;
+		if (targetThreadId === currentActive) return;
+		if (threads.some((thread) => thread.id === targetThreadId)) {
+			void selectThread(targetThreadId);
+		} else {
+			void load(requested);
+		}
+	});
 
 	onMount(() => {
 		try { detailsCollapsed = localStorage.getItem(detailsPreferenceKey) === 'true'; } catch { /* Use the default when storage is unavailable. */ }
@@ -1484,10 +1505,10 @@
 	}
 
 	async function selectThread(threadId: string) {
-		if (!task || switchingThread) return;
+		if (!task) return;
 		const target = threads.find((thread) => thread.id === threadId);
 		if (!target) return;
-		if (activeThreadId === threadId && messages.length > 0) return;
+		if (activeThreadId === threadId && (messages.length > 0 || switchingThread)) return;
 		const prevScope = loadedDraftScope ?? messageDraftScope();
 		saveComposerDraft(prevScope, messageInput);
 		activeThreadId = threadId;
@@ -1524,11 +1545,16 @@
 		}
 	}
 
-	async function load() {
+	async function load(preferredThreadId?: string | null) {
 		try {
 			const id = taskId;
-			const requestedThreadFromUrl = requestedThreadFromRoute(id);
-			const desiredThreadId = activeThreadId ?? requestedThreadFromUrl;
+			lastObservedRoute = route;
+			const requestedThreadFromUrl = preferredThreadId !== undefined
+				? preferredThreadId
+				: requestedThreadFromRoute(id);
+			const desiredThreadId = preferredThreadId !== undefined
+				? preferredThreadId
+				: (activeThreadId ?? requestedThreadFromUrl);
 			const switchVersion = ++threadSwitchVersion;
 			const [loadedTask, loadedAgents, subResult] = await Promise.all([
 				tasks.get(id),
