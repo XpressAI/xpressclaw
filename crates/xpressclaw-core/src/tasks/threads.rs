@@ -381,7 +381,20 @@ impl TaskThreadManager {
 
         if let Some(agent_id) = agent_id.as_deref() {
             let _ = &task_project_id;
-            super::board::ensure_task_agent_project(tx, task_id, agent_id)?;
+            if kind != THREAD_KIND_WORKFLOW_STEP {
+                super::board::ensure_task_agent_project(tx, task_id, agent_id)?;
+            } else {
+                let exists: bool = tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM agents WHERE id = ?1)",
+                    [agent_id],
+                    |row| row.get(0),
+                )?;
+                if !exists {
+                    return Err(Error::AgentNotFound {
+                        name: agent_id.to_string(),
+                    });
+                }
+            }
         }
 
         if let Some(source_id) = req

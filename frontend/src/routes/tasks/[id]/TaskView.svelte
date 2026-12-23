@@ -4,16 +4,16 @@
 	import DictationButton from '$lib/components/DictationButton.svelte';
 	import ReadAloud from '$lib/components/ReadAloud.svelte';
 	import { onMount, onDestroy } from 'svelte';
-	import { Check, GitFork, PanelRightClose, PanelRightOpen, Play, Plus, Settings, Square, X } from '@lucide/svelte';
+	import { Check, GitFork, Layers, PanelRightClose, PanelRightOpen, Play, Plus, Settings, Square, Trash2, X } from '@lucide/svelte';
 	import ContextMenu from '$lib/components/ContextMenu.svelte';
 	import TaskPlanningActions from '$lib/components/planning/TaskActions.svelte';
 	import { dateLabel, planningViewport } from '$lib/taskPlanning';
 	import { MIN_DETAILS_WIDTH } from '$lib/workspaceLayout';
 	import { goto } from '$app/navigation';
-	import { tasks, agents, sessions, workspaces, ApiError } from '$lib/api';
+	import { tasks, agents, sessions, workspaces, workflows as workflowsApi, ApiError } from '$lib/api';
 	import { isTransientRefreshError, subscribeLiveUpdates, subscribeLiveUpdatesVisibility, usePaneActive, useReportPaneRetainState, type UiDomain } from '$lib/liveUpdates';
 	import { selectChoices, isModelOption, isReasoningOption, isAdditionalModelOption, reconcileConfig, duplicatesReasoningMode } from '$lib/acpConfig';
-	import type { TaskControlSnapshot, AcpCommand, AcpConfigOption, AcpModeState, DelegatedWork, QueueWait, Task, TaskThread, TaskMessage, Agent, WorkAttempt, SessionEvent, ImageAttachmentUpload, GitChange, TaskDirectory, TaskDirectoryFile, WorkspaceGitStatus, MessageVisualization } from '$lib/api';
+	import type { TaskControlSnapshot, AcpCommand, AcpConfigOption, AcpModeState, DelegatedWork, QueueWait, Task, TaskThread, TaskMessage, Agent, WorkAttempt, SessionEvent, ImageAttachmentUpload, GitChange, TaskDirectory, TaskDirectoryFile, WorkspaceGitStatus, MessageVisualization, Workflow } from '$lib/api';
 	import { timeAgo, openExternal } from '$lib/utils';
 	import { serverTimestampMs } from '$lib/serverTime';
 	import { renderContent } from '$lib/formatMessage';
@@ -73,6 +73,18 @@
 	let newThreadPrompt = $state('');
 	let newThreadSaving = $state(false);
 	let newThreadError = $state('');
+	let pipelineDialog = $state<HTMLDialogElement>();
+	let pipelineDialogOpen = $state(false);
+	let pipelineMode = $state<'stages' | 'workflow'>('stages');
+	let pipelineName = $state('');
+	let pipelineStages = $state<Array<{ label: string; agent_id: string; prompt: string }>>([]);
+	let pipelineSaveWorkflow = $state(false);
+	let pipelineHandoff = $state(true);
+	let pipelineWorkflowId = $state('');
+	let availableWorkflows = $state<Workflow[]>([]);
+	let workflowsLoading = $state(false);
+	let pipelineSaving = $state(false);
+	let pipelineError = $state('');
 	let statusUpdating = $state(false);
 	let actionError = $state('');
 	let forceCompleteOffer = $state<string | null>(null);
@@ -1186,6 +1198,11 @@
 		if (newThreadDialogOpen && newThreadDialog && !newThreadDialog.open) {
 			newThreadDialog.showModal();
 			newThreadPromptEl?.focus();
+		}
+	});
+	$effect(() => {
+		if (pipelineDialogOpen && pipelineDialog && !pipelineDialog.open) {
+			pipelineDialog.showModal();
 		}
 	});
 	$effect(() => {
@@ -2331,6 +2348,120 @@
 		}
 	}
 
+	function defaultStageAgent(index: number): string {
+		if (agentList.length === 0) return activeAgentId ?? '';
+		return agentList[index % agentList.length]?.id ?? activeAgentId ?? '';
+	}
+
+	function applyPipelinePreset(preset: 'full' | 'build_review') {
+		if (preset === 'full') {
+			pipelineName = 'Plan → Implement → QA → Review';
+			pipelineStages = [
+				{ label: 'Planner', agent_id: defaultStageAgent(0), prompt: 'Create a concrete implementation plan with acceptance criteria.' },
+				{ label: 'Implementer', agent_id: defaultStageAgent(1), prompt: 'Implement the plan cleanly and run relevant checks.' },
+				{ label: 'QA', agent_id: defaultStageAgent(2), prompt: 'Verify edge cases, run tests, and report any regressions.' },
+				{ label: 'Reviewer', agent_id: defaultStageAgent(3), prompt: 'Review the changes for correctness, clarity, and maintainability.' },
+			];
+		} else {
+			pipelineName = 'Implement → Review';
+			pipelineStages = [
+				{ label: 'Implementer', agent_id: defaultStageAgent(0), prompt: 'Implement the requested changes and validate them.' },
+				{ label: 'Reviewer', agent_id: defaultStageAgent(1), prompt: 'Perform a thorough code review of the implementation.' },
+			];
+		}
+	}
+
+	async function openPipelineDialog() {
+		if (!task || platformManaged) return;
+		pipelineError = '';
+		pipelineMode = 'stages';
+		pipelineSaveWorkflow = false;
+		pipelineHandoff = true;
+		if (pipelineStages.length === 0) {
+			applyPipelinePreset('full');
+		}
+		pipelineDialogOpen = true;
+		workflowsLoading = true;
+		try {
+			const all = await workflowsApi.list();
+			const projectId = task.project_id ?? null;
+			availableWorkflows = all.filter((wf) => !wf.project_id || wf.project_id === projectId);
+			if (!pipelineWorkflowId && availableWorkflows.length > 0) {
+				pipelineWorkflowId = availableWorkflows[0].id;
+			}
+		} catch {
+			availableWorkflows = [];
+		} finally {
+			workflowsLoading = false;
+		}
+	}
+
+	function addPipelineStage() {
+		pipelineStages = [
+			...pipelineStages,
+			{ label: `Stage ${pipelineStages.length + 1}`, agent_id: defaultStageAgent(pipelineStages.length), prompt: '' },
+		];
+	}
+
+	function removePipelineStage(index: number) {
+		pipelineStages = pipelineStages.filter((_, idx) => idx !== index);
+	}
+
+	async function submitPipeline() {
+		if (!task || platformManaged || pipelineSaving) return;
+		pipelineError = '';
+		const handoffThreadId = pipelineHandoff && activeThread ? activeThread.id : undefined;
+		if (pipelineMode === 'workflow') {
+			if (!pipelineWorkflowId) {
+				pipelineError = 'Select a saved workflow to run.';
+				return;
+			}
+		} else {
+			if (pipelineStages.length === 0) {
+				pipelineError = 'Add at least one stage to the pipeline.';
+				return;
+			}
+			for (const stage of pipelineStages) {
+				if (!stage.label.trim() || !stage.agent_id.trim()) {
+					pipelineError = 'Each stage needs both a name and an agent.';
+					return;
+				}
+			}
+		}
+		pipelineSaving = true;
+		try {
+			const result = await tasks.runWorkflow(
+				task.id,
+				pipelineMode === 'workflow'
+					? {
+						workflow_id: pipelineWorkflowId,
+						handoff_thread_id: handoffThreadId,
+					}
+					: {
+						pipeline_name: pipelineName.trim() || undefined,
+						handoff_thread_id: handoffThreadId,
+						stages: pipelineStages.map((s) => ({
+							label: s.label.trim(),
+							agent_id: s.agent_id.trim(),
+							prompt: s.prompt.trim(),
+							new_session: true,
+						})),
+						save_as_workflow: pipelineSaveWorkflow,
+					},
+			);
+			task = result.task;
+			threads = result.threads;
+			pipelineDialog?.close();
+			if (result.first_thread_id) {
+				await selectThread(result.first_thread_id);
+			}
+		} catch (e) {
+			pipelineError = e instanceof Error ? e.message : String(e);
+		} finally {
+			pipelineSaving = false;
+		}
+	}
+
 	function handleForkPromptKeydown(event: KeyboardEvent) {
 		if ((event.metaKey || event.ctrlKey) && event.key === 'Enter') {
 			event.preventDefault();
@@ -2771,6 +2902,12 @@
 								 'bg-muted-foreground'}"></span>
 							<span class="{statusColor(taskActivityStatus)}">{statusLabel(taskActivityStatus)}</span>
 						</span>
+						{#if task.stage}
+							<span data-task-stage class="inline-flex items-center gap-1 rounded-full border border-violet-500/30 bg-violet-500/10 px-2 py-0.5 text-[11px] font-medium text-violet-400">
+								<Layers size={11} aria-hidden="true" />
+								<span>{task.stage}</span>
+							</span>
+						{/if}
 						{#if task.agent_id}
 							<span class="text-muted-foreground">{sessionLabel(task.agent_id)}</span>
 						{/if}
@@ -2828,6 +2965,8 @@
 										: 'bg-muted-foreground/60'}"></span>
 						{#if thread.kind === 'fork'}
 							<GitFork size={11} class="shrink-0 opacity-75" aria-hidden="true" />
+						{:else if thread.kind === 'workflow_step'}
+							<Layers size={11} class="shrink-0 text-violet-400" aria-hidden="true" />
 						{/if}
 						<span class="max-w-44 truncate">{thread.title}</span>
 						{#if thread.agent_id && (threads.length > 1 || thread.agent_id !== task.agent_id)}
@@ -2845,6 +2984,16 @@
 					>
 						<Plus size={12} aria-hidden="true" />
 						<span>New thread</span>
+					</button>
+					<button
+						type="button"
+						data-run-pipeline-button
+						onclick={() => void openPipelineDialog()}
+						title="Run a multi-stage pipeline or saved workflow inside this task"
+						class="inline-flex shrink-0 items-center gap-1 rounded-full border border-dashed border-violet-500/40 px-2.5 py-1 text-xs text-violet-400 transition-colors hover:border-violet-400 hover:bg-violet-500/10"
+					>
+						<Layers size={12} aria-hidden="true" />
+						<span>Run pipeline</span>
 					</button>
 				{/if}
 			</div>
@@ -2954,6 +3103,111 @@
 							{newThreadSaving ? 'Starting…' : 'Start thread'}
 						</button>
 						<button type="button" onclick={() => newThreadDialog?.close()}
+							class="rounded-md border border-border px-3 py-1.5 text-xs font-medium hover:bg-accent">
+							Cancel
+						</button>
+					</div>
+				</fieldset>
+			</form>
+		</dialog>
+	{/if}
+
+	{#if pipelineDialogOpen && task}
+		<dialog bind:this={pipelineDialog} use:planningViewport class="task-sheet" data-run-pipeline-dialog aria-label="Run pipeline" onclose={() => pipelineDialogOpen = false} oncancel={(event) => { if (pipelineSaving) event.preventDefault(); }}>
+			<header class="task-sheet-header">
+				<h2>Run pipeline on this task</h2>
+				<button type="button" class="task-action" aria-label="Close pipeline dialog" title="Close pipeline dialog" disabled={pipelineSaving} onclick={() => pipelineDialog?.close()}><X size={18} aria-hidden="true" /></button>
+			</header>
+			<form class="task-sheet-content" onsubmit={(event) => { event.preventDefault(); void submitPipeline(); }}>
+				<p class="mb-3 text-xs text-muted-foreground">Each stage runs as a dedicated thread inside this task and hands its output to the next stage.</p>
+				{#if pipelineError}<p role="alert" class="mb-3 text-sm text-destructive">{pipelineError}</p>{/if}
+				<fieldset disabled={pipelineSaving} class="min-w-0 space-y-3">
+					<div class="flex gap-2" role="radiogroup" aria-label="Pipeline source">
+						<label class="flex flex-1 cursor-pointer items-center gap-2 rounded-md border px-2.5 py-2 text-xs transition-colors {pipelineMode === 'stages' ? 'border-primary bg-primary/10 text-foreground' : 'border-border text-muted-foreground hover:bg-accent'}">
+							<input type="radio" name="pipeline-mode" value="stages" bind:group={pipelineMode} class="accent-primary" />
+							<span>Stage pipeline</span>
+						</label>
+						<label class="flex flex-1 cursor-pointer items-center gap-2 rounded-md border px-2.5 py-2 text-xs transition-colors {pipelineMode === 'workflow' ? 'border-primary bg-primary/10 text-foreground' : 'border-border text-muted-foreground hover:bg-accent'}">
+							<input type="radio" name="pipeline-mode" value="workflow" bind:group={pipelineMode} class="accent-primary" />
+							<span>Saved workflow</span>
+						</label>
+					</div>
+
+					{#if pipelineMode === 'stages'}
+						<div class="flex flex-wrap items-center gap-1.5">
+							<span class="text-[11px] text-muted-foreground">Presets:</span>
+							<button type="button" onclick={() => applyPipelinePreset('full')} class="rounded-full border border-border px-2 py-0.5 text-[11px] text-muted-foreground hover:bg-accent hover:text-foreground">Plan → Implement → QA → Review</button>
+							<button type="button" onclick={() => applyPipelinePreset('build_review')} class="rounded-full border border-border px-2 py-0.5 text-[11px] text-muted-foreground hover:bg-accent hover:text-foreground">Implement → Review</button>
+						</div>
+						<div>
+							<label class="mb-1 block text-xs text-muted-foreground" for={viewId + '-pipeline-name'}>Pipeline name</label>
+							<input id={viewId + '-pipeline-name'} type="text" bind:value={pipelineName} placeholder="e.g. Plan → Implement → QA → Review"
+								class="w-full rounded-md border border-input bg-background px-3 py-1.5 text-sm focus:outline-none focus:ring-2 focus:ring-ring" />
+						</div>
+						<div class="space-y-2" data-pipeline-stages>
+							{#each pipelineStages as stage, idx}
+								<div class="rounded-lg border border-border/70 bg-secondary/20 p-2.5 space-y-2" data-pipeline-stage-row={idx}>
+									<div class="flex items-center gap-2">
+										<span class="text-[11px] font-mono text-muted-foreground">{idx + 1}.</span>
+										<input type="text" aria-label={`Stage ${idx + 1} label`} bind:value={stage.label} placeholder="Stage name"
+											class="min-w-0 flex-1 rounded border border-input bg-background px-2 py-1 text-xs focus:outline-none focus:ring-1 focus:ring-ring" />
+										<select aria-label={`Stage ${idx + 1} agent`} bind:value={stage.agent_id}
+											class="w-40 rounded border border-input bg-background px-2 py-1 text-xs focus:outline-none focus:ring-1 focus:ring-ring">
+											<option value="">Select agent</option>
+											{#each agentList as agent}
+												<option value={agent.id}>{agent.title || agent.name}</option>
+											{/each}
+										</select>
+										{#if pipelineStages.length > 1}
+											<button type="button" aria-label={`Remove stage ${idx + 1}`} onclick={() => removePipelineStage(idx)} class="rounded p-1 text-muted-foreground hover:bg-accent hover:text-destructive">
+												<Trash2 size={13} aria-hidden="true" />
+											</button>
+										{/if}
+									</div>
+									<input type="text" aria-label={`Stage ${idx + 1} prompt`} bind:value={stage.prompt} placeholder="Instructions for this stage..."
+										class="w-full rounded border border-input bg-background px-2 py-1 text-xs focus:outline-none focus:ring-1 focus:ring-ring" />
+								</div>
+							{/each}
+							<button type="button" onclick={addPipelineStage} class="inline-flex items-center gap-1 rounded-md border border-dashed border-border px-2.5 py-1 text-xs text-muted-foreground hover:bg-accent hover:text-foreground">
+								<Plus size={12} aria-hidden="true" />
+								<span>Add stage</span>
+							</button>
+						</div>
+						<label class="flex cursor-pointer items-center gap-2 text-xs text-muted-foreground">
+							<input type="checkbox" bind:checked={pipelineSaveWorkflow} class="accent-primary" />
+							<span>Save as reusable workflow</span>
+						</label>
+					{:else}
+						<div>
+							<label class="mb-1 block text-xs text-muted-foreground" for={viewId + '-saved-workflow'}>Workflow</label>
+							{#if workflowsLoading}
+								<div class="text-xs text-muted-foreground">Loading workflows…</div>
+							{:else if availableWorkflows.length === 0}
+								<div class="text-xs text-muted-foreground">No saved workflows available for this project. Switch to Stage pipeline to build one inline.</div>
+							{:else}
+								<select id={viewId + '-saved-workflow'} bind:value={pipelineWorkflowId}
+									class="w-full rounded-md border border-input bg-background px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-ring">
+									{#each availableWorkflows as wf}
+										<option value={wf.id}>{wf.name}</option>
+									{/each}
+								</select>
+							{/if}
+						</div>
+					{/if}
+
+					{#if activeThread}
+						<label class="flex cursor-pointer items-center gap-2 text-xs text-muted-foreground">
+							<input type="checkbox" bind:checked={pipelineHandoff} class="accent-primary" />
+							<span>Seed first stage with context from <strong class="font-medium text-foreground">{activeThread.title}</strong></span>
+						</label>
+					{/if}
+
+					<div class="flex gap-2">
+						<button type="submit"
+							class="rounded-md bg-primary px-3 py-1.5 text-xs font-medium text-primary-foreground hover:bg-primary/90">
+							{pipelineSaving ? 'Starting…' : 'Start pipeline'}
+						</button>
+						<button type="button" onclick={() => pipelineDialog?.close()}
 							class="rounded-md border border-border px-3 py-1.5 text-xs font-medium hover:bg-accent">
 							Cancel
 						</button>

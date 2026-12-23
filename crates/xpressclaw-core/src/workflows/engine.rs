@@ -15,14 +15,18 @@ use crate::conversations::{ConversationManager, ConversationMessage, SendMessage
 use crate::db::Database;
 use crate::error::{Error, Result};
 use crate::sessions::{SessionManager, WorkAttempt};
-use crate::tasks::board::{CreateTask, Task, TaskBoard};
+use crate::tasks::board::{CreateTask, Task, TaskBoard, TaskStatus};
 use crate::tasks::conversation::TaskConversation;
 use crate::tasks::queue::TaskQueue;
+use crate::tasks::threads::{
+    CreateTaskThread, TaskThreadManager, UpdateTaskThread, THREAD_KIND_WORKFLOW_STEP,
+};
 
 use super::condition;
 use super::context;
 use super::definition::{
-    parse_wait_duration, Step, WorkflowDefinition, WorkflowInputType, WorkflowTrigger,
+    parse_wait_duration, Step, WorkflowDefinition, WorkflowInputType, WorkflowTaskMode,
+    WorkflowTrigger,
 };
 use super::instance::{
     task_has_active_response, InstanceManager, StepExecution, WorkflowInstance,
@@ -34,6 +38,14 @@ use super::waits::{activity_cursor_from_parts, validate_resource, WaitState};
 /// Maximum number of times a single step can be re-executed within one
 /// workflow instance. Prevents infinite cycles.
 const MAX_CYCLES: i32 = 10;
+
+/// Internal variable_store key recording the shared root Task ID when a
+/// workflow is attached to an existing Task (ADR-050).
+const ROOT_TASK_ID_VAR: &str = "_xpressclaw_root_task_id";
+/// Internal variable_store marker distinguishing an attached pre-existing Task
+/// (which should not be auto-completed/cancelled wholesale by workflow teardown)
+/// from a workflow-created root Task.
+const ATTACHED_TASK_VAR: &str = "_xpressclaw_attached_task";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct LoopState {
@@ -121,6 +133,7 @@ impl WorkflowEngine {
             },
             None,
             None,
+            None,
             |tx, _| {
                 let changed = tx.execute(
                     "UPDATE workflows SET last_triggered_at=?1,trigger_count=trigger_count+1,
@@ -158,6 +171,123 @@ impl WorkflowEngine {
             None,
             None,
         )
+    }
+
+    /// Attach and immediately start a workflow on an existing Task so each
+    /// workflow stage runs as a `workflow_step` Thread inside that Task and
+    /// updates `tasks.stage` (ADR-050). Returns `(instance_id, first_thread_id)`.
+    pub fn start_instance_for_task(
+        &self,
+        workflow_id: &str,
+        task_id: &str,
+        handoff_thread_id: Option<&str>,
+        trigger_data: Value,
+    ) -> Result<(String, Option<String>)> {
+        let board = TaskBoard::new(self.db.clone());
+        let task = board.get(task_id)?;
+        board.ensure_locally_managed(task_id)?;
+        if task.hidden {
+            return Err(Error::Workflow(
+                "cannot run a workflow on a hidden task".into(),
+            ));
+        }
+        let source_thread_id = handoff_thread_id
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .or(task.default_thread_id.as_deref());
+        let handoff_summary = TaskConversation::new(self.db.clone())
+            .latest_assistant_content_for_thread(task_id, source_thread_id)?
+            .or_else(|| task.description.clone())
+            .unwrap_or_default();
+
+        let wf_record = self.manager.get(workflow_id)?;
+        let wf_def = WorkflowDefinition::parse(&wf_record.yaml_content)?;
+        let mut enriched_trigger = match trigger_data {
+            Value::Object(map) => map,
+            _ => serde_json::Map::new(),
+        };
+        let allow_key = |key: &str| wf_def.inputs.is_empty() || wf_def.inputs.contains_key(key);
+        if allow_key("task_id") {
+            enriched_trigger
+                .entry("task_id".to_string())
+                .or_insert_with(|| Value::String(task.id.clone()));
+        }
+        if allow_key("task_title") {
+            enriched_trigger
+                .entry("task_title".to_string())
+                .or_insert_with(|| Value::String(task.title.clone()));
+        }
+        if allow_key("task_description") {
+            enriched_trigger
+                .entry("task_description".to_string())
+                .or_insert_with(|| Value::String(task.description.clone().unwrap_or_default()));
+        }
+        if allow_key("handoff_summary") {
+            enriched_trigger
+                .entry("handoff_summary".to_string())
+                .or_insert_with(|| Value::String(handoff_summary.clone()));
+        }
+        if allow_key("summary") {
+            enriched_trigger
+                .entry("summary".to_string())
+                .or_insert_with(|| {
+                    if !handoff_summary.is_empty() {
+                        Value::String(handoff_summary.clone())
+                    } else {
+                        Value::String(task.title.clone())
+                    }
+                });
+        }
+
+        if matches!(
+            task.status,
+            TaskStatus::Pending | TaskStatus::Completed | TaskStatus::Blocked
+        ) {
+            let _ = board.update_status(&task.id, "in_progress", None);
+        }
+
+        let mut extra_vars = HashMap::new();
+        extra_vars.insert(ROOT_TASK_ID_VAR.to_string(), Value::String(task.id.clone()));
+        extra_vars.insert(ATTACHED_TASK_VAR.to_string(), Value::Bool(true));
+        extra_vars.insert(
+            "task".to_string(),
+            serde_json::json!({
+                "id": task.id,
+                "title": task.title,
+                "description": task.description.clone().unwrap_or_default(),
+                "handoff_summary": handoff_summary,
+            }),
+        );
+
+        let effective_project_id =
+            match (wf_record.project_id.as_deref(), task.project_id.as_deref()) {
+                (Some(wf_proj), Some(task_proj)) if wf_proj != task_proj => {
+                    return Err(Error::Workflow(
+                        "Workflow belongs to a different Project".into(),
+                    ));
+                }
+                (Some(wf_proj), _) => Some(wf_proj.to_string()),
+                (None, _) => None,
+            };
+
+        let (instance_id, ()) = self.start_instance_in_context_inner_with(
+            workflow_id,
+            Value::Object(enriched_trigger),
+            WorkflowContext {
+                project_id: effective_project_id,
+                conversation_id: task.conversation_id.clone(),
+            },
+            None,
+            None,
+            Some(&extra_vars),
+            |_, _| Ok(()),
+        )?;
+        let first_thread_id = self
+            .instances
+            .list_step_executions(&instance_id)?
+            .into_iter()
+            .find_map(|exec| exec.thread_id);
+        Ok((instance_id, first_thread_id))
     }
 
     /// Cancel a workflow run and atomically retire only the exact attempt
@@ -384,6 +514,7 @@ impl WorkflowEngine {
             workflow_context,
             creator_agent_id,
             None,
+            None,
             |transaction, instance_id| {
                 let metadata = serde_json::json!({
                     "workflow_id": workflow_id,
@@ -416,11 +547,13 @@ impl WorkflowEngine {
             workflow_context,
             creator_agent_id,
             source_task,
+            None,
             |_, _| Ok(()),
         )
         .map(|(instance_id, ())| instance_id)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn start_instance_in_context_inner_with<T, F>(
         &self,
         workflow_id: &str,
@@ -428,6 +561,7 @@ impl WorkflowEngine {
         mut workflow_context: WorkflowContext,
         creator_agent_id: Option<&str>,
         source_task: Option<&Task>,
+        extra_initial_variables: Option<&HashMap<String, Value>>,
         after_instance_insert: F,
     ) -> Result<(String, T)>
     where
@@ -534,6 +668,11 @@ impl WorkflowEngine {
         // exposes stable source-task metadata without changing the workflow's
         // portable input schema.
         let mut initial_variables = definition.variables.clone();
+        if let Some(extra) = extra_initial_variables {
+            for (k, v) in extra {
+                initial_variables.insert(k.clone(), v.clone());
+            }
+        }
         if let Some(task) = source_task {
             initial_variables.insert(
                 "source_task".into(),
@@ -674,6 +813,7 @@ impl WorkflowEngine {
             // Past the end of this flow — workflow is done
             info!(instance_id, flow_name, "flow completed, finishing instance");
             self.instances.complete_instance(instance_id)?;
+            self.finalize_workflow_task_stage(instance_id, true);
             return Ok(());
         }
 
@@ -759,7 +899,10 @@ impl WorkflowEngine {
         }
     }
 
-    /// Execute a task step: render prompt, create task, enqueue, wait for completion.
+    /// Execute a task step: render prompt, create either a `workflow_step`
+    /// Thread inside the workflow's shared Task (default ADR-050 mode) or a
+    /// standalone Task (`separate_task: true`, `task_mode: separate_tasks`,
+    /// `command`, or default-workflow runs), enqueue, and wait for completion.
     fn execute_task_step(
         &self,
         instance_id: &str,
@@ -768,6 +911,33 @@ impl WorkflowEngine {
         ctx: &Value,
         ctx_json: &str,
     ) -> Result<StepExecution> {
+        let instance = self.instances.get_instance(instance_id)?;
+        let definition = self.definition_for_instance(&instance)?;
+        let use_threads = definition.task_mode == WorkflowTaskMode::Threads
+            && step.step_type == "step"
+            && !step.separate_task
+            && instance.source_task_id.is_none();
+
+        if use_threads {
+            let var_store = self.load_variable_store(instance_id)?;
+            let existing_root_task = var_store
+                .get(ROOT_TASK_ID_VAR)
+                .and_then(Value::as_str)
+                .map(str::to_string)
+                .or(self.instances.find_root_task_id(instance_id)?);
+
+            if let Some(root_task_id) = existing_root_task {
+                return self.execute_thread_step_on_task(
+                    &instance,
+                    flow_name,
+                    step,
+                    ctx,
+                    ctx_json,
+                    &root_task_id,
+                );
+            }
+        }
+
         let prepared = self.prepare_task_step(instance_id, flow_name, step, ctx)?;
         let execution = self.instances.create_task_execution(
             instance_id,
@@ -777,7 +947,252 @@ impl WorkflowEngine {
             &prepared.task_id,
         )?;
         self.dispatch_task_step(step, &prepared, &execution)?;
+        if use_threads {
+            let label = step.label.as_deref().unwrap_or(&step.id);
+            let _ = TaskBoard::new(self.db.clone()).set_stage(&prepared.task_id, Some(label));
+            let _ = self.db.with_conn(|conn| {
+                conn.execute(
+                    "UPDATE task_threads
+                     SET title = ?1, kind = ?2, agent_id = ?3, updated_at = CURRENT_TIMESTAMP
+                     WHERE id = ?4",
+                    rusqlite::params![
+                        label,
+                        THREAD_KIND_WORKFLOW_STEP,
+                        &prepared.agent_id,
+                        &prepared.task_id
+                    ],
+                )
+            });
+            let active_attempt: Option<String> = self
+                .db
+                .with_conn(|conn| {
+                    conn.query_row(
+                        "SELECT attempt_id FROM task_queue
+                         WHERE task_id = ?1 AND status IN ('queued', 'running')
+                         ORDER BY id DESC LIMIT 1",
+                        [&prepared.task_id],
+                        |row| row.get::<_, Option<String>>(0),
+                    )
+                    .optional()
+                })
+                .ok()
+                .flatten()
+                .flatten();
+            let _ = self.instances.link_execution_thread_and_attempt(
+                &execution.id,
+                &prepared.task_id,
+                active_attempt.as_deref(),
+            );
+            return self.instances.get_step_execution(&execution.id);
+        }
         Ok(execution)
+    }
+
+    fn execute_thread_step_on_task(
+        &self,
+        instance: &WorkflowInstance,
+        flow_name: &str,
+        step: &Step,
+        ctx: &Value,
+        ctx_json: &str,
+        root_task_id: &str,
+    ) -> Result<StepExecution> {
+        let (agent_id, label, full_prompt, rendered_session_config) =
+            self.render_task_step_fields(instance, step, ctx)?;
+        let thread = TaskThreadManager::new(self.db.clone()).create(
+            root_task_id,
+            &CreateTaskThread {
+                title: Some(label.clone()),
+                kind: Some(THREAD_KIND_WORKFLOW_STEP.to_string()),
+                agent_id: Some(agent_id.clone()),
+                fork_source_thread_id: None,
+                workflow_step_execution_id: None,
+                session_config: (!rendered_session_config.is_empty())
+                    .then(|| serde_json::json!(rendered_session_config)),
+                context: Some(serde_json::json!({
+                    "origin": "workflow",
+                    "kind": "workflow",
+                    "source_id": instance.id,
+                    "flow": flow_name,
+                    "step": step.id,
+                    "session_mode": if step.new_session { "new" } else { "continue" },
+                    "session_config": rendered_session_config,
+                    "project_id": instance.project_id,
+                    "conversation_id": instance.conversation_id,
+                })),
+            },
+        )?;
+        let _ = TaskBoard::new(self.db.clone()).set_stage(root_task_id, Some(&label));
+        let _ = SessionManager::new(self.db.clone()).ensure(&agent_id, Some(&agent_id));
+        let (_, queued) = TaskConversation::new(self.db.clone())
+            .add_user_message_for_thread_with_attachments_and_enqueue(
+                root_task_id,
+                Some(&thread.id),
+                Some(&agent_id),
+                &full_prompt,
+                &[],
+            )?;
+        let attempt_id = queued.and_then(|item| item.attempt_id);
+        let execution = self.instances.create_thread_execution(
+            &instance.id,
+            flow_name,
+            &step.id,
+            Some(ctx_json),
+            root_task_id,
+            &thread.id,
+            attempt_id.as_deref(),
+        )?;
+        info!(
+            instance_id = instance.id.as_str(),
+            flow_name,
+            step_id = step.id.as_str(),
+            task_id = root_task_id,
+            thread_id = thread.id.as_str(),
+            "executing workflow stage thread"
+        );
+        Ok(execution)
+    }
+
+    fn render_task_step_fields(
+        &self,
+        workflow_context: &WorkflowInstance,
+        step: &Step,
+        ctx: &Value,
+    ) -> Result<(String, String, String, HashMap<String, Value>)> {
+        let agent_id = self.resolve_step_agent(step, ctx)?;
+        if let Some(project_id) = workflow_context.project_id.as_deref() {
+            let belongs = self.db.with_conn(|conn| {
+                conn.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM agents WHERE id = ?1 AND project_id = ?2)",
+                    rusqlite::params![agent_id, project_id],
+                    |row| row.get::<_, bool>(0),
+                )
+                .unwrap_or(false)
+            });
+            if !belongs {
+                return Err(Error::Workflow(format!(
+                    "workflow step '{}' uses Agent '{}' outside project '{}'",
+                    step.id, agent_id, project_id
+                )));
+            }
+        }
+        let rendered_prompt = match &step.prompt {
+            Some(tmpl) => context::render_template(tmpl, ctx),
+            None => format!("Execute workflow step: {}", step.id),
+        };
+        let rendered_session_config: HashMap<String, Value> = step
+            .session_config
+            .iter()
+            .map(|(key, value)| {
+                let value = value
+                    .as_str()
+                    .map(|value| Value::String(context::render_template(value, ctx)))
+                    .unwrap_or_else(|| value.clone());
+                (key.clone(), value)
+            })
+            .collect();
+        let rendered_prompt = if let Some(tool) = step
+            .mcp_tool
+            .as_deref()
+            .map(str::trim)
+            .filter(|tool| !tool.is_empty())
+        {
+            let server = step
+                .mcp_server
+                .as_deref()
+                .map(str::trim)
+                .filter(|server| !server.is_empty())
+                .map(|server| format!(" from the attached '{server}' server"))
+                .unwrap_or_default();
+            let arguments = step
+                .mcp_arguments
+                .as_ref()
+                .map(|value| render_json_templates(value, ctx))
+                .unwrap_or_else(|| serde_json::json!({}));
+            let arguments =
+                serde_json::to_string_pretty(&arguments).unwrap_or_else(|_| "{}".to_string());
+            format!(
+                "Call the MCP tool '{tool}'{server} with these arguments before completing this step:\n{arguments}\n\n{rendered_prompt}"
+            )
+        } else {
+            rendered_prompt
+        };
+        let rendered_prompt = if step.step_type == "command" {
+            format!(
+                "Run verification command:\n{}",
+                context::render_template(step.command.as_deref().unwrap_or_default(), ctx)
+            )
+        } else if let Some(command) = step
+            .command
+            .as_deref()
+            .map(str::trim)
+            .filter(|command| !command.is_empty())
+        {
+            let command = context::render_template(command, ctx);
+            let command = if command.starts_with('/') {
+                command
+            } else {
+                format!("/{command}")
+            };
+            if !rendered_prompt.trim().is_empty() {
+                format!("{command} {}", rendered_prompt.trim())
+            } else {
+                command
+            }
+        } else {
+            rendered_prompt
+        };
+        let full_prompt = if let Some(ref outputs) = step.outputs {
+            let mut schema_lines = vec![
+                String::new(),
+                "Respond with a JSON object containing these fields:".to_string(),
+            ];
+            for (name, schema) in outputs {
+                let type_str = schema.output_type.as_deref().unwrap_or("string");
+                let desc = schema.description.as_deref().unwrap_or("");
+                schema_lines.push(format!("- \"{name}\" ({type_str}): {desc}"));
+            }
+            format!("{rendered_prompt}\n{}", schema_lines.join("\n"))
+        } else {
+            rendered_prompt
+        };
+        let label = step.label.as_deref().unwrap_or(&step.id).to_string();
+        Ok((agent_id, label, full_prompt, rendered_session_config))
+    }
+
+    fn finalize_workflow_task_stage(&self, instance_id: &str, completed: bool) {
+        let Ok(var_store) = self.load_variable_store(instance_id) else {
+            return;
+        };
+        let attached = var_store
+            .get(ATTACHED_TASK_VAR)
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let root_task_id = var_store
+            .get(ROOT_TASK_ID_VAR)
+            .and_then(Value::as_str)
+            .map(str::to_string)
+            .or_else(|| self.instances.find_root_task_id(instance_id).ok().flatten());
+        let Some(root_task_id) = root_task_id else {
+            return;
+        };
+        let board = TaskBoard::new(self.db.clone());
+        let _ = board.set_stage(&root_task_id, None);
+        if completed && !attached {
+            if let Ok(task) = board.get(&root_task_id) {
+                let is_workflow_owned = task
+                    .context
+                    .as_ref()
+                    .and_then(|c| c.get("origin"))
+                    .and_then(Value::as_str)
+                    == Some("workflow");
+                if is_workflow_owned
+                    && !matches!(task.status, TaskStatus::Completed | TaskStatus::Cancelled)
+                {
+                    let _ = board.update_status(&root_task_id, "completed", None);
+                }
+            }
+        }
     }
 
     /// Append a fixed prompt to the task that triggered this default workflow
@@ -1937,6 +2352,24 @@ impl WorkflowEngine {
 
         self.instances
             .update_step_status(&exec.id, persisted_step_status, Some(task_output))?;
+        if let Some(thread_id) = exec.thread_id.as_deref() {
+            let thread_status = match persisted_step_status {
+                "completed" => "completed",
+                "cancelled" => "cancelled",
+                _ => "blocked",
+            };
+            let _ = TaskThreadManager::new(self.db.clone()).update(
+                task_id,
+                thread_id,
+                &UpdateTaskThread {
+                    title: None,
+                    agent_id: None,
+                    status: Some(thread_status.to_string()),
+                    session_config: None,
+                    context: None,
+                },
+            );
+        }
 
         if source_task_cancelled {
             return self.cancel_source_task_instance(&instance, task_output);
@@ -4987,11 +5420,15 @@ flows:
             .into_iter()
             .find(|execution| execution.step_id == "step2")
             .unwrap();
-        let task = TaskBoard::new(db)
-            .get(second.task_id.as_deref().unwrap())
+        let messages = TaskConversation::new(db)
+            .get_messages_after_for_thread(
+                second.task_id.as_deref().unwrap(),
+                second.thread_id.as_deref(),
+                Some(0),
+            )
             .unwrap();
         assert_eq!(
-            task.description.as_deref(),
+            messages.first().map(|m| m.content.as_str()),
             Some("Do step 2 based on: original output")
         );
     }
@@ -6317,14 +6754,16 @@ flows:
             .iter()
             .find(|execution| execution.step_id == "respond")
             .unwrap();
-        let task = TaskBoard::new(db)
-            .get(response.task_id.as_deref().unwrap())
+        let response_messages = TaskConversation::new(db)
+            .get_messages_after_for_thread(
+                response.task_id.as_deref().unwrap(),
+                response.thread_id.as_deref(),
+                Some(0),
+            )
             .unwrap();
-        assert!(task
-            .description
-            .as_deref()
-            .unwrap()
-            .contains("Add a regression test from reviewer"));
+        assert!(response_messages
+            .iter()
+            .any(|m| m.content.contains("Add a regression test from reviewer")));
     }
 
     #[test]
@@ -6436,20 +6875,38 @@ flows:
             )
             .unwrap();
         let first_review = running_task("review");
-        let first_review_task = TaskBoard::new(db.clone()).get(&first_review).unwrap();
+        let first_review_exec = engine
+            .instances
+            .list_step_executions(&instance_id)
+            .unwrap()
+            .into_iter()
+            .rev()
+            .find(|execution| execution.step_id == "review" && execution.status == "running")
+            .unwrap();
+        let first_review_thread = TaskThreadManager::new(db.clone())
+            .get_for_task(
+                &first_review,
+                first_review_exec.thread_id.as_deref().unwrap(),
+            )
+            .unwrap();
         assert_eq!(
-            first_review_task.agent_id.as_deref(),
+            first_review_thread.agent_id.as_deref(),
             Some("review-context")
         );
         assert_eq!(
-            first_review_task.context.as_ref().unwrap()["session_mode"],
+            first_review_thread.context.as_ref().unwrap()["session_mode"],
             "new"
         );
-        assert!(first_review_task
-            .description
-            .as_deref()
-            .unwrap()
-            .contains("https://github.com/XpressAI/xpressclaw/pull/200"));
+        let review_msgs = TaskConversation::new(db.clone())
+            .get_messages_after_for_thread(
+                &first_review,
+                first_review_exec.thread_id.as_deref(),
+                Some(0),
+            )
+            .unwrap();
+        assert!(review_msgs.iter().any(|m| m
+            .content
+            .contains("https://github.com/XpressAI/xpressclaw/pull/200")));
 
         engine
             .on_task_completed(
@@ -6459,16 +6916,27 @@ flows:
             )
             .unwrap();
         let revise = running_task("revise");
-        let revise_task = TaskBoard::new(db.clone()).get(&revise).unwrap();
+        let revise_exec = engine
+            .instances
+            .list_step_executions(&instance_id)
+            .unwrap()
+            .into_iter()
+            .rev()
+            .find(|execution| execution.step_id == "revise" && execution.status == "running")
+            .unwrap();
+        let revise_thread = TaskThreadManager::new(db.clone())
+            .get_for_task(&revise, revise_exec.thread_id.as_deref().unwrap())
+            .unwrap();
         assert_eq!(
-            revise_task.agent_id.as_deref(),
+            revise_thread.agent_id.as_deref(),
             Some("implementation-context")
         );
-        assert!(revise_task
-            .description
-            .as_deref()
-            .unwrap()
-            .contains("Add coverage"));
+        let revise_msgs = TaskConversation::new(db.clone())
+            .get_messages_after_for_thread(&revise, revise_exec.thread_id.as_deref(), Some(0))
+            .unwrap();
+        assert!(revise_msgs
+            .iter()
+            .any(|m| m.content.contains("Add coverage")));
         let board = TaskBoard::new(db.clone());
         board
             .sync_reported_subtasks(
@@ -6496,7 +6964,17 @@ flows:
             .unwrap();
 
         let repeated_review = running_task("review");
-        assert_ne!(repeated_review, first_review);
+        let review_threads: Vec<_> = engine
+            .instances
+            .list_step_executions(&instance_id)
+            .unwrap()
+            .into_iter()
+            .filter(|execution| execution.step_id == "review")
+            .filter_map(|execution| execution.thread_id)
+            .collect();
+        assert_eq!(review_threads.len(), 2);
+        assert_ne!(review_threads[0], review_threads[1]);
+        assert_eq!(repeated_review, first_review);
         let future_plan = board
             .list_subtasks(&revise)
             .unwrap()
@@ -6980,5 +7458,114 @@ flows:
         assert!(execs
             .iter()
             .any(|e| e.step_id == "other_step" && e.status == "running"));
+    }
+
+    #[test]
+    fn workflow_runs_stages_as_threads_on_existing_task_and_honors_separate_task() {
+        let (db, engine) = setup();
+        let board = TaskBoard::new(db.clone());
+        let conv = TaskConversation::new(db.clone());
+        let task = board
+            .create(&CreateTask {
+                title: "Design and ship caching".into(),
+                description: Some("Brainstormed notes".into()),
+                agent_id: Some("atlas".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        conv.add_message(&task.id, "assistant", "Agreed spec: two-tier LRU with SWR.")
+            .unwrap();
+
+        let def = WorkflowDefinition::from_pipeline_stages(
+            "Plan -> Implement -> Review",
+            None,
+            &[
+                crate::workflows::definition::PipelineStageSpec {
+                    label: "Planner".into(),
+                    agent_id: "atlas".into(),
+                    prompt: "Write implementation plan.".into(),
+                    new_session: true,
+                },
+                crate::workflows::definition::PipelineStageSpec {
+                    label: "Implementer".into(),
+                    agent_id: "dev".into(),
+                    prompt: "Implement the plan.".into(),
+                    new_session: true,
+                },
+            ],
+        )
+        .unwrap();
+        let wf_id = create_workflow(&db, &def.to_yaml().unwrap());
+
+        let (instance_id, first_thread_id) = engine
+            .start_instance_for_task(&wf_id, &task.id, None, Value::Null)
+            .unwrap();
+        let first_tid = first_thread_id.expect("stage 1 creates a workflow_step thread");
+        assert_ne!(first_tid, task.id);
+        assert_eq!(
+            board.get(&task.id).unwrap().stage.as_deref(),
+            Some("Planner")
+        );
+        let planner_msgs = conv
+            .get_messages_after_for_thread(&task.id, Some(&first_tid), Some(0))
+            .unwrap();
+        assert!(planner_msgs
+            .iter()
+            .any(|m| m.content.contains("Agreed spec: two-tier LRU with SWR.")));
+
+        engine
+            .on_task_completed(&task.id, "completed", "Plan ready: 3 steps")
+            .unwrap();
+        assert_eq!(
+            board.get(&task.id).unwrap().stage.as_deref(),
+            Some("Implementer")
+        );
+        let threads = TaskThreadManager::new(db.clone()).list(&task.id).unwrap();
+        assert_eq!(threads.len(), 3); // Main + Planner + Implementer
+        assert_eq!(threads[1].title, "Planner");
+        assert_eq!(threads[1].status, "completed");
+        assert_eq!(threads[2].title, "Implementer");
+        assert_eq!(threads[2].agent_id.as_deref(), Some("dev"));
+
+        engine
+            .on_task_completed(&task.id, "completed", "Implemented cleanly")
+            .unwrap();
+        assert_eq!(
+            engine.instances.get_instance(&instance_id).unwrap().status,
+            "completed"
+        );
+        assert_eq!(board.get(&task.id).unwrap().stage, None);
+
+        // separate_task: true opts a step out to its own standalone Task
+        let separate_wf = create_workflow(
+            &db,
+            r#"
+name: separate-opt-out
+version: 1
+flows:
+  main:
+    steps:
+      - id: s1
+        label: "Stage 1"
+        agent: atlas
+        prompt: "First"
+      - id: s2
+        label: "Standalone"
+        agent: dev
+        separate_task: true
+        prompt: "Second standalone"
+"#,
+        );
+        let sep_inst = engine
+            .start_instance(&separate_wf, serde_json::json!({}))
+            .unwrap();
+        let e1 = engine.instances.list_step_executions(&sep_inst).unwrap();
+        let root_id = e1[0].task_id.clone().unwrap();
+        engine
+            .on_task_completed(&root_id, "completed", "done 1")
+            .unwrap();
+        let e2 = engine.instances.list_step_executions(&sep_inst).unwrap();
+        let standalone_id = e2[1].task_id.clone().unwrap();
+        assert_ne!(standalone_id, root_id);
     }
 }

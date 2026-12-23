@@ -51,6 +51,8 @@ pub struct StepExecution {
     pub step_id: String,
     pub task_id: Option<String>,
     #[serde(default)]
+    pub thread_id: Option<String>,
+    #[serde(default)]
     pub parent_execution_id: Option<String>,
     /// Exact work attempt owned by a same-task continuation. This internal
     /// link prevents workflow cancellation from affecting unrelated user
@@ -573,6 +575,126 @@ impl InstanceManager {
             None,
         )?;
         self.get_step_execution(&id)
+    }
+
+    /// Record a running step execution backed by a `workflow_step` Thread
+    /// inside an existing Task (ADR-050). Links `thread_id`, optional
+    /// `continuation_attempt_id`, and `task_threads.workflow_step_execution_id`
+    /// atomically.
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_thread_execution(
+        &self,
+        instance_id: &str,
+        flow_name: &str,
+        step_id: &str,
+        input_context: Option<&str>,
+        task_id: &str,
+        thread_id: &str,
+        attempt_id: Option<&str>,
+    ) -> Result<StepExecution> {
+        let id = Uuid::new_v4().to_string();
+        let now = Utc::now()
+            .naive_utc()
+            .format("%Y-%m-%d %H:%M:%S")
+            .to_string();
+        self.db.with_conn(|conn| {
+            let transaction = rusqlite::Transaction::new_unchecked(
+                conn,
+                rusqlite::TransactionBehavior::Immediate,
+            )?;
+            ensure_instance_accepts_work(&transaction, instance_id)?;
+            let attempt = transaction.query_row(
+                "SELECT COUNT(*) FROM workflow_step_executions
+                 WHERE instance_id = ?1 AND step_id = ?2",
+                rusqlite::params![instance_id, step_id],
+                |row| row.get::<_, i32>(0),
+            )? + 1;
+            transaction.execute(
+                "INSERT INTO workflow_step_executions
+                 (id, instance_id, flow_name, step_id, task_id, thread_id,
+                  continuation_attempt_id, status, input_context, attempt, started_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'running', ?8, ?9, ?10)",
+                rusqlite::params![
+                    id,
+                    instance_id,
+                    flow_name,
+                    step_id,
+                    task_id,
+                    thread_id,
+                    attempt_id,
+                    input_context,
+                    attempt,
+                    now
+                ],
+            )?;
+            transaction.execute(
+                "UPDATE task_threads
+                 SET workflow_step_execution_id = ?1, updated_at = ?2
+                 WHERE id = ?3",
+                rusqlite::params![id, now, thread_id],
+            )?;
+            transaction.commit()?;
+            Ok::<_, Error>(())
+        })?;
+        self.get_step_execution(&id)
+    }
+
+    /// Link an already-created step execution to its `thread_id` and active
+    /// `attempt_id` (used when step 0 creates the workflow's root Task and
+    /// adopts its default thread).
+    pub fn link_execution_thread_and_attempt(
+        &self,
+        execution_id: &str,
+        thread_id: &str,
+        attempt_id: Option<&str>,
+    ) -> Result<()> {
+        let now = Utc::now()
+            .naive_utc()
+            .format("%Y-%m-%d %H:%M:%S")
+            .to_string();
+        self.db.with_conn(|conn| {
+            let transaction = rusqlite::Transaction::new_unchecked(
+                conn,
+                rusqlite::TransactionBehavior::Immediate,
+            )?;
+            transaction.execute(
+                "UPDATE workflow_step_executions
+                 SET thread_id = ?1,
+                     continuation_attempt_id = COALESCE(?2, continuation_attempt_id)
+                 WHERE id = ?3",
+                rusqlite::params![thread_id, attempt_id, execution_id],
+            )?;
+            transaction.execute(
+                "UPDATE task_threads
+                 SET workflow_step_execution_id = ?1, updated_at = ?2
+                 WHERE id = ?3",
+                rusqlite::params![execution_id, now, thread_id],
+            )?;
+            transaction.commit()?;
+            Ok::<_, Error>(())
+        })
+    }
+
+    /// Return the first thread-mode workflow-step task ID created for
+    /// `instance_id` (excluding the synthetic `__source_task__` gate and
+    /// parallel branch tasks).
+    pub fn find_root_task_id(&self, instance_id: &str) -> Result<Option<String>> {
+        self.db.with_conn(|conn| {
+            conn.query_row(
+                "SELECT task_id FROM workflow_step_executions
+                 WHERE instance_id = ?1
+                   AND task_id IS NOT NULL
+                   AND step_id != ?2
+                   AND parent_execution_id IS NULL
+                   AND thread_id IS NOT NULL
+                 ORDER BY rowid ASC
+                 LIMIT 1",
+                rusqlite::params![instance_id, SOURCE_TASK_STEP_ID],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()
+            .map_err(Error::from)
+        })
     }
 
     /// Insert a running task-backed execution inside a caller-owned
@@ -1456,6 +1578,7 @@ fn row_to_step_execution(row: &rusqlite::Row) -> StepExecution {
         flow_name: row.get("flow_name").unwrap_or_default(),
         step_id: row.get("step_id").unwrap_or_default(),
         task_id: row.get("task_id").unwrap_or_default(),
+        thread_id: row.get("thread_id").unwrap_or_default(),
         parent_execution_id: row.get("parent_execution_id").unwrap_or_default(),
         continuation_attempt_id: row.get("continuation_attempt_id").unwrap_or_default(),
         continuation_prompt_message_id: row
