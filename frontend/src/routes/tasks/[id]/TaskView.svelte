@@ -294,7 +294,7 @@
 	let hasEarlierActivity = $state(false);
 	let loadingEarlierActivity = $state(false);
 	let userLoadedEarlierActivity = false;
-	let initialLoad = true;
+	let initialLoad = $state(true);
 	let followLatest = $state(true);
 	let showJumpToLatest = $state(false);
 	let lastTranscriptScrollTop = 0;
@@ -2676,7 +2676,7 @@
 		{#if error}
 			<div role="alert" class="flex items-start gap-3 rounded-lg border border-destructive/50 bg-destructive/10 p-3 text-sm text-destructive">
 				<span class="min-w-0 flex-1 whitespace-pre-wrap">{error}</span>
-				{#if !task}
+				{#if !task || initialLoad}
 					<button
 						type="button"
 						onclick={retryTaskLoad}
