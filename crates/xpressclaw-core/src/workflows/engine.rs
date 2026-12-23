@@ -244,13 +244,6 @@ impl WorkflowEngine {
                 });
         }
 
-        if matches!(
-            task.status,
-            TaskStatus::Pending | TaskStatus::Completed | TaskStatus::Blocked
-        ) {
-            let _ = board.update_status(&task.id, "in_progress", None);
-        }
-
         let mut extra_vars = HashMap::new();
         extra_vars.insert(ROOT_TASK_ID_VAR.to_string(), Value::String(task.id.clone()));
         extra_vars.insert(ATTACHED_TASK_VAR.to_string(), Value::Bool(true));
@@ -287,6 +280,12 @@ impl WorkflowEngine {
             Some(&extra_vars),
             |_, _| Ok(()),
         )?;
+        if matches!(
+            task.status,
+            TaskStatus::Pending | TaskStatus::Completed | TaskStatus::Blocked
+        ) {
+            let _ = board.update_status(&task.id, "in_progress", None);
+        }
         let first_thread_id = self
             .instances
             .list_step_executions(&instance_id)?
@@ -2236,6 +2235,45 @@ impl WorkflowEngine {
             .into_iter()
             .filter(|execution| execution.continuation_attempt_id.as_deref() == Some(attempt_id))
         {
+            // When user guidance interrupts a running thread-backed stage, a
+            // replacement attempt is already queued on that same thread.
+            // Transfer ownership to the replacement turn instead of failing
+            // the pipeline.
+            if attempt_status == "interrupted" {
+                if let Some(thread_id) = execution.thread_id.as_deref() {
+                    let replacement: Option<String> = self.db.with_conn(|conn| {
+                        let tx = rusqlite::Transaction::new_unchecked(
+                            conn,
+                            rusqlite::TransactionBehavior::Immediate,
+                        )?;
+                        let next_attempt: Option<String> = tx
+                            .query_row(
+                                "SELECT id FROM work_attempts
+                                 WHERE task_id = ?1
+                                   AND COALESCE(thread_id, task_id) = ?2
+                                   AND id != ?3
+                                   AND status IN ('queued', 'preparing', 'running', 'waiting_for_input')
+                                 ORDER BY rowid DESC LIMIT 1",
+                                rusqlite::params![task_id, thread_id, attempt_id],
+                                |row| row.get(0),
+                            )
+                            .optional()?;
+                        if let Some(ref next_id) = next_attempt {
+                            tx.execute(
+                                "UPDATE workflow_step_executions
+                                 SET continuation_attempt_id = ?1
+                                 WHERE id = ?2 AND continuation_attempt_id = ?3 AND status = 'running'",
+                                rusqlite::params![next_id, &execution.id, attempt_id],
+                            )?;
+                        }
+                        tx.commit()?;
+                        Ok::<_, Error>(next_attempt)
+                    })?;
+                    if replacement.is_some() {
+                        continue;
+                    }
+                }
+            }
             if let Err(error) = self.on_execution_task_completed(
                 &execution,
                 task_id,
@@ -7845,6 +7883,144 @@ flows:
         assert_eq!(err_execs.len(), 1);
         assert_eq!(err_execs[0].status, "cancelled");
         assert_eq!(board.get(&cancel_target.id).unwrap().stage, None);
+
+        // Failing workflow validation on a completed task must not reopen it.
+        let completed_task = board
+            .create(&CreateTask {
+                title: "Already completed".into(),
+                agent_id: Some("atlas".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        board
+            .update_status(&completed_task.id, "completed", None)
+            .unwrap();
+        let continue_wf = create_workflow(
+            &db,
+            r#"
+name: continue-only-wf
+version: 1
+flows:
+  main:
+    steps:
+      - id: followup
+        type: continue
+        prompt: "Continue source task"
+"#,
+        );
+        assert!(engine
+            .start_instance_for_task(&continue_wf, &completed_task.id, None, Value::Null)
+            .is_err());
+        assert_eq!(
+            board.get(&completed_task.id).unwrap().status,
+            TaskStatus::Completed
+        );
+
+        // Guidance interrupting a running stage transfers ownership to the
+        // queued replacement attempt instead of failing the pipeline, and a
+        // sibling thread reply cannot adopt a waiting stage's ownership.
+        let guidance_task = board
+            .create(&CreateTask {
+                title: "Guidance test".into(),
+                agent_id: Some("atlas".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        let (guidance_inst_id, stage_tid) = engine
+            .start_instance_for_task(&on_error_wf, &guidance_task.id, None, Value::Null)
+            .unwrap();
+        let stage_tid = stage_tid.unwrap();
+        let orig_exec = engine
+            .instances
+            .list_step_executions(&guidance_inst_id)
+            .unwrap()
+            .into_iter()
+            .next()
+            .unwrap();
+        let orig_attempt = orig_exec.continuation_attempt_id.clone().unwrap();
+        db.conn()
+            .execute(
+                "UPDATE task_queue SET status = 'running' WHERE attempt_id = ?1",
+                [&orig_attempt],
+            )
+            .unwrap();
+        db.conn()
+            .execute(
+                "UPDATE work_attempts SET status = 'running' WHERE id = ?1",
+                [&orig_attempt],
+            )
+            .unwrap();
+        let (_, replacement_q) = conv
+            .add_user_message_for_thread_with_attachments_and_enqueue(
+                &guidance_task.id,
+                Some(&stage_tid),
+                Some("atlas"),
+                "Actually also check edge case X",
+                &[],
+            )
+            .unwrap();
+        let replacement_attempt = replacement_q.unwrap().attempt_id.unwrap();
+        engine
+            .on_attempt_completed(
+                &guidance_task.id,
+                &orig_attempt,
+                "interrupted",
+                "Interrupted for user guidance",
+            )
+            .unwrap();
+        assert_eq!(
+            engine
+                .instances
+                .get_instance(&guidance_inst_id)
+                .unwrap()
+                .status,
+            "running"
+        );
+        let transferred_exec = engine.instances.get_step_execution(&orig_exec.id).unwrap();
+        assert_eq!(
+            transferred_exec.continuation_attempt_id.as_deref(),
+            Some(replacement_attempt.as_str())
+        );
+
+        // If the stage asks for input, a message on Main (sibling thread) must
+        // NOT hijack the stage execution's continuation_attempt_id.
+        db.conn()
+            .execute(
+                "UPDATE work_attempts SET status = 'completed', result = 'Which port should I use?' WHERE id = ?1",
+                [&replacement_attempt],
+            )
+            .unwrap();
+        db.conn()
+            .execute(
+                "UPDATE task_queue SET status = 'completed' WHERE attempt_id = ?1",
+                [&replacement_attempt],
+            )
+            .unwrap();
+        db.conn()
+            .execute(
+                "UPDATE tasks SET status = 'waiting_for_input' WHERE id = ?1",
+                [&guidance_task.id],
+            )
+            .unwrap();
+        let (_, sibling_q) = conv
+            .add_user_message_for_thread_with_attachments_and_enqueue(
+                &guidance_task.id,
+                Some(&guidance_task.id),
+                Some("atlas"),
+                "Unrelated note on Main",
+                &[],
+            )
+            .unwrap();
+        let sibling_attempt = sibling_q.unwrap().attempt_id.unwrap();
+        let after_sibling = engine.instances.get_step_execution(&orig_exec.id).unwrap();
+        assert_ne!(
+            after_sibling.continuation_attempt_id.as_deref(),
+            Some(sibling_attempt.as_str())
+        );
+        assert_eq!(
+            after_sibling.continuation_attempt_id.as_deref(),
+            Some(replacement_attempt.as_str())
+        );
 
         // separate_task: true opts a step out to its own standalone Task
         let separate_wf = create_workflow(

@@ -749,9 +749,9 @@ impl TaskQueue {
     }
 
     /// A user response to a question asked by a same-task workflow
-    /// continuation remains part of that continuation. Move the durable
-    /// ownership marker from the completed question turn to the newly queued
-    /// answer turn before reopening the task.
+    /// continuation or stage thread remains part of that execution. Move the
+    /// durable ownership marker from the completed question turn to the newly
+    /// queued answer turn on the same thread before reopening the task.
     fn adopt_waiting_workflow_continuation_in_transaction(
         transaction: &rusqlite::Transaction<'_>,
         task_id: &str,
