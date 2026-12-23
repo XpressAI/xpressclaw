@@ -79,7 +79,8 @@ pub(super) fn retire_stale_in_transaction(
     tx: &Transaction<'_>,
     task_id: Option<&str>,
 ) -> Result<()> {
-    let mut stmt = tx.prepare(&format!("SELECT candidate.id, q.id, t.id, candidate.session_id
+    let mut stmt = tx.prepare(&format!("SELECT candidate.id, q.id, t.id, candidate.session_id,
+            COALESCE(candidate.thread_id, q.thread_id, t.default_thread_id, t.id)
         FROM task_delegation_automatic_responses automatic
         JOIN work_attempts candidate ON candidate.id=automatic.response_attempt_id
         JOIN task_queue q ON q.attempt_id=candidate.id
@@ -95,19 +96,30 @@ pub(super) fn retire_stale_in_transaction(
                 r.get::<_, i64>(1)?,
                 r.get::<_, String>(2)?,
                 r.get::<_, String>(3)?,
+                r.get::<_, String>(4)?,
             ))
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     let reason = "Delegated result is no longer current; unused notification response superseded";
-    for (attempt, queue, task, agent) in stale {
+    for (attempt, queue, task, agent, thread_id) in stale {
         tx.execute("UPDATE work_attempts SET status='cancelled', completed_at=CURRENT_TIMESTAMP, result=NULL WHERE id=?1", [&attempt])?;
         tx.execute("UPDATE task_queue SET status='failed', completed_at=CURRENT_TIMESTAMP, harness_response=?2 WHERE id=?1", params![queue,reason])?;
         tx.execute(
             "UPDATE tasks SET active_attempt_id=NULL WHERE id=?1 AND active_attempt_id=?2",
             params![task, attempt],
         )?;
-        tx.execute("INSERT INTO session_events(session_id,attempt_id,task_id,source_type,source_id,event_type,summary)
-            VALUES(?1,?2,?3,'task',?3,'delegation_superseded',?4)", params![agent,attempt,task,reason])?;
+        crate::tasks::threads::TaskThreadManager::sync_thread_status_in_transaction(
+            tx,
+            &thread_id,
+            "interrupted",
+            None,
+        )?;
+        super::board::refresh_logical_session_status(tx, &agent)?;
+        tx.execute(
+            "INSERT INTO session_events(session_id,attempt_id,task_id,thread_id,source_type,source_id,event_type,summary)
+             VALUES(?1,?2,?3,?4,'task',?3,'delegation_superseded',?5)",
+            params![agent, attempt, task, thread_id, reason],
+        )?;
     }
     Ok(())
 }
@@ -763,6 +775,11 @@ mod tests {
                     .unwrap();
                 assert_eq!(retired.status, "cancelled");
                 assert!(retired.result.is_none());
+                let main_thread = crate::tasks::threads::TaskThreadManager::new(db.clone())
+                    .get_for_task(&parent.id, parent.default_thread_id.as_deref().unwrap())
+                    .unwrap();
+                assert_eq!(main_thread.status, "idle");
+                assert!(main_thread.active_attempt_id.is_none());
                 assert_eq!(
                     count(&db, "task_delegation_notifications"),
                     1,
