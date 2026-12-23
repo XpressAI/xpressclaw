@@ -551,26 +551,23 @@ async fn fork_task(
         .ensure_locally_managed(&id)
         .map_err(task_write_error)?;
 
-    let source_thread = if let Some(tid) = req
+    let requested_thread_id = req
         .thread_id
         .as_deref()
         .map(str::trim)
         .filter(|v| !v.is_empty())
-    {
-        Some(
-            TaskThreadManager::new(state.db.clone())
-                .get_for_task(&id, tid)
-                .map_err(|e| match &e {
-                    xpressclaw_core::error::Error::TaskNotFound { .. } => (
-                        StatusCode::NOT_FOUND,
-                        Json(json!({ "error": e.to_string() })),
-                    ),
-                    _ => internal_error(e),
-                })?,
-        )
-    } else {
-        None
-    };
+        .unwrap_or_else(|| source.default_thread_id.as_deref().unwrap_or(&id));
+    let source_thread = Some(
+        TaskThreadManager::new(state.db.clone())
+            .get_for_task(&id, requested_thread_id)
+            .map_err(|e| match &e {
+                xpressclaw_core::error::Error::TaskNotFound { .. } => (
+                    StatusCode::NOT_FOUND,
+                    Json(json!({ "error": e.to_string() })),
+                ),
+                _ => internal_error(e),
+            })?,
+    );
 
     let agent_id = source_thread
         .as_ref()

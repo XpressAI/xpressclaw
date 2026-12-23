@@ -2467,6 +2467,12 @@ fn fail_item(
     let response_active = queue
         .has_active_response_for_task(&item.task_id)
         .unwrap_or(false);
+    let is_default_thread = item.thread_id.as_deref().is_none_or(|tid| {
+        board
+            .get(&item.task_id)
+            .ok()
+            .is_none_or(|t| t.default_thread_id.as_deref().unwrap_or(t.id.as_str()) == tid)
+    });
     let _ = board.update_status(
         &item.task_id,
         if response_active {
@@ -2474,7 +2480,7 @@ fn fail_item(
         } else {
             "blocked"
         },
-        Some(&item.agent_id),
+        is_default_thread.then_some(item.agent_id.as_str()),
     );
     let _ = sessions.refresh_status(&item.agent_id);
     if let Some(conversation_id) = conversation_id(db, &item.task_id) {
