@@ -70,6 +70,8 @@ pub struct MessagesParams {
 pub struct StatusUpdate {
     pub status: String,
     pub agent_id: Option<String>,
+    /// Optional thread to target when retrying/resuming work (`status: "in_progress"`).
+    pub thread_id: Option<String>,
     /// User-override completion: closes remaining non-terminal subtasks/threads
     /// when marking the parent task completed (ADR-050).
     #[serde(default)]
@@ -1249,6 +1251,29 @@ async fn update_task_status(
             .map_err(internal_error)?;
         return Ok(Json(json!(board.get(&id).map_err(internal_error)?)));
     }
+    let target_thread = if req.status == "in_progress" {
+        match req
+            .thread_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+        {
+            Some(tid) => Some(
+                TaskThreadManager::new(state.db.clone())
+                    .get_for_task(&id, tid)
+                    .map_err(|e| match &e {
+                        xpressclaw_core::error::Error::TaskNotFound { .. } => (
+                            StatusCode::NOT_FOUND,
+                            Json(json!({ "error": e.to_string() })),
+                        ),
+                        _ => internal_error(e),
+                    })?,
+            ),
+            None => None,
+        }
+    } else {
+        None
+    };
     let agent_repository = if req.status == "completed" {
         None
     } else if let Some(agent_id) = req.agent_id.as_deref() {
@@ -1310,7 +1335,19 @@ async fn update_task_status(
     // Starting or retrying must create dispatchable work. Reuse an existing
     // queued/running attempt so repeated requests cannot create extra turns.
     if req.status == "in_progress" && !task.backlog {
-        if let Some(agent_id) = task.agent_id.as_deref().filter(|id| !id.is_empty()) {
+        if let Some(ref target_thread) = target_thread {
+            if let Some(agent_id) = target_thread
+                .agent_id
+                .as_deref()
+                .or(task.agent_id.as_deref())
+                .filter(|aid| !aid.is_empty())
+            {
+                TaskQueue::new(state.db.clone())
+                    .ensure_enqueued_for_thread(&id, Some(&target_thread.id), agent_id)
+                    .map_err(task_write_error)?;
+                task = board.get(&id).map_err(internal_error)?;
+            }
+        } else if let Some(agent_id) = task.agent_id.as_deref().filter(|id| !id.is_empty()) {
             TaskQueue::new(state.db.clone())
                 .ensure_enqueued(&id, agent_id)
                 .map_err(task_write_error)?;
@@ -1708,8 +1745,9 @@ async fn add_message(
     let mut delivery = "stored";
     if let Some(agent_id) = target_agent_id.as_ref().filter(|_| !task.backlog) {
         sessions
-            .append_event(
+            .append_event_for_thread(
                 agent_id,
+                Some(&resolved_thread_id),
                 xpressclaw_core::sessions::NewEvent {
                     attempt_id: None,
                     task_id: Some(&id),

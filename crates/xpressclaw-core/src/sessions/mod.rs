@@ -252,37 +252,62 @@ impl SessionManager {
     }
 
     pub fn append_event(&self, session_id: &str, event: NewEvent<'_>) -> Result<SessionEvent> {
+        self.append_event_for_thread(session_id, None, event)
+    }
+
+    pub fn append_event_for_thread(
+        &self,
+        session_id: &str,
+        explicit_thread_id: Option<&str>,
+        event: NewEvent<'_>,
+    ) -> Result<SessionEvent> {
         let payload = serde_json::to_string(&event.payload)?;
         let id = self.db.with_conn(|conn| {
-            let thread_id: Option<String> = if let Some(attempt_id) = event.attempt_id {
-                conn.query_row(
-                    "SELECT thread_id FROM work_attempts WHERE id = ?1",
-                    [attempt_id],
-                    |row| row.get::<_, Option<String>>(0),
-                )
-                .optional()?
-                .flatten()
-            } else {
-                None
-            }
-            .or_else(|| {
-                event.task_id.and_then(|task_id| {
+            let thread_id: Option<String> = explicit_thread_id
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+                .filter(|tid| {
                     conn.query_row(
-                        "SELECT COALESCE(default_thread_id, id) FROM tasks WHERE id = ?1",
-                        [task_id],
-                        |row| row.get::<_, String>(0),
+                        "SELECT EXISTS(SELECT 1 FROM task_threads WHERE id = ?1)",
+                        [tid],
+                        |row| row.get::<_, bool>(0),
                     )
-                    .ok()
-                    .filter(|tid| {
-                        conn.query_row(
-                            "SELECT EXISTS(SELECT 1 FROM task_threads WHERE id = ?1)",
-                            [tid],
-                            |row| row.get::<_, bool>(0),
-                        )
-                        .unwrap_or(false)
-                    })
+                    .unwrap_or(false)
                 })
-            });
+                .map(str::to_string)
+                .or_else(|| {
+                    if let Some(attempt_id) = event.attempt_id {
+                        conn.query_row(
+                            "SELECT thread_id FROM work_attempts WHERE id = ?1",
+                            [attempt_id],
+                            |row| row.get::<_, Option<String>>(0),
+                        )
+                        .optional()
+                        .ok()
+                        .flatten()
+                        .flatten()
+                    } else {
+                        None
+                    }
+                })
+                .or_else(|| {
+                    event.task_id.and_then(|task_id| {
+                        conn.query_row(
+                            "SELECT COALESCE(default_thread_id, id) FROM tasks WHERE id = ?1",
+                            [task_id],
+                            |row| row.get::<_, String>(0),
+                        )
+                        .ok()
+                        .filter(|tid| {
+                            conn.query_row(
+                                "SELECT EXISTS(SELECT 1 FROM task_threads WHERE id = ?1)",
+                                [tid],
+                                |row| row.get::<_, bool>(0),
+                            )
+                            .unwrap_or(false)
+                        })
+                    })
+                });
             conn.execute(
                 "INSERT INTO session_events
                  (session_id, attempt_id, task_id, thread_id, source_type, source_id, event_type, summary, payload)

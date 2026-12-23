@@ -28,15 +28,56 @@ pub struct ControlPreferences {
 }
 
 pub fn preferences(db: &Arc<Database>, task_id: &str) -> Result<Option<ControlPreferences>> {
+    preferences_for_thread(db, task_id, None)
+}
+
+fn resolve_non_default_thread<'a>(
+    conn: &rusqlite::Connection,
+    task_id: &str,
+    thread_id: Option<&'a str>,
+) -> Result<Option<&'a str>> {
+    let Some(tid) = thread_id.map(str::trim).filter(|v| !v.is_empty()) else {
+        return Ok(None);
+    };
+    let default_tid: Option<String> = conn
+        .query_row(
+            "SELECT COALESCE(default_thread_id, id) FROM tasks WHERE id = ?1",
+            [task_id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    if default_tid.as_deref() == Some(tid) || tid == task_id {
+        Ok(None)
+    } else {
+        Ok(Some(tid))
+    }
+}
+
+pub fn preferences_for_thread(
+    db: &Arc<Database>,
+    task_id: &str,
+    thread_id: Option<&str>,
+) -> Result<Option<ControlPreferences>> {
     db.with_conn(|conn| {
-        let raw: Option<String> = conn
-            .query_row(
-                "SELECT json_extract(context,'$.acp_preferences') FROM tasks WHERE id=?1",
-                [task_id],
-                |row| row.get(0),
-            )
-            .optional()?
-            .flatten();
+        let raw: Option<String> =
+            if let Some(tid) = resolve_non_default_thread(conn, task_id, thread_id)? {
+                conn.query_row(
+                    "SELECT json_extract(context,'$.acp_preferences')
+                     FROM task_threads WHERE id=?1 AND task_id=?2",
+                    [tid, task_id],
+                    |row| row.get(0),
+                )
+                .optional()?
+                .flatten()
+            } else {
+                conn.query_row(
+                    "SELECT json_extract(context,'$.acp_preferences') FROM tasks WHERE id=?1",
+                    [task_id],
+                    |row| row.get(0),
+                )
+                .optional()?
+                .flatten()
+            };
         raw.map(|raw| serde_json::from_str(&raw).map_err(|error| Error::Task(error.to_string())))
             .transpose()
     })
@@ -52,11 +93,48 @@ pub fn save_preferences(
     values: HashMap<String, Value>,
     dependent_ids: HashSet<String>,
 ) -> Result<ControlPreferences> {
+    save_preferences_for_thread(
+        db,
+        task_id,
+        None,
+        scope,
+        expected_revision,
+        values,
+        dependent_ids,
+    )
+}
+
+/// Thread-scoped variant of `save_preferences` (ADR-050). Non-default threads
+/// validate against and persist inside `task_threads.context`; the default
+/// thread continues persisting on `tasks.context` for full compatibility.
+pub fn save_preferences_for_thread(
+    db: &Arc<Database>,
+    task_id: &str,
+    thread_id: Option<&str>,
+    scope: ControlScope,
+    expected_revision: Option<&str>,
+    values: HashMap<String, Value>,
+    dependent_ids: HashSet<String>,
+) -> Result<ControlPreferences> {
     db.with_conn(|conn| {
         let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
-        let (agent, raw): (Option<String>, Option<String>) = tx.query_row(
-            "SELECT agent_id,json_extract(context,'$.acp_preferences') FROM tasks WHERE id=?1",[task_id],|row|Ok((row.get(0)?,row.get(1)?)),
-        )?;
+        let non_default_tid = resolve_non_default_thread(&tx, task_id, thread_id)?;
+        let (agent, raw): (Option<String>, Option<String>) = if let Some(tid) = non_default_tid {
+            tx.query_row(
+                "SELECT COALESCE(tt.agent_id, t.agent_id), json_extract(tt.context,'$.acp_preferences')
+                 FROM task_threads tt
+                 JOIN tasks t ON t.id = tt.task_id
+                 WHERE tt.id=?1 AND tt.task_id=?2",
+                [tid, task_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?
+        } else {
+            tx.query_row(
+                "SELECT agent_id,json_extract(context,'$.acp_preferences') FROM tasks WHERE id=?1",
+                [task_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?
+        };
         let current = raw.map(|raw|serde_json::from_str::<ControlPreferences>(&raw).map_err(|e|Error::Task(e.to_string()))).transpose()?;
         if agent.as_deref()!=Some(scope.agent_id.as_str()) || current.as_ref().map(|p|p.revision.as_str())!=expected_revision {
             return Err(Error::ConfigValidation("Control context changed; refresh and try again".into()));
@@ -67,7 +145,23 @@ pub fn save_preferences(
             values, dependent_ids,
         };
         let encoded = serde_json::to_string(&stored).map_err(|e|Error::Task(e.to_string()))?;
-        tx.execute("UPDATE tasks SET context=json_set(COALESCE(context,'{}'),'$.acp_preferences',json(?1)),updated_at=CURRENT_TIMESTAMP WHERE id=?2",[encoded.as_str(),task_id])?;
+        if let Some(tid) = non_default_tid {
+            tx.execute(
+                "UPDATE task_threads
+                 SET context=json_set(COALESCE(context,'{}'),'$.acp_preferences',json(?1)),
+                     updated_at=CURRENT_TIMESTAMP
+                 WHERE id=?2 AND task_id=?3",
+                [encoded.as_str(), tid, task_id],
+            )?;
+        } else {
+            tx.execute(
+                "UPDATE tasks
+                 SET context=json_set(COALESCE(context,'{}'),'$.acp_preferences',json(?1)),
+                     updated_at=CURRENT_TIMESTAMP
+                 WHERE id=?2",
+                [encoded.as_str(), task_id],
+            )?;
+        }
         tx.commit()?;
         Ok(stored)
     })
@@ -149,5 +243,95 @@ mod tests {
             Ok::<_, Error>(())
         })
         .unwrap();
+    }
+
+    #[test]
+    fn thread_preferences_are_isolated_and_validated_against_thread_agent() {
+        let db = Arc::new(Database::open_memory().unwrap());
+        db.conn()
+            .execute(
+                "INSERT INTO tasks (id, title, agent_id, default_thread_id)
+                 VALUES ('t', 'Multi-thread task', 'agent-main', 't')",
+                [],
+            )
+            .unwrap();
+        db.conn()
+            .execute(
+                "INSERT INTO task_threads (id, task_id, title, kind, agent_id, status, sort_order)
+                 VALUES ('t', 't', 'Main', 'main', 'agent-main', 'pending', 0)",
+                [],
+            )
+            .unwrap();
+        db.conn()
+            .execute(
+                "INSERT INTO task_threads (id, task_id, title, kind, agent_id, status, sort_order)
+                 VALUES ('th-review', 't', 'Review', 'branch', 'agent-review', 'pending', 1)",
+                [],
+            )
+            .unwrap();
+
+        let main_scope = ControlScope {
+            agent_id: "agent-main".into(),
+            runner_kind: "codex".into(),
+        };
+        let review_scope = ControlScope {
+            agent_id: "agent-review".into(),
+            runner_kind: "claude".into(),
+        };
+
+        let mut main_values = HashMap::new();
+        main_values.insert("model".into(), Value::String("gpt-5".into()));
+        save_preferences_for_thread(
+            &db,
+            "t",
+            Some("t"),
+            main_scope.clone(),
+            None,
+            main_values,
+            HashSet::new(),
+        )
+        .unwrap();
+
+        // Saving for the secondary thread validates against agent-review (not agent-main)
+        // and does not overwrite Main's preferences.
+        let mut review_values = HashMap::new();
+        review_values.insert("model".into(), Value::String("claude-opus".into()));
+        save_preferences_for_thread(
+            &db,
+            "t",
+            Some("th-review"),
+            review_scope.clone(),
+            None,
+            review_values,
+            HashSet::new(),
+        )
+        .unwrap();
+
+        // Wrong agent for the secondary thread must fail.
+        assert!(save_preferences_for_thread(
+            &db,
+            "t",
+            Some("th-review"),
+            main_scope,
+            None,
+            HashMap::new(),
+            HashSet::new(),
+        )
+        .is_err());
+
+        let main_prefs = preferences_for_thread(&db, "t", Some("t"))
+            .unwrap()
+            .unwrap();
+        let review_prefs = preferences_for_thread(&db, "t", Some("th-review"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            main_prefs.values.get("model"),
+            Some(&Value::String("gpt-5".into()))
+        );
+        assert_eq!(
+            review_prefs.values.get("model"),
+            Some(&Value::String("claude-opus".into()))
+        );
     }
 }

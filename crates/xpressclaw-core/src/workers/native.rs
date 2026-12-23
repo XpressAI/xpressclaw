@@ -1737,7 +1737,11 @@ async fn execute_item_once(runtime: NativeAttemptRuntime, item: QueueItem) -> Re
     // Picker choices are task preferences, not message payload. Freeze them
     // before asynchronous preparation; edits during this turn belong to the
     // next dispatch. No queue or automatic-continuation fencing is needed.
-    let picker_preferences = crate::tasks::controls::preferences(&db, &item.task_id)?;
+    let picker_preferences = crate::tasks::controls::preferences_for_thread(
+        &db,
+        &item.task_id,
+        item.thread_id.as_deref(),
+    )?;
     let (_runtime_lifecycle_guard, config, repository) = prepare_repository_for_turn(
         &db,
         &config_source,
@@ -3984,13 +3988,21 @@ fn requested_session_config_for_thread(
             optional_ids.remove(id);
         }
     }
+    let effective_thread_id = thread_id
+        .or(task.default_thread_id.as_deref())
+        .unwrap_or(task_id);
     let latest_message_payload: Option<String> = db.with_conn(|conn| {
         conn.query_row(
             "SELECT payload FROM session_events
              WHERE task_id = ?1 AND event_type = 'task_message_received'
                AND id > ?2
+               AND COALESCE(thread_id, task_id) = ?3
              ORDER BY id DESC LIMIT 1",
-            rusqlite::params![task_id, picker.map_or(0, |p| p.after_event_id)],
+            rusqlite::params![
+                task_id,
+                picker.map_or(0, |p| p.after_event_id),
+                effective_thread_id
+            ],
             |row| row.get(0),
         )
         .optional()

@@ -966,6 +966,11 @@ impl TaskBoard {
                     "UPDATE tasks SET agent_id = ?1, updated_at = ?2 WHERE id = ?3",
                     rusqlite::params![agent_id, now, task_id],
                 )?;
+                transaction.execute(
+                    "UPDATE task_threads SET agent_id = ?1, updated_at = ?2
+                     WHERE id = (SELECT COALESCE(default_thread_id, id) FROM tasks WHERE id = ?3)",
+                    rusqlite::params![agent_id, now, task_id],
+                )?;
                 if let Some(previous) = previous {
                     refresh_logical_session_status(&transaction, &previous)?;
                     if previous != *agent_id {

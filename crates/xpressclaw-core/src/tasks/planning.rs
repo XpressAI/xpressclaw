@@ -401,6 +401,11 @@ impl TaskPlanner {
                     tx.execute("UPDATE work_attempts SET session_id = ?1 WHERE task_id = ?2 AND status = 'queued'", params![agent_id, id])?;
                     tx.execute("UPDATE task_queue SET agent_id = ?1 WHERE task_id = ?2 AND status = 'queued'", params![agent_id, id])?;
                     tx.execute("UPDATE tasks SET agent_id = ?1, session_id = ?1 WHERE id = ?2", params![agent_id, id])?;
+                    tx.execute(
+                        "UPDATE task_threads SET agent_id = ?1, updated_at = CURRENT_TIMESTAMP
+                         WHERE id = (SELECT COALESCE(default_thread_id, id) FROM tasks WHERE id = ?2)",
+                        params![agent_id, id],
+                    )?;
                     if let Some(previous) = current.task.agent_id.as_deref() { refresh_logical_session_status(&tx, previous)?; }
                     refresh_logical_session_status(&tx, agent_id)?;
                 }

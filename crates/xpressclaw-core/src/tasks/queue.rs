@@ -399,17 +399,39 @@ impl TaskQueue {
     /// an interrupted) initial dispatch. A retry retains the failed attempt's
     /// message boundary so its guidance and attachments are replayed.
     pub fn ensure_enqueued(&self, task_id: &str, agent_id: &str) -> Result<Option<QueueItem>> {
+        self.ensure_enqueued_for_thread(task_id, None, agent_id)
+    }
+
+    /// Ensure a specific thread (or the task's default thread when `None`) has
+    /// dispatchable work, preserving a failed attempt's `trigger_message_id` on
+    /// that thread so retries replay the right prompt and attachments.
+    pub fn ensure_enqueued_for_thread(
+        &self,
+        task_id: &str,
+        thread_id: Option<&str>,
+        agent_id: &str,
+    ) -> Result<Option<QueueItem>> {
         let item = self.db.with_conn(|conn| {
             let transaction = rusqlite::Transaction::new_unchecked(
                 conn,
                 rusqlite::TransactionBehavior::Immediate,
             )?;
+            let resolved_thread_id = match thread_id.map(str::trim).filter(|v| !v.is_empty()) {
+                Some(tid) => tid.to_string(),
+                None => {
+                    crate::tasks::threads::TaskThreadManager::ensure_default_thread_in_transaction(
+                        &transaction,
+                        task_id,
+                    )?
+                }
+            };
             let inactive_workflow: bool = transaction.query_row(
                 "SELECT EXISTS(SELECT 1 FROM workflow_step_executions e
                  JOIN workflow_instances i ON i.id = e.instance_id
-                 WHERE e.task_id = ?1 AND e.task_id IS NOT i.source_task_id
+                 WHERE e.task_id = ?1 AND COALESCE(e.thread_id, e.task_id) = ?2
+                   AND e.task_id IS NOT i.source_task_id
                    AND (i.status != 'running' OR e.status != 'running'))",
-                [task_id],
+                rusqlite::params![task_id, resolved_thread_id],
                 |row| row.get(0),
             )?;
             if inactive_workflow {
@@ -421,9 +443,10 @@ impl TaskQueue {
             let active = transaction
                 .query_row(
                     "SELECT * FROM task_queue
-                     WHERE task_id = ?1 AND status IN ('queued', 'running')
+                     WHERE task_id = ?1 AND COALESCE(thread_id, task_id) = ?2
+                       AND status IN ('queued', 'running')
                      ORDER BY id DESC LIMIT 1",
-                    [task_id],
+                    rusqlite::params![task_id, resolved_thread_id],
                     |row| Ok(row_to_item(row)),
                 )
                 .optional()?
@@ -436,16 +459,22 @@ impl TaskQueue {
             let previous_trigger_message_id: Option<i64> = transaction
                 .query_row(
                     "SELECT CASE WHEN status = 'failed' THEN trigger_message_id END
-                     FROM work_attempts WHERE task_id = ?1
+                     FROM work_attempts
+                     WHERE task_id = ?1 AND COALESCE(thread_id, task_id) = ?2
                      ORDER BY created_at DESC, rowid DESC LIMIT 1",
-                    [task_id],
+                    rusqlite::params![task_id, resolved_thread_id],
                     |row| row.get(0),
                 )
                 .optional()?
                 .flatten();
             // Publish the attempt and its input boundary together, before
             // the dispatcher can claim the retry.
-            let item = Self::enqueue_in_transaction(&transaction, task_id, agent_id)?;
+            let item = Self::enqueue_for_thread_in_transaction(
+                &transaction,
+                task_id,
+                &resolved_thread_id,
+                agent_id,
+            )?;
             if let Some(message_id) = previous_trigger_message_id {
                 transaction.execute(
                     "UPDATE work_attempts SET trigger_message_id = ?1 WHERE id = ?2",

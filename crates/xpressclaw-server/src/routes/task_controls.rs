@@ -84,9 +84,12 @@ fn observed(snapshot: &ControlSnapshot, id: &str) -> Option<Value> {
 fn decorate(
     state: &AppState,
     task_id: &str,
+    thread_id: Option<&str>,
     mut snapshot: ControlSnapshot,
 ) -> Result<ControlSnapshot, ApiError> {
-    if let Some(prefs) = controls::preferences(&state.db, task_id).map_err(internal)? {
+    if let Some(prefs) =
+        controls::preferences_for_thread(&state.db, task_id, thread_id).map_err(internal)?
+    {
         snapshot.revision = Some(prefs.revision.clone());
         if snapshot.context.as_ref().is_some_and(|ctx| {
             ctx.agent_id == prefs.scope.agent_id && ctx.runner_kind == prefs.scope.runner_kind
@@ -163,7 +166,7 @@ async fn get_for_thread(
     thread_id: Option<&str>,
 ) -> Result<Json<ControlSnapshot>, ApiError> {
     let Json(snapshot) = raw_get(State(state.clone()), Path(task_id.clone()), thread_id).await?;
-    Ok(Json(decorate(&state, &task_id, snapshot)?))
+    Ok(Json(decorate(&state, &task_id, thread_id, snapshot)?))
 }
 
 async fn raw_get(
@@ -378,7 +381,8 @@ async fn set_for_thread(
             ),
         ));
     }
-    let previous = controls::preferences(&state.db, &task_id).map_err(internal)?;
+    let previous =
+        controls::preferences_for_thread(&state.db, &task_id, thread_id).map_err(internal)?;
     let scope = ControlScope {
         agent_id: edit.context.agent_id.clone(),
         runner_kind: edit.context.runner_kind.clone(),
@@ -399,9 +403,10 @@ async fn set_for_thread(
     }
     // Save first: a newly claimed turn must see the preference before a live
     // edit can be acknowledged. Already active turns keep their frozen input.
-    controls::save_preferences(
+    controls::save_preferences_for_thread(
         &state.db,
         &task_id,
+        thread_id,
         scope,
         edit.revision.as_deref(),
         values,
