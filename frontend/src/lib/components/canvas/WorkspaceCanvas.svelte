@@ -2099,7 +2099,13 @@
 							onOpenEditor={(agentId, filePath, parentId) => spawnToolNode('editor', agentId, parentId, { filePath })}
 						/>
 					{:else if node.route}
-						<WorkspaceContent tab={workspaceTabFor(node.route)} compact={true} />
+						<WorkspaceContent
+							tab={workspaceTabFor(node.route)}
+							compact={true}
+							onRouteChange={(nextRoute) => {
+								if (node.route !== nextRoute) updateNode(node.id, { route: nextRoute });
+							}}
+						/>
 					{/if}
 				</CanvasWindow>
 			{/each}

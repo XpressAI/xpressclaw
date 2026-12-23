@@ -32,7 +32,17 @@
 	import { containerFileUrl, WORKSPACE_OPEN_SPLIT_EVENT, type WorkspaceOpenSplitDetail } from '$lib/workspace';
 
 	let dictationError = $state('');
-	let { taskId, compact = false, route }: { taskId: string; compact?: boolean; route?: string } = $props();
+	let {
+		taskId,
+		compact = false,
+		route,
+		onRouteChange,
+	}: {
+		taskId: string;
+		compact?: boolean;
+		route?: string;
+		onRouteChange?: (nextRoute: string) => void;
+	} = $props();
 	let planningTask = $state<Task | null>(null);
 	let planningError = $state('');
 	let planningLoading = $state(false);
@@ -1406,10 +1416,19 @@
 	});
 
 	function syncThreadUrl(nextThreadId: string | null) {
-		if (typeof window === 'undefined' || !task) return;
-		if (window.location.pathname !== `/tasks/${task.id}`) return;
-		const url = new URL(window.location.href);
+		if (!task) return;
 		const defaultId = task.default_thread_id ?? task.id;
+		const baseRoute = `/tasks/${task.id}`;
+		const nextRoute = nextThreadId && nextThreadId !== defaultId
+			? `${baseRoute}?thread=${encodeURIComponent(nextThreadId)}`
+			: baseRoute;
+		if (onRouteChange) {
+			if (route !== nextRoute) onRouteChange(nextRoute);
+			return;
+		}
+		if (typeof window === 'undefined') return;
+		if (window.location.pathname !== baseRoute) return;
+		const url = new URL(window.location.href);
 		if (nextThreadId && nextThreadId !== defaultId) {
 			url.searchParams.set('thread', nextThreadId);
 		} else {
