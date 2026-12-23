@@ -875,7 +875,7 @@ impl TaskBoard {
             if parsed == TaskStatus::InProgress {
                 if let Some(aid) = agent_id {
                     ensure_task_agent_project(&transaction, task_id, aid)?;
-                    let previous = synchronize_pull_request_agent(
+                    let affected_sessions = synchronize_main_agent_reassignment(
                         &transaction,
                         task_id,
                         aid,
@@ -886,15 +886,12 @@ impl TaskBoard {
                         rusqlite::params![aid, task_id],
                     )?;
                     transaction.execute(
-                        "UPDATE task_threads SET agent_id = ?1, updated_at = ?2
+                        "UPDATE task_threads SET agent_id = NULLIF(?1, ''), updated_at = ?2
                          WHERE id = (SELECT COALESCE(default_thread_id, id) FROM tasks WHERE id = ?3)",
                         rusqlite::params![aid, now, task_id],
                     )?;
-                    if let Some(previous) = previous {
-                        refresh_logical_session_status(&transaction, &previous)?;
-                        if previous != aid {
-                            refresh_logical_session_status(&transaction, aid)?;
-                        }
+                    for session_id in affected_sessions {
+                        refresh_logical_session_status(&transaction, &session_id)?;
                     }
                 }
             }
@@ -956,7 +953,7 @@ impl TaskBoard {
 
             if let Some(ref agent_id) = req.agent_id {
                 ensure_task_agent_project(&transaction, task_id, agent_id)?;
-                let previous = synchronize_pull_request_agent(
+                let affected_sessions = synchronize_main_agent_reassignment(
                     &transaction,
                     task_id,
                     agent_id,
@@ -967,15 +964,12 @@ impl TaskBoard {
                     rusqlite::params![agent_id, now, task_id],
                 )?;
                 transaction.execute(
-                    "UPDATE task_threads SET agent_id = ?1, updated_at = ?2
+                    "UPDATE task_threads SET agent_id = NULLIF(?1, ''), updated_at = ?2
                      WHERE id = (SELECT COALESCE(default_thread_id, id) FROM tasks WHERE id = ?3)",
                     rusqlite::params![agent_id, now, task_id],
                 )?;
-                if let Some(previous) = previous {
-                    refresh_logical_session_status(&transaction, &previous)?;
-                    if previous != *agent_id {
-                        refresh_logical_session_status(&transaction, agent_id)?;
-                    }
+                for session_id in affected_sessions {
+                    refresh_logical_session_status(&transaction, &session_id)?;
                 }
             }
 
@@ -2400,56 +2394,95 @@ fn ensure_task_hierarchy_project(
     Ok(())
 }
 
-fn synchronize_pull_request_agent(
+fn synchronize_main_agent_reassignment(
     conn: &rusqlite::Connection,
     task_id: &str,
     agent_id: &str,
     agent_repository: Option<(&str, &str)>,
-) -> Result<Option<String>> {
+) -> Result<Vec<String>> {
     let (previous_agent_id, default_thread_id): (Option<String>, Option<String>) = conn.query_row(
         "SELECT agent_id, default_thread_id FROM tasks WHERE id = ?1",
         [task_id],
         |row| Ok((row.get(0)?, row.get(1)?)),
     )?;
     let default_thread_id = default_thread_id.unwrap_or_else(|| task_id.to_string());
-    if previous_agent_id.as_deref() == Some(agent_id) {
-        return Ok(None);
-    }
     let has_active_pull_request: bool = conn.query_row(
         "SELECT EXISTS(
             SELECT 1 FROM task_pull_requests
             WHERE task_id = ?1
-              AND COALESCE(thread_id, task_id) = ?2
+              AND COALESCE(thread_id, ?2) = ?2
               AND status IN ('waiting', 'attention')
          )",
         rusqlite::params![task_id, default_thread_id],
         |row| row.get(0),
     )?;
-    if !has_active_pull_request {
-        return Ok(None);
-    }
-    if agent_id.trim().is_empty() {
-        return Err(Error::Task(
-            "cannot unassign a task while pull-request review monitoring is active".into(),
-        ));
-    }
-    let previous_agent_id = previous_agent_id.unwrap_or_default();
-    let running_dispatch: bool = conn.query_row(
+    let has_queued_main_work: bool = conn.query_row(
         "SELECT EXISTS(
             SELECT 1 FROM task_queue
             WHERE task_id = ?1
-              AND COALESCE(thread_id, task_id) = ?2
-              AND status = 'running'
+              AND COALESCE(thread_id, ?2) = ?2
+              AND status = 'queued'
+         ) OR EXISTS(
+            SELECT 1 FROM work_attempts
+            WHERE task_id = ?1
+              AND COALESCE(thread_id, ?2) = ?2
+              AND status = 'queued'
          )",
         rusqlite::params![task_id, default_thread_id],
         |row| row.get(0),
     )?;
-    if previous_agent_id != agent_id && running_dispatch {
-        return Err(Error::Task(
-            "cannot reassign a task while its agent turn is running; stop it first".into(),
-        ));
+
+    if agent_id.trim().is_empty() {
+        if has_active_pull_request {
+            return Err(Error::Task(
+                "cannot unassign a task while pull-request review monitoring is active".into(),
+            ));
+        }
+        if has_queued_main_work {
+            return Err(Error::Task(
+                "cannot unassign a task while queued work is pending on Main; cancel or stop it first".into(),
+            ));
+        }
+        return Ok(Vec::new());
     }
-    if previous_agent_id != agent_id {
+
+    let previous_agent_str = previous_agent_id.as_deref().unwrap_or("");
+    let agent_changed = previous_agent_str != agent_id;
+    let has_mismatched_queued_main_work = has_queued_main_work
+        && conn.query_row(
+            "SELECT EXISTS(
+                SELECT 1 FROM task_queue
+                WHERE task_id = ?1
+                  AND COALESCE(thread_id, ?2) = ?2
+                  AND status = 'queued'
+                  AND agent_id != ?3
+             ) OR EXISTS(
+                SELECT 1 FROM work_attempts
+                WHERE task_id = ?1
+                  AND COALESCE(thread_id, ?2) = ?2
+                  AND status = 'queued'
+                  AND session_id != ?3
+             )",
+            rusqlite::params![task_id, default_thread_id, agent_id],
+            |row| row.get::<_, bool>(0),
+        )?;
+
+    if has_active_pull_request && agent_changed {
+        let running_dispatch: bool = conn.query_row(
+            "SELECT EXISTS(
+                SELECT 1 FROM task_queue
+                WHERE task_id = ?1
+                  AND COALESCE(thread_id, ?2) = ?2
+                  AND status = 'running'
+             )",
+            rusqlite::params![task_id, default_thread_id],
+            |row| row.get(0),
+        )?;
+        if running_dispatch {
+            return Err(Error::Task(
+                "cannot reassign a task while its agent turn is running; stop it first".into(),
+            ));
+        }
         let Some((owner, repo)) = agent_repository else {
             return Err(Error::Task(
                 "cannot reassign a monitored pull request because the destination agent's project-scoped GitHub repository could not be verified".into(),
@@ -2459,7 +2492,7 @@ fn synchronize_pull_request_agent(
             "SELECT EXISTS(
                 SELECT 1 FROM task_pull_requests
                 WHERE task_id = ?1
-                  AND COALESCE(thread_id, task_id) = ?2
+                  AND COALESCE(thread_id, ?2) = ?2
                   AND status IN ('waiting', 'attention')
                   AND (owner != ?3 COLLATE NOCASE OR repo != ?4 COLLATE NOCASE)
              )",
@@ -2489,23 +2522,66 @@ fn synchronize_pull_request_agent(
             ));
         }
     }
+
+    if !has_active_pull_request && !has_mismatched_queued_main_work {
+        return Ok(Vec::new());
+    }
+    if has_active_pull_request && !agent_changed && !has_mismatched_queued_main_work {
+        return Ok(Vec::new());
+    }
+
+    let mut affected_sessions: Vec<String> = Vec::new();
+    let mut push_session = |session: String| {
+        if !session.is_empty() && !affected_sessions.contains(&session) {
+            affected_sessions.push(session);
+        }
+    };
+    if let Some(prev) = previous_agent_id {
+        push_session(prev);
+    }
+    {
+        let mut stmt = conn.prepare(
+            "SELECT DISTINCT agent_id FROM task_queue
+             WHERE task_id = ?1 AND COALESCE(thread_id, ?2) = ?2 AND status = 'queued'
+             UNION
+             SELECT DISTINCT session_id FROM work_attempts
+             WHERE task_id = ?1 AND COALESCE(thread_id, ?2) = ?2 AND status = 'queued'",
+        )?;
+        for session in stmt
+            .query_map(rusqlite::params![task_id, default_thread_id], |row| {
+                row.get::<_, String>(0)
+            })?
+            .filter_map(|row| row.ok())
+        {
+            push_session(session);
+        }
+    }
+    push_session(agent_id.to_string());
+
     conn.execute(
         "INSERT OR IGNORE INTO logical_sessions (id, agent_id) VALUES (?1, ?1)",
         [agent_id],
     )?;
-    conn.execute(
-        "UPDATE task_pull_requests SET agent_id = ?1
-         WHERE task_id = ?2
-           AND COALESCE(thread_id, task_id) = ?3
-           AND status IN ('waiting', 'attention')",
-        rusqlite::params![agent_id, task_id, default_thread_id],
-    )?;
+    if has_active_pull_request {
+        conn.execute(
+            "UPDATE task_pull_requests SET agent_id = ?1
+             WHERE task_id = ?2
+               AND COALESCE(thread_id, ?3) = ?3
+               AND status IN ('waiting', 'attention')",
+            rusqlite::params![agent_id, task_id, default_thread_id],
+        )?;
+    }
     conn.execute(
         "UPDATE session_events SET session_id = ?1
          WHERE attempt_id IN (
+            SELECT id FROM work_attempts
+            WHERE task_id = ?2
+              AND COALESCE(thread_id, ?3) = ?3
+              AND status = 'queued'
+            UNION
             SELECT attempt_id FROM task_queue
             WHERE task_id = ?2
-              AND COALESCE(thread_id, task_id) = ?3
+              AND COALESCE(thread_id, ?3) = ?3
               AND status = 'queued'
               AND attempt_id IS NOT NULL
          )",
@@ -2514,9 +2590,14 @@ fn synchronize_pull_request_agent(
     conn.execute(
         "UPDATE attempt_artifacts SET session_id = ?1
          WHERE attempt_id IN (
+            SELECT id FROM work_attempts
+            WHERE task_id = ?2
+              AND COALESCE(thread_id, ?3) = ?3
+              AND status = 'queued'
+            UNION
             SELECT attempt_id FROM task_queue
             WHERE task_id = ?2
-              AND COALESCE(thread_id, task_id) = ?3
+              AND COALESCE(thread_id, ?3) = ?3
               AND status = 'queued'
               AND attempt_id IS NOT NULL
          )",
@@ -2524,19 +2605,15 @@ fn synchronize_pull_request_agent(
     )?;
     conn.execute(
         "UPDATE work_attempts SET session_id = ?1
-         WHERE id IN (
-            SELECT attempt_id FROM task_queue
-            WHERE task_id = ?2
-              AND COALESCE(thread_id, task_id) = ?3
-              AND status = 'queued'
-              AND attempt_id IS NOT NULL
-         ) AND status = 'queued'",
+         WHERE task_id = ?2
+           AND COALESCE(thread_id, ?3) = ?3
+           AND status = 'queued'",
         rusqlite::params![agent_id, task_id, default_thread_id],
     )?;
     conn.execute(
         "UPDATE task_queue SET agent_id = ?1
          WHERE task_id = ?2
-           AND COALESCE(thread_id, task_id) = ?3
+           AND COALESCE(thread_id, ?3) = ?3
            AND status = 'queued'",
         rusqlite::params![agent_id, task_id, default_thread_id],
     )?;
@@ -2544,7 +2621,7 @@ fn synchronize_pull_request_agent(
         "UPDATE tasks SET session_id = ?1 WHERE id = ?2",
         rusqlite::params![agent_id, task_id],
     )?;
-    Ok(Some(previous_agent_id))
+    Ok(affected_sessions)
 }
 
 pub(super) fn refresh_logical_session_status(
@@ -3455,6 +3532,103 @@ mod tests {
             Some("final-codex")
         );
         assert_eq!(monitored_agent(), "final-codex");
+    }
+
+    #[test]
+    fn task_reassignment_migrates_queued_main_work_without_affecting_secondary_threads() {
+        let (db, board) = setup();
+        db.with_conn(|conn| {
+            conn.execute_batch(
+                "INSERT INTO agents (id, name, backend, config) VALUES
+                    ('planner', 'Planner', 'codex', '{}'),
+                    ('implementer', 'Implementer', 'codex', '{}'),
+                    ('coder', 'Coder', 'codex', '{}');",
+            )
+        })
+        .unwrap();
+
+        let task = board
+            .create(&CreateTask {
+                title: "Reassign queued task".to_string(),
+                agent_id: Some("planner".to_string()),
+                ..Default::default()
+            })
+            .unwrap();
+        let threads = crate::tasks::threads::TaskThreadManager::new(db.clone());
+        let main_thread_id = threads.resolve_default_thread_id(&task.id).unwrap();
+        let secondary = threads
+            .create(
+                &task.id,
+                &crate::tasks::threads::CreateTaskThread {
+                    title: Some("Implementation".to_string()),
+                    agent_id: Some("coder".to_string()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+
+        let queue = crate::tasks::queue::TaskQueue::new(db.clone());
+        let main_queued = queue.enqueue(&task.id, "planner").unwrap();
+        let secondary_queued = queue
+            .enqueue_for_thread(&task.id, &secondary.id, "coder")
+            .unwrap();
+
+        // Unassigning while queued Main work exists is rejected.
+        let unassign_err = board
+            .update(
+                &task.id,
+                &UpdateTask {
+                    title: None,
+                    description: None,
+                    agent_id: Some(String::new()),
+                    priority: None,
+                },
+            )
+            .unwrap_err();
+        assert!(unassign_err.to_string().contains("cannot unassign"));
+
+        // Reassigning the task migrates queued Main work atomically while
+        // leaving the secondary thread's queued work untouched.
+        let updated = board
+            .update(
+                &task.id,
+                &UpdateTask {
+                    title: None,
+                    description: None,
+                    agent_id: Some("implementer".to_string()),
+                    priority: None,
+                },
+            )
+            .unwrap();
+        assert_eq!(updated.agent_id.as_deref(), Some("implementer"));
+        assert_eq!(
+            threads.get(&main_thread_id).unwrap().agent_id.as_deref(),
+            Some("implementer")
+        );
+        assert_eq!(
+            threads.get(&secondary.id).unwrap().agent_id.as_deref(),
+            Some("coder")
+        );
+
+        assert!(queue.claim("planner").unwrap().is_none());
+        let claimed_main = queue.claim("implementer").unwrap().unwrap();
+        assert_eq!(claimed_main.id, main_queued.id);
+        assert_eq!(
+            crate::sessions::SessionManager::new(db.clone())
+                .get_attempt(claimed_main.attempt_id.as_deref().unwrap())
+                .unwrap()
+                .session_id,
+            "implementer"
+        );
+        let claimed_secondary = queue.claim("coder").unwrap().unwrap();
+        assert_eq!(claimed_secondary.id, secondary_queued.id);
+        assert_eq!(
+            crate::sessions::SessionManager::new(db.clone())
+                .get_attempt(claimed_secondary.attempt_id.as_deref().unwrap())
+                .unwrap()
+                .session_id,
+            "coder"
+        );
     }
 
     #[test]
