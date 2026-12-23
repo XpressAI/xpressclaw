@@ -33,7 +33,7 @@ test('native environment tools bind ports, task creation and publication to thei
   });
   server.listen(0, '127.0.0.1'); await once(server, 'listening');
   const child = spawn(process.execPath, [fileURLToPath(new URL('./mcp-xpressclaw.mjs', import.meta.url))], {
-    env: { ...process.env, XPRESSCLAW_URL: `http://127.0.0.1:${server.address().port}`, XPRESSCLAW_AGENT_ID: 'atlas', XPRESSCLAW_TASK_ID: 'parent-task' }, stdio: ['pipe', 'pipe', 'pipe'],
+    env: { ...process.env, XPRESSCLAW_URL: `http://127.0.0.1:${server.address().port}`, XPRESSCLAW_AGENT_ID: 'atlas', XPRESSCLAW_TASK_ID: 'parent-task', XPRESSCLAW_THREAD_ID: 'thread-coder' }, stdio: ['pipe', 'pipe', 'pipe'],
   });
   const output = createInterface({ input: child.stdout })[Symbol.asyncIterator]();
   let id = 0;
@@ -93,6 +93,7 @@ test('native environment tools bind ports, task creation and publication to thei
     await call('publish_task_files', { files: ['/tmp/report', 'results'], content: 'Files ready' });
     assert.equal(requests.at(-1).url, '/api/environments/atlas/tasks/parent-task/files');
     assert.deepEqual(requests.at(-1).body.files, ['/tmp/report', path.resolve('results')]);
+    assert.equal(requests.at(-1).body.thread_id, 'thread-coder');
     assert.ok(names.includes('add_task_directory'));
     await call('add_task_directory', { path: '/tmp', task_id: 'unrelated' });
     assert.deepEqual(requests.at(-1), { url: '/api/environments/atlas/tasks/parent-task/directories', agent: 'atlas', body: { path: await realpath('/tmp') } });

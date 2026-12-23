@@ -143,12 +143,23 @@ impl TaskConversation {
         content: &str,
         attachments: &[DecodedImageAttachment],
     ) -> Result<TaskMessage> {
+        self.add_message_for_thread_with_attachments(task_id, None, role, content, attachments)
+    }
+
+    pub fn add_message_for_thread_with_attachments(
+        &self,
+        task_id: &str,
+        thread_id: Option<&str>,
+        role: &str,
+        content: &str,
+        attachments: &[DecodedImageAttachment],
+    ) -> Result<TaskMessage> {
         self.add_message_with_attachments_and_visualizations(
             task_id,
             role,
             content,
             MessageExtras {
-                thread_id: None,
+                thread_id,
                 image_attachments: attachments,
                 published_files: &[],
                 attempt_id: None,

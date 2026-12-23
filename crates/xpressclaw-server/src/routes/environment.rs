@@ -403,6 +403,8 @@ struct PublishInput {
     #[serde(default)]
     content: String,
     files: Vec<String>,
+    #[serde(default)]
+    thread_id: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -459,6 +461,43 @@ async fn task_file_version(
     ))
 }
 
+fn authorize_publish_thread(
+    db: &std::sync::Arc<xpressclaw_core::db::Database>,
+    task: &xpressclaw_core::tasks::board::Task,
+    agent_id: &str,
+    requested_thread_id: Option<&str>,
+) -> ApiResult<Option<String>> {
+    let thread_manager = xpressclaw_core::tasks::threads::TaskThreadManager::new(db.clone());
+    if let Some(requested_thread_id) = requested_thread_id
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        let thread = thread_manager
+            .get_for_task(&task.id, requested_thread_id)
+            .map_err(|_| forbidden())?;
+        if thread.status == "cancelled" {
+            return Err(forbidden());
+        }
+        let effective_agent = thread.agent_id.as_deref().or(task.agent_id.as_deref());
+        if effective_agent != Some(agent_id) {
+            return Err(forbidden());
+        }
+        Ok(Some(thread.id))
+    } else if task.agent_id.as_deref() == Some(agent_id) {
+        Ok(None)
+    } else {
+        let threads = thread_manager.list(&task.id).map_err(bad)?;
+        let matching = threads
+            .into_iter()
+            .rev()
+            .find(|thread| {
+                thread.status != "cancelled" && thread.agent_id.as_deref() == Some(agent_id)
+            })
+            .ok_or_else(forbidden)?;
+        Ok(Some(matching.id))
+    }
+}
+
 async fn publish_task_files(
     State(state): State<AppState>,
     Path((agent_id, task_id)): Path<(String, String)>,
@@ -470,9 +509,8 @@ async fn publish_task_files(
     let task = TaskBoard::new(state.db.clone())
         .get(&task_id)
         .map_err(bad)?;
-    if task.agent_id.as_deref() != Some(&agent_id) {
-        return Err(forbidden());
-    }
+    let target_thread_id =
+        authorize_publish_thread(&state.db, &task, &agent_id, input.thread_id.as_deref())?;
     if input.files.is_empty() || input.files.len() > 8 {
         return Err(bad("Publish between 1 and 8 files or folders"));
     }
@@ -482,7 +520,13 @@ async fn publish_task_files(
     })
     .await?;
     let message = TaskConversation::new(state.db.clone())
-        .add_message_with_attachments(&task_id, "assistant", &input.content, &files)
+        .add_message_for_thread_with_attachments(
+            &task_id,
+            target_thread_id.as_deref(),
+            "assistant",
+            &input.content,
+            &files,
+        )
         .map_err(bad)?;
     Ok(Json(json!(message)))
 }
@@ -1024,5 +1068,101 @@ mod tests {
                 .unwrap();
             assert_eq!(response.status(), StatusCode::FORBIDDEN);
         }
+    }
+
+    #[tokio::test]
+    async fn secondary_thread_agent_is_authorized_to_publish_files_to_its_thread() {
+        let (app, db) = app();
+        let board = TaskBoard::new(db.clone());
+        let task = board
+            .create(&CreateTask {
+                title: "Plan and implement".into(),
+                agent_id: Some("atlas".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        let thread_manager = xpressclaw_core::tasks::threads::TaskThreadManager::new(db.clone());
+        let coder_thread = thread_manager
+            .create(
+                &task.id,
+                &xpressclaw_core::tasks::threads::CreateTaskThread {
+                    title: Some("Coder".into()),
+                    kind: Some("thread".into()),
+                    agent_id: Some("helper".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let cancelled_thread = thread_manager
+            .create(
+                &task.id,
+                &xpressclaw_core::tasks::threads::CreateTaskThread {
+                    title: Some("Cancelled".into()),
+                    kind: Some("thread".into()),
+                    agent_id: Some("helper".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        thread_manager
+            .update(
+                &task.id,
+                &cancelled_thread.id,
+                &xpressclaw_core::tasks::threads::UpdateTaskThread {
+                    status: Some("cancelled".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+
+        // Authorized secondary-thread agent resolves to its own thread (explicit or fallback).
+        assert_eq!(
+            authorize_publish_thread(&db, &task, "helper", Some(&coder_thread.id)).unwrap(),
+            Some(coder_thread.id.clone())
+        );
+        assert_eq!(
+            authorize_publish_thread(&db, &task, "helper", None).unwrap(),
+            Some(coder_thread.id.clone())
+        );
+        // Secondary-thread agent cannot publish into Main or a cancelled thread; outsider cannot publish at all.
+        assert_eq!(
+            authorize_publish_thread(&db, &task, "helper", task.default_thread_id.as_deref())
+                .unwrap_err()
+                .0,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            authorize_publish_thread(&db, &task, "helper", Some(&cancelled_thread.id))
+                .unwrap_err()
+                .0,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            authorize_publish_thread(&db, &task, "outsider", Some(&coder_thread.id))
+                .unwrap_err()
+                .0,
+            StatusCode::FORBIDDEN
+        );
+
+        // End-to-end HTTP route check: helper passes authorization (hits empty-files 400), outsider gets 403.
+        let (status, _) = planning_request(
+            &app,
+            "POST",
+            &format!("/helper/tasks/{}/files", task.id),
+            "helper",
+            json!({"files": [], "content": "Artifacts", "thread_id": coder_thread.id}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+
+        let (status, _) = planning_request(
+            &app,
+            "POST",
+            &format!("/outsider/tasks/{}/files", task.id),
+            "outsider",
+            json!({"files": [], "content": "Artifacts", "thread_id": coder_thread.id}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
     }
 }

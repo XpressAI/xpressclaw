@@ -1092,6 +1092,7 @@ async fn execute_conversation_turn_once(
                 container_runtime: docker.runtime(),
                 proxied: config.proxy.applies_to(agent.runner.proxy),
                 collaboration_token: collaboration_token.as_deref(),
+                thread_id: None,
             },
         ));
     }
@@ -1922,6 +1923,13 @@ async fn execute_item_once(runtime: NativeAttemptRuntime, item: QueueItem) -> Re
     let presentation_runtime = presentation_runtime_available(&docker, &spec.image).await;
     let presentation_support =
         configure_codex_presentations(&kind, presentation_runtime, &mut spec.environment)?;
+    let control_thread_id = control_task_id.as_ref().map(|_| {
+        item.thread_id.clone().unwrap_or_else(|| {
+            task.default_thread_id
+                .clone()
+                .unwrap_or_else(|| task.id.clone())
+        })
+    });
     if bundled_control_tools
         && !agent
             .runner
@@ -1944,6 +1952,7 @@ async fn execute_item_once(runtime: NativeAttemptRuntime, item: QueueItem) -> Re
                 container_runtime: docker.runtime(),
                 proxied: config.proxy.applies_to(agent.runner.proxy),
                 collaboration_token: collaboration_token.as_deref(),
+                thread_id: control_thread_id.as_deref(),
             },
         ));
     }
@@ -1963,13 +1972,7 @@ async fn execute_item_once(runtime: NativeAttemptRuntime, item: QueueItem) -> Re
             workspace: repository.container_bootstrap.clone(),
             active_repository: repository.active.then(|| repository.container_root.clone()),
             task_id: control_task_id.clone(),
-            thread_id: control_task_id.as_ref().map(|_| {
-                item.thread_id.clone().unwrap_or_else(|| {
-                    task.default_thread_id
-                        .clone()
-                        .unwrap_or_else(|| task.id.clone())
-                })
-            }),
+            thread_id: control_thread_id.clone(),
             review_lifecycle: github_review_lifecycle,
         }));
     } else if github.is_some() && !bundled_control_tools {
@@ -3765,6 +3768,7 @@ struct RunnerCallback<'a> {
     container_runtime: &'a str,
     proxied: bool,
     collaboration_token: Option<&'a str>,
+    thread_id: Option<&'a str>,
 }
 
 #[cfg(test)]
@@ -3789,6 +3793,7 @@ fn xpressclaw_control_mcp_server(
             container_runtime,
             proxied: false,
             collaboration_token: None,
+            thread_id: None,
         },
     )
 }
@@ -3827,6 +3832,9 @@ fn xpressclaw_control_mcp_server_for_context(
     }
     if let Some(task_id) = task_id {
         env.push(EnvVariable::new("XPRESSCLAW_TASK_ID", task_id));
+        if let Some(thread_id) = callback.thread_id {
+            env.push(EnvVariable::new("XPRESSCLAW_THREAD_ID", thread_id));
+        }
     }
     if let Some(conversation_id) = conversation_id {
         env.push(EnvVariable::new(
@@ -5893,6 +5901,7 @@ mod tests {
                 container_runtime: "docker",
                 proxied: false,
                 collaboration_token: None,
+                thread_id: Some("thread-1"),
             },
         );
         let McpServer::Stdio(control) = control else {
@@ -5900,6 +5909,9 @@ mod tests {
         };
         assert!(control.env.iter().any(|variable| {
             variable.name == "XPRESSCLAW_REPOSITORY" && variable.value == "/workspace/product"
+        }));
+        assert!(control.env.iter().any(|variable| {
+            variable.name == "XPRESSCLAW_THREAD_ID" && variable.value == "thread-1"
         }));
 
         let github = github::mcp_server(&github::GithubMcpContext {
@@ -8090,6 +8102,7 @@ flows:
                 container_runtime: "docker",
                 proxied: false,
                 collaboration_token: None,
+                thread_id: None,
             },
         ) else {
             panic!("stdio");

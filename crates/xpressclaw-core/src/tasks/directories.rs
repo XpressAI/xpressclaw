@@ -56,8 +56,17 @@ pub fn list(db: &Database, task: &str, agent: &str) -> Result<Vec<Directory>> {
     db.with_conn(|conn| {
         let mut stmt = conn.prepare(
             "SELECT d.id, d.path, d.files, d.notice FROM task_directories d
-             JOIN tasks t ON t.id=d.task_id AND t.agent_id=d.agent_id
-             WHERE d.task_id=?1 AND d.agent_id=?2 ORDER BY d.path",
+             JOIN tasks t ON t.id=d.task_id
+             WHERE d.task_id=?1 AND d.agent_id=?2
+               AND (
+                   t.agent_id=d.agent_id
+                   OR EXISTS (
+                       SELECT 1 FROM task_threads th
+                       WHERE th.task_id=d.task_id AND th.agent_id=d.agent_id
+                         AND th.status NOT IN ('cancelled')
+                   )
+               )
+             ORDER BY d.path",
         )?;
         let mut rows = stmt.query(params![task, agent])?;
         let mut directories = vec![];
@@ -76,10 +85,25 @@ pub fn list(db: &Database, task: &str, agent: &str) -> Result<Vec<Directory>> {
 fn running_attempt(db: &Database, task: &str, agent: &str) -> Result<String> {
     db.with_conn(|conn| {
         conn.query_row(
-            "SELECT a.id FROM work_attempts a JOIN tasks t ON t.id=a.task_id AND t.agent_id=a.session_id
-             WHERE a.task_id=?1 AND a.session_id=?2 AND a.status='running' LIMIT 1",
-            params![task, agent], |row| row.get(0)
-        ).optional()?.ok_or_else(|| Error::Task("Register a directory from the assigned task's running turn".into()))
+            "SELECT a.id FROM work_attempts a
+             JOIN tasks t ON t.id=a.task_id
+             WHERE a.task_id=?1 AND a.session_id=?2 AND a.status='running'
+               AND (
+                   t.agent_id=a.session_id
+                   OR EXISTS (
+                       SELECT 1 FROM task_threads th
+                       WHERE th.task_id=a.task_id AND th.agent_id=a.session_id
+                         AND th.status NOT IN ('cancelled')
+                   )
+               )
+             LIMIT 1",
+            params![task, agent],
+            |row| row.get(0),
+        )
+        .optional()?
+        .ok_or_else(|| {
+            Error::Task("Register a directory from the assigned task's running turn".into())
+        })
     })
 }
 
@@ -145,8 +169,19 @@ fn save_registration(
     db.with_conn(|conn| {
         let tx = conn.unchecked_transaction()?;
         let running: bool = tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM work_attempts a JOIN tasks t ON t.id=a.task_id AND t.agent_id=a.session_id
-             WHERE a.id=?1 AND a.task_id=?2 AND a.session_id=?3 AND a.status='running')",
+            "SELECT EXISTS(
+                SELECT 1 FROM work_attempts a
+                JOIN tasks t ON t.id=a.task_id
+                WHERE a.id=?1 AND a.task_id=?2 AND a.session_id=?3 AND a.status='running'
+                  AND (
+                      t.agent_id=a.session_id
+                      OR EXISTS (
+                          SELECT 1 FROM task_threads th
+                          WHERE th.task_id=a.task_id AND th.agent_id=a.session_id
+                            AND th.status NOT IN ('cancelled')
+                      )
+                  )
+            )",
             params![attempt, task, agent], |row| row.get(0))?;
         if !running { return Err(Error::Task("The registering turn has ended".into())); }
         let existing: Option<String> = tx.query_row("SELECT id FROM task_directories WHERE task_id=?1 AND agent_id=?2 AND path=?3",
@@ -407,5 +442,33 @@ mod tests {
                 .collect::<Vec<_>>(),
             ["committed.rs", "followup.rs"]
         );
+    }
+
+    #[test]
+    fn secondary_thread_agent_can_register_and_list_task_directories() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("db");
+        let db = Database::open(&path).unwrap();
+        db.conn().execute_batch("
+            INSERT INTO agents(id,name,backend,config) VALUES ('planner','P','native','{}'),('coder','C','native','{}');
+            INSERT INTO logical_sessions(id,agent_id) VALUES ('planner','planner'),('coder','coder');
+            INSERT INTO tasks(id,title,status,agent_id) VALUES ('task','Build','in_progress','planner');
+            INSERT INTO task_threads(id,task_id,title,kind,agent_id,status) VALUES ('coder-thread','task','Implement','thread','coder','in_progress');
+            INSERT INTO work_attempts(id,session_id,task_id,thread_id,runner,status) VALUES ('coder-run','coder','task','coder-thread','test','running');"
+        ).unwrap();
+        assert_eq!(running_attempt(&db, "task", "coder").unwrap(), "coder-run");
+        let saved = save_registration(
+            &db,
+            "task",
+            "coder",
+            "coder-run",
+            registration("/tmp/coder-checkout", "base"),
+        )
+        .unwrap();
+        let id = saved["id"].as_str().unwrap();
+        save_changes(&db, id, "coder-run", changed("src/lib.rs"), true).unwrap();
+        let listed = list(&db, "task", "coder").unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].files[0].path, "src/lib.rs");
     }
 }
