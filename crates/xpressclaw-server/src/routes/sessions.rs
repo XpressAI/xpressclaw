@@ -549,6 +549,12 @@ async fn cancel_attempt(
             .ensure_locally_managed(task_id)
             .map_err(bad_request)?;
     }
+    if matches!(
+        attempt.status.as_str(),
+        "completed" | "failed" | "cancelled" | "interrupted"
+    ) {
+        return Ok(Json(json!(attempt)));
+    }
     let cancelled = sessions
         .transition_attempt(
             &attempt_id,
@@ -562,36 +568,42 @@ async fn cancel_attempt(
         return Ok(Json(json!(cancelled)));
     }
 
-    state.elicitations.cancel_attempt(&attempt_id);
-    let mut container_stopped = cancelled.container_id.is_none();
-    if let Some(docker) = state.docker().await {
-        container_stopped = docker.stop_preserving(&cancelled.session_id).await.is_ok();
-    }
-    if container_stopped {
-        let _ = sessions.clear_container(&attempt_id);
-    }
-    // The running queue row is the lease on the shared Agent container.
-    // Release it only after the retained environment has stopped.
     state
-        .db
-        .with_conn(|conn| {
-            if let Some(queue_id) = cancelled.queue_id {
-                conn.execute(
-                    "UPDATE task_queue SET status = 'failed', completed_at = CURRENT_TIMESTAMP,
-                        harness_response = 'cancelled by user' WHERE id = ?1",
-                    [queue_id],
-                )?;
-            }
-            if let Some(task_id) = cancelled.task_id.as_deref() {
-                conn.execute(
-                    "UPDATE tasks SET status = 'cancelled', completed_at = CURRENT_TIMESTAMP,
-                        updated_at = CURRENT_TIMESTAMP WHERE id = ?1",
-                    [task_id],
-                )?;
-            }
-            Ok::<_, xpressclaw_core::error::Error>(())
-        })
+        .cleanup_cancelled_attempts(std::slice::from_ref(&cancelled), "cancelled by user")
+        .await
         .map_err(internal_error)?;
+    if let Some(task_id) = cancelled.task_id.as_deref() {
+        // Keep the legacy single-turn cancellation behavior only when the
+        // cancelled attempt is still the last work on a single-thread task.
+        let closed = state
+            .db
+            .with_conn(|conn| {
+                conn.execute(
+                    "UPDATE tasks SET status = 'cancelled', completed_at = NULL,
+                     updated_at = CURRENT_TIMESTAMP
+                 WHERE id = ?1 AND status NOT IN ('completed','cancelled')
+                   AND (SELECT COUNT(*) FROM task_threads WHERE task_id = ?1) <= 1
+                   AND NOT EXISTS (SELECT 1 FROM task_queue WHERE task_id = ?1
+                       AND attempt_id IS NOT ?2 AND status IN ('queued','running'))
+                   AND NOT EXISTS (SELECT 1 FROM work_attempts WHERE task_id = ?1
+                       AND (status IN ('queued','preparing','running','waiting_for_input','review')
+                         OR rowid > (SELECT rowid FROM work_attempts WHERE id = ?2)))
+                   AND NOT EXISTS (SELECT 1 FROM task_pull_requests WHERE task_id = ?1
+                       AND status IN ('waiting','attention'))",
+                    [task_id, attempt_id.as_str()],
+                )
+            })
+            .map_err(internal_error)?;
+        if closed == 0 {
+            TaskBoard::new(state.db.clone())
+                .refresh_execution_status(
+                    task_id,
+                    xpressclaw_core::tasks::board::TaskStatus::Pending,
+                )
+                .map_err(internal_error)?;
+        }
+    }
+    let _ = sessions.refresh_status(&cancelled.session_id);
     Ok(Json(json!(cancelled)))
 }
 

@@ -452,12 +452,14 @@ export async function updatePullRequestRegistration(
 ) {
   const controlPlane = environment.XPRESSCLAW_URL?.replace(/\/$/, '');
   const taskId = environment.XPRESSCLAW_TASK_ID;
+  const threadId = environment.XPRESSCLAW_THREAD_ID;
   const agentId = environment.XPRESSCLAW_AGENT_ID;
   const controlToken = environment.XPRESSCLAW_CONTROL_TOKEN;
   if (!controlPlane || !taskId || !agentId) {
     throw new Error('XpressClaw did not provide task review-lifecycle context');
   }
   const body = { phase, agent_id: agentId };
+  if (threadId) body.thread_id = threadId;
   if (url) body.url = url;
   if (registrationId) body.registration_id = registrationId;
   if (registrationKeyValue) body.registration_key = registrationKeyValue;

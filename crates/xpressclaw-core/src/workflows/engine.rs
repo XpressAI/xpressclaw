@@ -1615,6 +1615,15 @@ impl WorkflowEngine {
         task_status: &str,
         task_output: &str,
     ) -> Result<()> {
+        // A workflow cancellation can emit an idle callback for a shared task.
+        // It must not finish another workflow while a thread awaits input.
+        if task_status == "completed"
+            && self.db.with_conn(|conn| {
+                crate::tasks::threads::TaskThreadManager::has_pending_input(conn, task_id, None)
+            })?
+        {
+            return Ok(());
+        }
         let executions = self.instances.find_running_executions_by_task(task_id)?;
         let mut errors = Vec::new();
         for execution in executions {
@@ -1638,9 +1647,9 @@ impl WorkflowEngine {
         }
     }
 
-    /// Complete only the same-task continuation that owns this response
-    /// attempt. Other queued responses on the source task must not delay the
-    /// workflow or become its output.
+    /// Deliver a continuation's own response immediately. A failure may also
+    /// release a source gate or an unanswered continuation on the same thread
+    /// once that thread has no remaining responses.
     pub fn on_attempt_completed(
         &self,
         task_id: &str,
@@ -1655,16 +1664,29 @@ impl WorkflowEngine {
         };
         let executions = self.instances.find_running_executions_by_task(task_id)?;
         let mut errors = Vec::new();
-        for execution in executions
-            .into_iter()
-            .filter(|execution| execution.continuation_attempt_id.as_deref() == Some(attempt_id))
-        {
+        for execution in executions {
+            let owned = execution.continuation_attempt_id.as_deref() == Some(attempt_id);
+            if !owned {
+                if attempt_status != "failed" {
+                    continue;
+                }
+                // An answer can be queued before the question commits. In that
+                // case the workflow still points to the question's attempt.
+                let Some((latest, status)) =
+                    self.latest_attempt_on_idle_thread(&execution.id, task_id)?
+                else {
+                    continue;
+                };
+                if latest != attempt_id || status != "failed" {
+                    continue;
+                }
+            }
             if let Err(error) = self.on_execution_task_completed(
                 &execution,
                 task_id,
                 task_status,
                 attempt_output,
-                Some(attempt_id),
+                owned.then_some(attempt_id),
             ) {
                 errors.push(format!("{}: {error}", execution.instance_id));
             }
@@ -2304,84 +2326,106 @@ impl WorkflowEngine {
         Ok(Some((status.to_string(), output)))
     }
 
+    /// Scope both the latest attempt and the check for surviving work to
+    /// this execution. A running queue row can still hold a container lease
+    /// after its attempt has terminated.
+    fn latest_attempt_on_idle_thread(
+        &self,
+        execution_id: &str,
+        task_id: &str,
+    ) -> Result<Option<(String, String)>> {
+        self.db.with_conn(|conn| {
+            conn.query_row(
+                "WITH owner AS (
+                     SELECT t.id AS task_id, COALESCE(t.default_thread_id, t.id) AS default_thread_id,
+                            COALESCE(e.thread_id, owned.thread_id, t.default_thread_id, t.id) AS thread_id
+                     FROM workflow_step_executions e
+                     JOIN tasks t ON t.id = e.task_id
+                     LEFT JOIN work_attempts owned ON owned.id = e.continuation_attempt_id
+                         AND owned.task_id = t.id
+                     WHERE e.id = ?1 AND t.id = ?2
+                 )
+                 SELECT a.id, a.status FROM owner o JOIN work_attempts a ON a.task_id = o.task_id
+                 WHERE COALESCE(a.thread_id, o.default_thread_id) = o.thread_id
+                   AND NOT EXISTS (
+                       SELECT 1 FROM task_queue q WHERE q.task_id = o.task_id
+                         AND COALESCE(q.thread_id, o.default_thread_id) = o.thread_id
+                         AND q.status IN ('queued','running')
+                   )
+                   AND NOT EXISTS (
+                       SELECT 1 FROM work_attempts active WHERE active.task_id = o.task_id
+                         AND COALESCE(active.thread_id, o.default_thread_id) = o.thread_id
+                         AND active.status IN ('queued','preparing','running','waiting_for_input','review')
+                   )
+                 ORDER BY a.rowid DESC LIMIT 1",
+                rusqlite::params![execution_id, task_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            ).optional().map_err(Error::from)
+        })
+    }
+
     /// Recover the completion status delivered to a workflow. Explicit task
     /// terminal states take precedence over older execution/attempt history;
     /// failed dispatches use `blocked`, leaving `cancelled` unambiguous.
-    fn recoverable_task_status(
+    fn recoverable_task_completion(
         &self,
         task_id: &str,
         task_status: &str,
-        execution_status: Option<&str>,
-    ) -> Result<Option<String>> {
-        if task_status == "completed" {
-            return Ok(Some("completed".into()));
+        execution: &StepExecution,
+    ) -> Result<Option<(String, String)>> {
+        let terminal = |status: &str| {
+            Some((
+                status.to_string(),
+                execution
+                    .output
+                    .clone()
+                    .unwrap_or_else(|| self.completed_task_output(task_id)),
+            ))
+        };
+        if matches!(task_status, "completed" | "cancelled") {
+            return Ok(terminal(task_status));
         }
-        if task_status == "cancelled" {
-            return Ok(Some("cancelled".into()));
+        if matches!(execution.status.as_str(), "failed" | "cancelled") {
+            return Ok(terminal(&execution.status));
         }
-        match execution_status {
-            Some("failed") => return Ok(Some("failed".into())),
-            Some("cancelled") => return Ok(Some("cancelled".into())),
-            _ => {}
-        }
-        if task_status == "in_progress" && !self.task_has_active_response(task_id)? {
-            let latest_attempt_status = self.db.with_conn(|conn| {
-                conn.query_row(
-                    "SELECT status FROM work_attempts
-                     WHERE task_id = ?1 ORDER BY rowid DESC LIMIT 1",
-                    [task_id],
-                    |row| row.get::<_, String>(0),
-                )
-                .optional()
-                .map_err(Error::from)
-            })?;
-            if latest_attempt_status.as_deref() == Some("completed") {
-                let output = self.completed_task_output(task_id);
-                if crate::workers::native::needs_user_input(&output) {
-                    TaskBoard::new(self.db.clone()).update_status(
-                        task_id,
-                        "waiting_for_input",
-                        None,
-                    )?;
-                    return Ok(None);
-                }
-                let board = TaskBoard::new(self.db.clone());
-                let completed = board.complete_and_roll_up_with(task_id, None, |completed| {
-                    let output = self.completed_task_output(&completed.id);
-                    if let Err(error) = self.on_task_completed(&completed.id, "completed", &output)
-                    {
-                        warn!(
-                            task_id = completed.id,
-                            error = %error,
-                            "failed to advance recovered workflow before task roll-up"
-                        );
-                    }
-                    Ok(())
-                })?;
-                if completed.iter().any(|task| task.id == task_id)
-                    && board.get(task_id)?.status == crate::tasks::board::TaskStatus::Completed
-                {
-                    return Ok(Some("completed".into()));
-                }
-            }
+        if !matches!(task_status, "blocked" | "in_progress") {
             return Ok(None);
         }
-        if task_status == "blocked" && !self.task_has_active_response(task_id)? {
-            let latest_attempt_status = self.db.with_conn(|conn| {
-                conn.query_row(
-                    "SELECT status FROM work_attempts
-                     WHERE task_id = ?1 ORDER BY rowid DESC LIMIT 1",
-                    [task_id],
-                    |row| row.get::<_, String>(0),
-                )
-                .optional()
-                .map_err(Error::from)
+        let Some((id, status)) = self.latest_attempt_on_idle_thread(&execution.id, task_id)? else {
+            return Ok(None);
+        };
+        if task_status == "blocked" && matches!(status.as_str(), "failed" | "interrupted") {
+            return self.terminal_attempt_completion(&id);
+        }
+        if task_status == "in_progress"
+            && status == "completed"
+            && !self.task_has_active_response(task_id)?
+        {
+            let output = self.completed_task_output(task_id);
+            if crate::workers::native::needs_user_input(&output) {
+                TaskBoard::new(self.db.clone()).update_status(
+                    task_id,
+                    "waiting_for_input",
+                    None,
+                )?;
+                return Ok(None);
+            }
+            let board = TaskBoard::new(self.db.clone());
+            let completed = board.complete_and_roll_up_with(task_id, None, |completed| {
+                let output = self.completed_task_output(&completed.id);
+                if let Err(error) = self.on_task_completed(&completed.id, "completed", &output) {
+                    warn!(
+                        task_id = completed.id,
+                        error = %error,
+                        "failed to advance recovered workflow before task roll-up"
+                    );
+                }
+                Ok(())
             })?;
-            if matches!(
-                latest_attempt_status.as_deref(),
-                Some("failed" | "interrupted")
-            ) {
-                return Ok(Some("failed".into()));
+            if completed.iter().any(|task| task.id == task_id)
+                && board.get(task_id)?.status == crate::tasks::board::TaskStatus::Completed
+            {
+                return Ok(terminal("completed"));
             }
         }
         Ok(None)
@@ -2539,8 +2583,8 @@ impl WorkflowEngine {
                     match board.get(task_id) {
                         Ok(task) => {
                             let status = task.status.as_str();
-                            if let Some(status) =
-                                self.recoverable_task_status(task_id, status, Some(&exec.status))?
+                            if let Some((status, output)) =
+                                self.recoverable_task_completion(task_id, status, exec)?
                             {
                                 info!(
                                     instance_id = instance.id.as_str(),
@@ -2548,8 +2592,16 @@ impl WorkflowEngine {
                                     task_status = status.as_str(),
                                     "recovering terminal task for workflow"
                                 );
-                                let output = self.completed_task_output(task_id);
-                                if let Err(e) = self.on_task_completed(task_id, &status, &output) {
+                                // A failure belongs to this execution's thread. Explicit
+                                // completion and cancellation still apply to the task.
+                                let result = if status == "failed" {
+                                    self.on_execution_task_completed(
+                                        exec, task_id, &status, &output, None,
+                                    )
+                                } else {
+                                    self.on_task_completed(task_id, &status, &output)
+                                };
+                                if let Err(e) = result {
                                     error!(
                                         instance_id = instance.id.as_str(),
                                         task_id = task_id.as_str(),
@@ -2704,15 +2756,11 @@ impl WorkflowEngine {
             }) {
                 if let Some(task_id) = execution.task_id.as_deref() {
                     if let Ok(task) = board.get(task_id) {
-                        if let Some(status) = self.recoverable_task_status(
+                        if let Some((status, output)) = self.recoverable_task_completion(
                             task_id,
                             task.status.as_str(),
-                            Some(&execution.status),
+                            execution,
                         )? {
-                            let output = execution
-                                .output
-                                .clone()
-                                .unwrap_or_else(|| self.completed_task_output(task_id));
                             if let Err(error) = self.on_execution_task_completed(
                                 execution,
                                 task_id,
@@ -3813,6 +3861,16 @@ flows:
 
     #[test]
     fn cancelling_a_parked_continuation_restores_the_source_task() {
+        check_parked_continuation_cancellation(false);
+    }
+
+    #[test]
+    fn cancelling_a_parked_continuation_preserves_unanswered_thread_on_the_source() {
+        check_parked_continuation_cancellation(true);
+    }
+
+    fn check_parked_continuation_cancellation(with_sibling: bool) {
+        use crate::tasks::threads::{TaskThreadManager, UpdateTaskThread};
         let (db, engine) = setup();
         let workflow_id = create_workflow(
             &db,
@@ -3909,15 +3967,44 @@ flows:
             TaskBoard::new(db.clone()).get(&task.id).unwrap().status,
             crate::tasks::board::TaskStatus::WaitingForInput
         );
+        let threads = TaskThreadManager::new(db.clone());
+        let sibling = with_sibling.then(|| {
+            let branch = threads.create(&task.id, &Default::default()).unwrap();
+            threads
+                .update(
+                    &task.id,
+                    &branch.id,
+                    &UpdateTaskThread {
+                        status: Some("waiting_for_input".into()),
+                        ..Default::default()
+                    },
+                )
+                .unwrap()
+        });
         let cancellation = engine
             .cancel_instance(&instance_id, "Workflow cancelled by user")
             .unwrap();
 
         assert!(cancellation.cancelled_attempts.is_empty());
-        assert_eq!(
-            TaskBoard::new(db.clone()).get(&task.id).unwrap().status,
-            crate::tasks::board::TaskStatus::Completed
-        );
+        let restored_thread = threads
+            .get_for_task(&task.id, task.default_thread_id.as_deref().unwrap())
+            .unwrap();
+        let source = TaskBoard::new(db.clone()).get(&task.id).unwrap();
+        if let Some(sibling) = sibling {
+            assert_eq!(
+                source.status,
+                crate::tasks::board::TaskStatus::WaitingForInput
+            );
+            assert_eq!(
+                threads.get(&sibling.id).unwrap().status,
+                "waiting_for_input"
+            );
+            assert_eq!(restored_thread.status, "idle");
+        } else {
+            assert_eq!(source.status, crate::tasks::board::TaskStatus::Completed);
+            assert_eq!(restored_thread.status, "completed");
+        }
+        assert!(restored_thread.active_attempt_id.is_none());
         assert_eq!(
             sessions.get_attempt(&question_attempt_id).unwrap().status,
             "completed"
@@ -4282,6 +4369,11 @@ flows:
             TaskBoard::new(db.clone()).get(&task.id).unwrap().status,
             crate::tasks::board::TaskStatus::Blocked
         );
+        let restored_thread = crate::tasks::threads::TaskThreadManager::new(db.clone())
+            .get_for_task(&task.id, task.default_thread_id.as_deref().unwrap())
+            .unwrap();
+        assert_eq!(restored_thread.status, "blocked");
+        assert!(restored_thread.active_attempt_id.is_none());
         assert_eq!(
             SessionManager::new(db.clone())
                 .get_attempt(&continuation_attempt_id)

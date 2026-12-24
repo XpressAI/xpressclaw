@@ -54,7 +54,7 @@ use crate::repositories::{
     AgentRepositoryManager, RepositoryBoundaryResult, RepositoryInspection,
 };
 use crate::sessions::SessionManager;
-use crate::tasks::board::{Task, TaskBoard};
+use crate::tasks::board::{Task, TaskBoard, TaskStatus};
 use crate::tasks::conversation::{FinalAssistantAttempt, PromptImageAttachment, TaskConversation};
 use crate::tasks::queue::{QueueItem, TaskQueue};
 use crate::visualizations::{
@@ -1092,6 +1092,7 @@ async fn execute_conversation_turn_once(
                 container_runtime: docker.runtime(),
                 proxied: config.proxy.applies_to(agent.runner.proxy),
                 collaboration_token: collaboration_token.as_deref(),
+                thread_id: None,
             },
         ));
     }
@@ -1111,6 +1112,7 @@ async fn execute_conversation_turn_once(
             workspace: repository.container_bootstrap.clone(),
             active_repository: repository.active.then(|| repository.container_root.clone()),
             task_id: None,
+            thread_id: None,
             review_lifecycle: false,
         }));
     }
@@ -1402,12 +1404,13 @@ fn conversation_prompt_boundary(
                 &turn.agent_id,
                 trigger_message_id,
             ),
-            AcpSessionStart::Resume(_) | AcpSessionStart::Fork(_) => queue
-                .last_terminal_trigger_before(
-                    &turn.conversation_id,
-                    &turn.agent_id,
-                    trigger_message_id,
-                ),
+            AcpSessionStart::Resume(_)
+            | AcpSessionStart::Fork(_)
+            | AcpSessionStart::IsolatedFork(_) => queue.last_terminal_trigger_before(
+                &turn.conversation_id,
+                &turn.agent_id,
+                trigger_message_id,
+            ),
         },
         None => Ok(None),
     }
@@ -1737,7 +1740,11 @@ async fn execute_item_once(runtime: NativeAttemptRuntime, item: QueueItem) -> Re
     // Picker choices are task preferences, not message payload. Freeze them
     // before asynchronous preparation; edits during this turn belong to the
     // next dispatch. No queue or automatic-continuation fencing is needed.
-    let picker_preferences = crate::tasks::controls::preferences(&db, &item.task_id)?;
+    let picker_preferences = crate::tasks::controls::preferences_for_thread(
+        &db,
+        &item.task_id,
+        item.thread_id.as_deref(),
+    )?;
     let (_runtime_lifecycle_guard, config, repository) = prepare_repository_for_turn(
         &db,
         &config_source,
@@ -1755,16 +1762,55 @@ async fn execute_item_once(runtime: NativeAttemptRuntime, item: QueueItem) -> Re
         .ok_or_else(|| Error::AgentNotFound {
             name: item.agent_id.clone(),
         })?;
-    let workflow_command = crate::workflows::commands::for_task(&db, &item.task_id)?;
+    let resolved_thread_id = {
+        let default_tid: String = db
+            .with_conn(|conn| {
+                conn.query_row(
+                    "SELECT COALESCE(default_thread_id, id) FROM tasks WHERE id = ?1",
+                    [&item.task_id],
+                    |row| row.get(0),
+                )
+            })
+            .unwrap_or_else(|_| item.task_id.clone());
+        item.thread_id.clone().unwrap_or(default_tid)
+    };
+    let workflow_command =
+        crate::workflows::commands::for_task(&db, &item.task_id)?.filter(|command| {
+            db.with_conn(|conn| {
+                conn.query_row(
+                    "SELECT EXISTS(
+                         SELECT 1
+                         FROM workflow_step_executions e
+                         JOIN tasks t ON t.id = e.task_id
+                         LEFT JOIN task_threads th
+                           ON th.id = COALESCE(e.thread_id, t.default_thread_id, t.id)
+                          AND th.task_id = t.id
+                         WHERE e.id = ?1
+                           AND e.task_id = ?2
+                           AND COALESCE(e.thread_id, t.default_thread_id, t.id) = ?3
+                           AND COALESCE(th.agent_id, t.agent_id) = ?4
+                     )",
+                    rusqlite::params![
+                        command.execution_id,
+                        item.task_id,
+                        resolved_thread_id,
+                        item.agent_id
+                    ],
+                    |row| row.get::<_, bool>(0),
+                )
+            })
+            .unwrap_or(false)
+        });
     let connected_command =
         crate::connect::ConnectJournal::new(db.clone()).command_for_execution(attempt_id)?;
     let connected = connected_command.is_some();
     let kind = resolve_runner_kind(agent)?;
     let session_start = session_start(&db, &item, &kind)?;
-    let requested_session_config = requested_session_config(
+    let requested_session_config = requested_session_config_for_thread(
         &db,
         agent,
         &item.task_id,
+        item.thread_id.as_deref(),
         &kind,
         picker_preferences.as_ref(),
     )?;
@@ -1809,7 +1855,7 @@ async fn execute_item_once(runtime: NativeAttemptRuntime, item: QueueItem) -> Re
     let control_task_id = continuation_task_id(&task).map(str::to_owned);
     let github_review_lifecycle =
         !connected && control_task_id.is_some() && github_review_lifecycle_enabled(&task);
-    let _ = board.update_status(&item.task_id, "in_progress", Some(&item.agent_id));
+    board.refresh_execution_status(&item.task_id, TaskStatus::InProgress)?;
 
     if let AcpSessionStart::Resume(native_session_id) = &session_start {
         sessions.set_native_session(attempt_id, native_session_id)?;
@@ -1906,6 +1952,13 @@ async fn execute_item_once(runtime: NativeAttemptRuntime, item: QueueItem) -> Re
     let presentation_runtime = presentation_runtime_available(&docker, &spec.image).await;
     let presentation_support =
         configure_codex_presentations(&kind, presentation_runtime, &mut spec.environment)?;
+    let control_thread_id = control_task_id.as_ref().map(|_| {
+        item.thread_id.clone().unwrap_or_else(|| {
+            task.default_thread_id
+                .clone()
+                .unwrap_or_else(|| task.id.clone())
+        })
+    });
     if bundled_control_tools
         && !agent
             .runner
@@ -1928,6 +1981,7 @@ async fn execute_item_once(runtime: NativeAttemptRuntime, item: QueueItem) -> Re
                 container_runtime: docker.runtime(),
                 proxied: config.proxy.applies_to(agent.runner.proxy),
                 collaboration_token: collaboration_token.as_deref(),
+                thread_id: control_thread_id.as_deref(),
             },
         ));
     }
@@ -1947,6 +2001,7 @@ async fn execute_item_once(runtime: NativeAttemptRuntime, item: QueueItem) -> Re
             workspace: repository.container_bootstrap.clone(),
             active_repository: repository.active.then(|| repository.container_root.clone()),
             task_id: control_task_id.clone(),
+            thread_id: control_thread_id.clone(),
             review_lifecycle: github_review_lifecycle,
         }));
     } else if github.is_some() && !bundled_control_tools {
@@ -2112,7 +2167,7 @@ async fn execute_item_once(runtime: NativeAttemptRuntime, item: QueueItem) -> Re
             return Ok(TurnOutcome::Finished);
         }
         if TaskConversation::new(db.clone())
-            .complete_final_assistant_attempt(FinalAssistantAttempt {
+            .complete_final_command_attempt(FinalAssistantAttempt {
                 task_id: &item.task_id,
                 queue_id: item.id,
                 attempt_id,
@@ -2129,8 +2184,9 @@ async fn execute_item_once(runtime: NativeAttemptRuntime, item: QueueItem) -> Re
             // Command output is data, so it must not enter the model's
             // user-question or review heuristics.
             advance_workflow_attempt(&db, &item.task_id, attempt_id, "completed", &output);
-            board.update_status(&item.task_id, "completed", Some(&item.agent_id))?;
-            advance_workflow(&db, &item.task_id, "completed", &output);
+            if board.complete_command_if_ready(&item.task_id)? {
+                advance_workflow(&db, &item.task_id, "completed", &output);
+            }
             sessions.refresh_status(&item.agent_id)?;
             publish_conversation_result(
                 &db,
@@ -2243,12 +2299,7 @@ async fn execute_item_once(runtime: NativeAttemptRuntime, item: QueueItem) -> Re
             "interrupted",
             "Agent interrupted to apply new guidance",
         );
-        let next_status = if queue.has_queued_for_task(&item.task_id)? {
-            "in_progress"
-        } else {
-            "pending"
-        };
-        board.update_status(&item.task_id, next_status, Some(&item.agent_id))?;
+        board.refresh_execution_status(&item.task_id, TaskStatus::Pending)?;
         sessions.refresh_status(&item.agent_id)?;
         return Ok(TurnOutcome::Finished);
     }
@@ -2345,7 +2396,7 @@ fn finish_terminal_dispatch_after_worker_exit(
 /// The callback may synchronously enqueue another fixed prompt, so the active-
 /// response snapshot must be taken afterwards. Source gates advance only from
 /// the ordered completion callback below, after review and subtask gates pass.
-fn finalize_successful_task_attempt(
+pub(super) fn finalize_successful_task_attempt(
     db: &Arc<Database>,
     task_id: &str,
     agent_id: &str,
@@ -2358,31 +2409,103 @@ fn finalize_successful_task_attempt(
     if !waiting_for_user {
         advance_workflow_attempt(db, task_id, attempt_id, "completed", output);
     }
+    if matches!(
+        board.get(task_id)?.status,
+        crate::tasks::board::TaskStatus::Completed | crate::tasks::board::TaskStatus::Cancelled
+    ) {
+        return Ok(Vec::new());
+    }
+    let (attempt_thread_id, thread_has_active): (Option<String>, bool) = db.with_conn(|conn| {
+        let default_thread_id: String = conn
+            .query_row(
+                "SELECT COALESCE(default_thread_id, id) FROM tasks WHERE id = ?1",
+                [task_id],
+                |row| row.get(0),
+            )
+            .optional()?
+            .unwrap_or_else(|| task_id.to_string());
+        let thread_id: String = conn
+            .query_row(
+                "SELECT COALESCE(thread_id, ?3)
+                 FROM work_attempts
+                 WHERE id = ?1 AND task_id = ?2",
+                rusqlite::params![attempt_id, task_id, default_thread_id],
+                |row| row.get(0),
+            )
+            .optional()?
+            .unwrap_or_else(|| default_thread_id.clone());
+        let has_active: bool = conn.query_row(
+            "SELECT EXISTS(
+                 SELECT 1 FROM task_queue
+                 WHERE task_id = ?1
+                   AND COALESCE(thread_id, ?3) = ?2
+                   AND status IN ('queued', 'running')
+             ) OR EXISTS(
+                 SELECT 1 FROM work_attempts
+                 WHERE task_id = ?1
+                   AND COALESCE(thread_id, ?3) = ?2
+                   AND status IN ('queued', 'preparing', 'running', 'waiting_for_input', 'review')
+             )",
+            rusqlite::params![task_id, thread_id, default_thread_id],
+            |row| row.get(0),
+        )?;
+        Ok::<_, Error>((Some(thread_id), has_active))
+    })?;
     let response_active = queue.has_active_response_for_task(task_id)?;
-    if !response_active && !waiting_for_user {
-        board.defer_reported_subtasks(task_id, "successful_attempt_completed")?;
+    if !thread_has_active && !waiting_for_user {
+        board.defer_reported_subtasks_for_thread(
+            task_id,
+            attempt_thread_id.as_deref(),
+            "successful_attempt_completed",
+        )?;
     }
     let review_gate =
         crate::workers::github_review::GithubReviewManager::new(db.clone()).gate(task_id)?;
-    if response_active {
-        board.update_status(task_id, "in_progress", Some(agent_id))?;
+    let (multi_thread_task, any_thread_waiting): (bool, bool) = db.with_conn(|conn| {
+        let multi: bool = conn.query_row(
+            "SELECT COUNT(*) > 1 FROM task_threads WHERE task_id = ?1",
+            [task_id],
+            |row| row.get(0),
+        )?;
+        let waiting =
+            crate::tasks::threads::TaskThreadManager::has_pending_input(conn, task_id, None)?;
+        Ok::<_, Error>((multi, waiting))
+    })?;
+    if response_active
+        || waiting_for_user
+        || any_thread_waiting
+        || matches!(
+            review_gate,
+            crate::workers::github_review::GithubReviewGate::Waiting
+                | crate::workers::github_review::GithubReviewGate::NeedsInput
+        )
+    {
+        board.refresh_execution_status(task_id, TaskStatus::InProgress)?;
         Ok(Vec::new())
-    } else if waiting_for_user {
-        board.update_status(task_id, "waiting_for_input", Some(agent_id))?;
-        Ok(Vec::new())
-    } else if review_gate == crate::workers::github_review::GithubReviewGate::Waiting {
-        board.update_status(task_id, "in_progress", Some(agent_id))?;
-        Ok(Vec::new())
-    } else if review_gate == crate::workers::github_review::GithubReviewGate::NeedsInput {
-        board.update_status(task_id, "waiting_for_input", Some(agent_id))?;
-        Ok(Vec::new())
+    } else if multi_thread_task {
+        // Multi-thread tasks normally remain open until the user or an attached
+        // workflow completes the overall work item (ADR-050). However, if the
+        // task had monitored pull requests and every one is now approved/merged
+        // (for instance when PR approval landed while a sibling thread was still
+        // finishing), re-evaluate completion now that the last attempt retired.
+        let pr_satisfied = crate::workers::github_review::GithubReviewManager::new(db.clone())
+            .has_satisfied_pull_requests(task_id)?;
+        if pr_satisfied && board.subtasks_complete(task_id)? {
+            board.complete_and_roll_up_with(task_id, None, |completed| {
+                advance_workflow(db, &completed.id, "completed", output);
+                Ok(())
+            })
+        } else {
+            board.refresh_execution_status(task_id, TaskStatus::InProgress)?;
+            Ok(Vec::new())
+        }
     } else if board.subtasks_complete(task_id)? {
         board.complete_and_roll_up_with(task_id, Some(agent_id), |completed| {
             advance_workflow(db, &completed.id, "completed", output);
             Ok(())
         })
     } else {
-        board.update_status(task_id, "in_progress", Some(agent_id))?;
+        board.refresh_execution_status(task_id, TaskStatus::InProgress)?;
         Ok(Vec::new())
     }
 }
@@ -2402,13 +2525,17 @@ fn fail_item(
             if finish_terminal_dispatch_after_worker_exit(db, item, &attempt.status)? {
                 return Ok(());
             }
-            let _ = sessions.transition_attempt(
+            let failed = sessions.transition_attempt(
                 attempt_id,
                 "failed",
                 "Work attempt failed",
                 None,
                 Some(message),
-            );
+            )?;
+            if failed.status != "failed" {
+                finish_terminal_dispatch_after_worker_exit(db, item, &failed.status)?;
+                return Ok(());
+            }
         }
     }
     let queue = TaskQueue::new(db.clone());
@@ -2417,30 +2544,20 @@ fn fail_item(
         "The worker could not complete this turn.\n\n{}",
         truncate(message, 2_000)
     );
-    if let Err(error) =
-        TaskConversation::new(db.clone()).add_message(&item.task_id, "assistant", &chat_message)
-    {
+    if let Err(error) = TaskConversation::new(db.clone()).add_message_for_thread_with_attempt(
+        &item.task_id,
+        item.thread_id.as_deref(),
+        item.attempt_id.as_deref(),
+        "assistant",
+        &chat_message,
+    ) {
         warn!(%error, task_id = item.task_id, "failed to persist native task failure");
     }
     if let Some(attempt_id) = item.attempt_id.as_deref() {
         advance_workflow_attempt(db, &item.task_id, attempt_id, "failed", message);
     }
     let board = TaskBoard::new(db.clone());
-    // An answer that raced a workflow question may own a separate attempt.
-    // Let any surviving response finish; otherwise the task-wide callback is
-    // the durable fallback that releases the still-owned question execution.
-    let response_active = queue
-        .has_active_response_for_task(&item.task_id)
-        .unwrap_or(false);
-    let _ = board.update_status(
-        &item.task_id,
-        if response_active {
-            "in_progress"
-        } else {
-            "blocked"
-        },
-        Some(&item.agent_id),
-    );
+    let _ = board.refresh_execution_status(&item.task_id, TaskStatus::Blocked);
     let _ = sessions.refresh_status(&item.agent_id);
     if let Some(conversation_id) = conversation_id(db, &item.task_id) {
         event_bus.send(
@@ -2451,9 +2568,6 @@ fn fail_item(
             },
         );
         event_bus.send(&conversation_id, ConversationEvent::Done);
-    }
-    if !response_active {
-        advance_workflow(db, &item.task_id, "failed", message);
     }
     Ok(())
 }
@@ -2641,13 +2755,15 @@ fn prepend_unresumed_interrupted_prompt(
     {
         return Ok(());
     }
+    let resolved_thread_id = item.thread_id.as_deref().unwrap_or(item.task_id.as_str());
     let previous_prompt: Option<String> = db.with_conn(|conn| {
         conn.query_row(
             "SELECT prompt FROM work_attempts
-             WHERE task_id = ?1 AND id != ?2 AND status = 'interrupted'
+             WHERE task_id = ?1 AND COALESCE(thread_id, task_id) = ?2
+               AND id != ?3 AND status = 'interrupted'
                AND native_session_id IS NULL AND prompt != ''
              ORDER BY COALESCE(completed_at, created_at) DESC, rowid DESC LIMIT 1",
-            rusqlite::params![item.task_id, attempt_id],
+            rusqlite::params![item.task_id, resolved_thread_id, attempt_id],
             |row| row.get(0),
         )
         .optional()
@@ -2698,6 +2814,11 @@ fn build_prompt(db: &Arc<Database>, item: &QueueItem, attempt_id: &str) -> Resul
     }
     let recovery = crate::tasks::delegation_notifications::prompt(db, &item.task_id, attempt_id)?;
     let task = TaskBoard::new(db.clone()).get(&item.task_id)?;
+    let thread_id = item
+        .thread_id
+        .as_deref()
+        .or(task.default_thread_id.as_deref())
+        .unwrap_or(&item.task_id);
     let (previous_trigger_message_id, previous_started, trigger_message_id) =
         db.with_conn(|conn| {
             let trigger_message_id = conn.query_row(
@@ -2708,7 +2829,9 @@ fn build_prompt(db: &Arc<Database>, item: &QueueItem, attempt_id: &str) -> Resul
             let previous = conn
                 .query_row(
                     "SELECT trigger_message_id, started_at FROM work_attempts
-                     WHERE task_id = ?1 AND id != ?2 AND started_at IS NOT NULL
+                     WHERE task_id = ?1
+                       AND COALESCE(thread_id, task_id) = ?5
+                       AND id != ?2 AND started_at IS NOT NULL
                        AND (?4 OR NOT (status = 'interrupted' AND native_session_id IS NULL))
                        AND (?3 IS NULL OR trigger_message_id IS NULL OR trigger_message_id < ?3)
                      ORDER BY trigger_message_id DESC, created_at DESC, rowid DESC LIMIT 1",
@@ -2716,7 +2839,8 @@ fn build_prompt(db: &Arc<Database>, item: &QueueItem, attempt_id: &str) -> Resul
                         item.task_id,
                         attempt_id,
                         trigger_message_id,
-                        recovery.is_some()
+                        recovery.is_some(),
+                        thread_id
                     ],
                     |row| Ok((row.get::<_, Option<i64>>(0)?, row.get::<_, String>(1)?)),
                 )
@@ -2730,13 +2854,15 @@ fn build_prompt(db: &Arc<Database>, item: &QueueItem, attempt_id: &str) -> Resul
                 trigger_message_id,
             ))
         })?;
-    let pending_user_messages = TaskConversation::new(db.clone()).get_user_messages_for_attempt(
-        &item.task_id,
-        previous_trigger_message_id,
-        previous_started.as_deref(),
-        trigger_message_id,
-        Some(attempt_id),
-    )?;
+    let pending_user_messages = TaskConversation::new(db.clone())
+        .get_user_messages_for_attempt_in_thread(
+            &item.task_id,
+            Some(thread_id),
+            previous_trigger_message_id,
+            previous_started.as_deref(),
+            trigger_message_id,
+            Some(attempt_id),
+        )?;
     if recovery.is_some() || !pending_user_messages.is_empty() {
         let guidance = pending_user_messages
             .iter()
@@ -2792,9 +2918,18 @@ fn build_prompt(db: &Arc<Database>, item: &QueueItem, attempt_id: &str) -> Resul
 fn session_start(db: &Arc<Database>, item: &QueueItem, runner: &str) -> Result<AcpSessionStart> {
     let board = TaskBoard::new(db.clone());
     let task = board.get(&item.task_id)?;
+    let thread_id = item
+        .thread_id
+        .as_deref()
+        .or(task.default_thread_id.as_deref())
+        .unwrap_or(&item.task_id);
+    let thread = crate::tasks::threads::TaskThreadManager::new(db.clone())
+        .get_for_task(&item.task_id, thread_id)
+        .ok();
+    let sessions = SessionManager::new(db.clone());
 
-    let task_session = SessionManager::new(db.clone())
-        .task_control_attempt(&item.task_id, &item.agent_id, runner, false)?
+    let thread_session = sessions
+        .thread_control_attempt(thread_id, &item.agent_id, runner, false)?
         .and_then(|attempt| attempt.native_session_id.map(|native| (attempt.id, native)));
 
     let project_session: Option<(String, String)> = db.with_conn(|conn| {
@@ -2811,31 +2946,81 @@ fn session_start(db: &Arc<Database>, item: &QueueItem, runner: &str) -> Result<A
         .optional()
         .map_err(Error::from)
     })?;
-    if let Some((task_attempt_id, task_session_id)) = task_session {
+    if let Some((thread_attempt_id, thread_session_id)) = thread_session {
         return if project_session
             .as_ref()
-            .is_some_and(|(project_attempt_id, _)| project_attempt_id != &task_attempt_id)
+            .is_some_and(|(project_attempt_id, _)| project_attempt_id != &thread_attempt_id)
         {
-            Ok(AcpSessionStart::Fork(task_session_id))
+            Ok(AcpSessionStart::Fork(thread_session_id))
         } else {
-            Ok(AcpSessionStart::Resume(task_session_id))
+            Ok(AcpSessionStart::Resume(thread_session_id))
         };
     }
 
-    if let Some(fork_source_task_id) = task
-        .context
+    if let Some(fork_source_thread_id) = thread
         .as_ref()
-        .and_then(|context| context.get("fork_source_task_id"))
-        .and_then(Value::as_str)
+        .and_then(|t| t.fork_source_thread_id.as_deref())
         .map(str::trim)
         .filter(|id| !id.is_empty())
     {
-        let source_session = SessionManager::new(db.clone()).task_fork_source_session(
-            fork_source_task_id,
-            &item.agent_id,
-            runner,
-        )?;
-        return Ok(source_session.map_or(AcpSessionStart::New, AcpSessionStart::Fork));
+        let source_session =
+            sessions.thread_fork_source_session(fork_source_thread_id, &item.agent_id, runner)?;
+        return Ok(source_session.map_or(AcpSessionStart::New, AcpSessionStart::IsolatedFork));
+    }
+
+    let thread_start_new = thread
+        .as_ref()
+        .and_then(|t| t.context.as_ref())
+        .and_then(|context| context.get("session_mode"))
+        .and_then(Value::as_str)
+        == Some("new");
+    if thread_start_new {
+        return Ok(AcpSessionStart::New);
+    }
+
+    let is_default_thread = thread
+        .as_ref()
+        .map(|t| {
+            t.id == task
+                .default_thread_id
+                .as_deref()
+                .unwrap_or(task.id.as_str())
+        })
+        .unwrap_or(true);
+    if !is_default_thread {
+        // Non-fork secondary threads with no saved local session start fresh
+        // rather than inheriting another unrelated project conversation.
+        return Ok(AcpSessionStart::New);
+    }
+    if is_default_thread {
+        if let Some(fork_source_thread_id) = task
+            .context
+            .as_ref()
+            .and_then(|context| context.get("fork_source_thread_id"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+        {
+            let source_session = sessions.thread_fork_source_session(
+                fork_source_thread_id,
+                &item.agent_id,
+                runner,
+            )?;
+            return Ok(source_session.map_or(AcpSessionStart::New, AcpSessionStart::IsolatedFork));
+        }
+
+        if let Some(fork_source_task_id) = task
+            .context
+            .as_ref()
+            .and_then(|context| context.get("fork_source_task_id"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+        {
+            let source_session =
+                sessions.task_fork_source_session(fork_source_task_id, &item.agent_id, runner)?;
+            return Ok(source_session.map_or(AcpSessionStart::New, AcpSessionStart::Fork));
+        }
     }
 
     let dependency_session: Option<String> = db.with_conn(|conn| {
@@ -3638,6 +3823,7 @@ struct RunnerCallback<'a> {
     container_runtime: &'a str,
     proxied: bool,
     collaboration_token: Option<&'a str>,
+    thread_id: Option<&'a str>,
 }
 
 #[cfg(test)]
@@ -3662,6 +3848,7 @@ fn xpressclaw_control_mcp_server(
             container_runtime,
             proxied: false,
             collaboration_token: None,
+            thread_id: None,
         },
     )
 }
@@ -3700,6 +3887,9 @@ fn xpressclaw_control_mcp_server_for_context(
     }
     if let Some(task_id) = task_id {
         env.push(EnvVariable::new("XPRESSCLAW_TASK_ID", task_id));
+        if let Some(thread_id) = callback.thread_id {
+            env.push(EnvVariable::new("XPRESSCLAW_THREAD_ID", thread_id));
+        }
     }
     if let Some(conversation_id) = conversation_id {
         env.push(EnvVariable::new(
@@ -3856,6 +4046,7 @@ struct RequestedSessionConfig {
 /// Merge defaults, task requirements, frozen explicit picker preferences, and
 /// legacy explicit message options newer than those preferences. Values stay keyed by opaque ACP option
 /// IDs; the adapter remains the source of truth for what each option means.
+#[cfg_attr(not(test), allow(dead_code))]
 fn requested_session_config(
     db: &Arc<Database>,
     agent: &AgentConfig,
@@ -3863,18 +4054,47 @@ fn requested_session_config(
     runner_kind: &str,
     picker: Option<&crate::tasks::controls::ControlPreferences>,
 ) -> Result<RequestedSessionConfig> {
+    requested_session_config_for_thread(db, agent, task_id, None, runner_kind, picker)
+}
+
+fn requested_session_config_for_thread(
+    db: &Arc<Database>,
+    agent: &AgentConfig,
+    task_id: &str,
+    thread_id: Option<&str>,
+    runner_kind: &str,
+    picker: Option<&crate::tasks::controls::ControlPreferences>,
+) -> Result<RequestedSessionConfig> {
     let mut requested = agent.runner.session_config.clone();
     let mut optional_ids = requested.keys().cloned().collect::<HashSet<_>>();
     let task = TaskBoard::new(db.clone()).get(task_id)?;
-    if let Some(overrides) = task
-        .context
-        .as_ref()
-        .and_then(|context| context.get("session_config"))
-        .and_then(Value::as_object)
+    let default_thread_id = task.default_thread_id.as_deref().unwrap_or(task_id);
+    let resolved_thread_id = thread_id.unwrap_or(default_thread_id);
+    let is_default_thread = resolved_thread_id == default_thread_id;
+    // Legacy task-level composer overrides belong to Main; secondary threads
+    // may target different ACP runners and must only apply their own
+    // `task_threads.session_config`.
+    if is_default_thread {
+        if let Some(overrides) = task
+            .context
+            .as_ref()
+            .and_then(|context| context.get("session_config"))
+            .and_then(Value::as_object)
+        {
+            for (key, value) in overrides {
+                requested.insert(key.clone(), value.clone());
+                optional_ids.remove(key);
+            }
+        }
+    }
+    if let Ok(thread) = crate::tasks::threads::TaskThreadManager::new(db.clone())
+        .get_for_task(task_id, resolved_thread_id)
     {
-        for (key, value) in overrides {
-            requested.insert(key.clone(), value.clone());
-            optional_ids.remove(key);
+        if let Some(overrides) = thread.session_config.as_ref().and_then(Value::as_object) {
+            for (key, value) in overrides {
+                requested.insert(key.clone(), value.clone());
+                optional_ids.remove(key);
+            }
         }
     }
 
@@ -3886,13 +4106,21 @@ fn requested_session_config(
             optional_ids.remove(id);
         }
     }
+    let effective_thread_id = thread_id
+        .or(task.default_thread_id.as_deref())
+        .unwrap_or(task_id);
     let latest_message_payload: Option<String> = db.with_conn(|conn| {
         conn.query_row(
             "SELECT payload FROM session_events
              WHERE task_id = ?1 AND event_type = 'task_message_received'
                AND id > ?2
+               AND COALESCE(thread_id, task_id) = ?3
              ORDER BY id DESC LIMIT 1",
-            rusqlite::params![task_id, picker.map_or(0, |p| p.after_event_id)],
+            rusqlite::params![
+                task_id,
+                picker.map_or(0, |p| p.after_event_id),
+                effective_thread_id
+            ],
             |row| row.get(0),
         )
         .optional()
@@ -5734,6 +5962,7 @@ mod tests {
                 container_runtime: "docker",
                 proxied: false,
                 collaboration_token: None,
+                thread_id: Some("thread-1"),
             },
         );
         let McpServer::Stdio(control) = control else {
@@ -5741,6 +5970,9 @@ mod tests {
         };
         assert!(control.env.iter().any(|variable| {
             variable.name == "XPRESSCLAW_REPOSITORY" && variable.value == "/workspace/product"
+        }));
+        assert!(control.env.iter().any(|variable| {
+            variable.name == "XPRESSCLAW_THREAD_ID" && variable.value == "thread-1"
         }));
 
         let github = github::mcp_server(&github::GithubMcpContext {
@@ -5750,6 +5982,7 @@ mod tests {
             workspace: runtime.container_bootstrap,
             active_repository: Some(runtime.container_root),
             task_id: Some("task".into()),
+            thread_id: None,
             review_lifecycle: true,
         });
         let McpServer::Stdio(github) = github else {
@@ -7184,6 +7417,94 @@ flows:
         );
     }
 
+    #[test]
+    fn finalize_successful_attempt_marks_owning_thread_waiting_for_input() {
+        use crate::tasks::board::CreateTask;
+        use crate::tasks::conversation::FinalAssistantAttempt;
+        use crate::tasks::threads::{CreateTaskThread, TaskThreadManager};
+
+        let db = Arc::new(Database::open_memory().unwrap());
+        let agents = crate::agents::registry::AgentRegistry::new(db.clone());
+        agents.ensure("planner", "native").unwrap();
+        agents.ensure("coder", "native").unwrap();
+        db.with_conn(|conn| {
+            conn.execute_batch(
+                "INSERT INTO projects (id, name) VALUES ('shared', 'Shared');
+                 UPDATE agents SET project_id = 'shared' WHERE id IN ('planner', 'coder');",
+            )
+        })
+        .unwrap();
+        let board = TaskBoard::new(db.clone());
+        let queue = TaskQueue::new(db.clone());
+        let threads = TaskThreadManager::new(db.clone());
+
+        let task = board
+            .create(&CreateTask {
+                title: "Ask clarifying question".into(),
+                agent_id: Some("planner".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        let coder_thread = threads
+            .create(
+                &task.id,
+                &CreateTaskThread {
+                    title: Some("Coder".into()),
+                    agent_id: Some("coder".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        queue
+            .enqueue_for_thread(&task.id, &coder_thread.id, "coder")
+            .unwrap();
+        let item = queue.claim("coder").unwrap().unwrap();
+        let attempt_id = item.attempt_id.clone().unwrap();
+        let question = "Should I target staging or production?";
+        TaskConversation::new(db.clone())
+            .complete_final_assistant_attempt(FinalAssistantAttempt {
+                task_id: &task.id,
+                queue_id: item.id,
+                attempt_id: &attempt_id,
+                completion_summary: question,
+                content: question,
+                visualizations: &[],
+                published_files: &[],
+            })
+            .unwrap()
+            .unwrap();
+
+        assert_eq!(
+            threads
+                .get_for_task(&task.id, &coder_thread.id)
+                .unwrap()
+                .status,
+            "waiting_for_input"
+        );
+        let completed =
+            finalize_successful_task_attempt(&db, &task.id, "coder", &attempt_id, question)
+                .unwrap();
+        assert!(completed.is_empty());
+        assert_eq!(
+            board.get(&task.id).unwrap().status,
+            crate::tasks::board::TaskStatus::WaitingForInput
+        );
+        assert_eq!(
+            threads
+                .get_for_task(&task.id, &coder_thread.id)
+                .unwrap()
+                .status,
+            "waiting_for_input"
+        );
+        assert_eq!(
+            threads
+                .get_for_task(&task.id, task.default_thread_id.as_deref().unwrap())
+                .unwrap()
+                .status,
+            "idle"
+        );
+    }
+
     fn setup_default_completion_gate_task() -> (Arc<Database>, Task, String) {
         use crate::tasks::board::CreateTask;
         use crate::workflows::engine::WorkflowEngine;
@@ -7343,13 +7664,13 @@ flows:
         assert_default_source_gate_is_still_waiting(&db, &task, &instance_id);
     }
 
-    #[test]
-    fn failed_answer_queued_before_question_parking_releases_continuation() {
-        use crate::workflows::instance::InstanceManager;
+    const WORKFLOW_QUESTION: &str = "NEEDS_USER_INPUT: Which screen should I review?";
 
-        let (db, task, instance_id) = setup_default_completion_gate_task();
-        finish_default_completion_gate_attempt(&db, &task);
-
+    fn save_workflow_question(
+        db: &Arc<Database>,
+        task: &Task,
+        before_commit: impl FnOnce(),
+    ) -> String {
         let queue = TaskQueue::new(db.clone());
         let question_item = queue.claim("atlas").unwrap().unwrap();
         let question_attempt_id = question_item.attempt_id.as_deref().unwrap();
@@ -7368,7 +7689,8 @@ flows:
             .update_status(&task.id, "in_progress", Some("atlas"))
             .unwrap();
         let conversation = TaskConversation::new(db.clone());
-        let question = "NEEDS_USER_INPUT: Which screen should I review?";
+        before_commit();
+        let question = WORKFLOW_QUESTION;
         conversation
             .complete_final_assistant_attempt(FinalAssistantAttempt {
                 task_id: &task.id,
@@ -7382,20 +7704,217 @@ flows:
             .unwrap()
             .unwrap();
 
-        // The answer wins the narrow race before finalization parks the task,
-        // so it cannot adopt the workflow execution's attempt marker.
-        let answer_message = conversation
-            .add_message(&task.id, "user", "Review the Agent Work screen.")
-            .unwrap();
-        let answer_item = queue
-            .enqueue_continuation_for_message(
-                &task.id,
-                "atlas",
-                answer_message.id,
-                &answer_message.timestamp,
+        question_attempt_id.to_owned()
+    }
+
+    #[test]
+    fn sibling_failure_preserves_main_workflow_question_and_its_answer() {
+        use crate::tasks::threads::{CreateTaskThread, TaskThreadManager};
+        use crate::workflows::instance::InstanceManager;
+
+        for agent in ["coder", "atlas"] {
+            let (db, task, instance_id) = setup_default_completion_gate_task();
+            add_test_agent(&db, "coder");
+            finish_default_completion_gate_attempt(&db, &task);
+            let question = save_workflow_question(&db, &task, || {});
+            finalize_successful_task_attempt(&db, &task.id, "atlas", &question, WORKFLOW_QUESTION)
+                .unwrap();
+            let threads = TaskThreadManager::new(db.clone());
+            let sibling = threads
+                .create(
+                    &task.id,
+                    &CreateTaskThread {
+                        agent_id: Some(agent.into()),
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+            let queue = TaskQueue::new(db.clone());
+            queue
+                .enqueue_for_thread(&task.id, &sibling.id, agent)
+                .unwrap();
+            let turn = queue.claim(agent).unwrap().unwrap();
+            fail_item(
+                &db,
+                &turn,
+                "sibling error",
+                &Arc::new(ConversationEventBus::new()),
             )
-            .unwrap()
             .unwrap();
+
+            let instances = InstanceManager::new(db.clone());
+            let check = || {
+                instances
+                    .list_step_executions(&instance_id)
+                    .unwrap()
+                    .into_iter()
+                    .find(|step| step.step_id == "check")
+                    .unwrap()
+            };
+            assert_eq!(threads.get(&sibling.id).unwrap().status, "blocked");
+            assert_eq!(threads.get(&task.id).unwrap().status, "waiting_for_input");
+            assert_eq!(
+                instances.get_instance(&instance_id).unwrap().status,
+                "running"
+            );
+            assert_eq!(
+                check().continuation_attempt_id.as_deref(),
+                Some(question.as_str())
+            );
+            assert!(check().output.is_none());
+
+            let (_, answer) = TaskConversation::new(db.clone())
+                .add_user_message_with_attachments_and_enqueue(
+                    &task.id,
+                    Some("atlas"),
+                    "Review the settings screen.",
+                    &[],
+                )
+                .unwrap();
+            let answer = answer.unwrap();
+            assert_eq!(check().continuation_attempt_id, answer.attempt_id);
+            let claimed = queue.claim("atlas").unwrap().unwrap();
+            assert_eq!(claimed.id, answer.id);
+            finish_claimed_default_completion_gate_attempt(&db, &task, &claimed);
+            assert_eq!(check().status, "completed");
+            assert_eq!(check().output.as_deref(), Some("Initial work complete"));
+        }
+    }
+
+    #[test]
+    fn workflow_failure_fallback_waits_only_for_its_own_thread() {
+        use crate::tasks::threads::{CreateTaskThread, TaskThreadManager};
+        use crate::workflows::instance::InstanceManager;
+
+        let (db, task, instance_id) = setup_default_completion_gate_task();
+        add_test_agent(&db, "coder");
+        let branch = TaskThreadManager::new(db.clone())
+            .create(
+                &task.id,
+                &CreateTaskThread {
+                    agent_id: Some("coder".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        db.conn()
+            .execute(
+                "UPDATE workflow_step_executions SET thread_id=?1 WHERE instance_id=?2",
+                [&branch.id, &instance_id],
+            )
+            .unwrap();
+        let queue = TaskQueue::new(db.clone());
+        let instances = InstanceManager::new(db.clone());
+        let events = Arc::new(ConversationEventBus::new());
+        let main = start_default_completion_gate_attempt(&db, &task);
+        queue
+            .enqueue_for_thread(&task.id, &branch.id, "coder")
+            .unwrap();
+        let first = queue.claim("coder").unwrap().unwrap();
+        queue
+            .enqueue_for_thread(&task.id, &branch.id, "coder")
+            .unwrap();
+        fail_item(&db, &first, "superseded error", &events).unwrap();
+        assert_eq!(
+            instances.get_instance(&instance_id).unwrap().status,
+            "running"
+        );
+
+        let last = queue.claim("coder").unwrap().unwrap();
+        fail_item(&db, &last, "final error", &events).unwrap();
+        assert_eq!(
+            instances.get_instance(&instance_id).unwrap().status,
+            "failed"
+        );
+        let source = instances
+            .list_step_executions(&instance_id)
+            .unwrap()
+            .remove(0);
+        assert_eq!(source.output.as_deref(), Some("final error"));
+        assert_eq!(queue.get(main.id).unwrap().status, "running");
+    }
+
+    #[test]
+    fn sibling_failure_cannot_release_a_source_gate_on_restart() {
+        use crate::tasks::threads::TaskThreadManager;
+        use crate::workflows::engine::WorkflowEngine;
+        use crate::workflows::instance::InstanceManager;
+
+        let (db, task, instance_id) = setup_default_completion_gate_task();
+        let sibling = TaskThreadManager::new(db.clone())
+            .create(&task.id, &Default::default())
+            .unwrap();
+        let queue = TaskQueue::new(db.clone());
+        queue
+            .enqueue_for_thread(&task.id, &sibling.id, "atlas")
+            .unwrap();
+        let turn = queue.claim("atlas").unwrap().unwrap();
+        // Simulate a crash after saving the failure but before workflow delivery.
+        SessionManager::new(db.clone())
+            .transition_attempt(
+                turn.attempt_id.as_deref().unwrap(),
+                "failed",
+                "Failed",
+                None,
+                Some("sibling error"),
+            )
+            .unwrap();
+        queue.fail(turn.id, "sibling error").unwrap();
+        TaskBoard::new(db.clone())
+            .refresh_execution_status(&task.id, TaskStatus::Blocked)
+            .unwrap();
+        WorkflowEngine::new(db.clone()).recover().unwrap();
+        let instances = InstanceManager::new(db);
+        assert_eq!(
+            instances.get_instance(&instance_id).unwrap().status,
+            "running"
+        );
+        assert_eq!(
+            instances.list_step_executions(&instance_id).unwrap()[0].status,
+            "running"
+        );
+    }
+
+    #[test]
+    fn failed_answer_queued_before_worker_callback_releases_continuation() {
+        check_failed_answer(false);
+    }
+
+    #[test]
+    fn failed_answer_queued_before_question_commit_uses_same_thread_fallback() {
+        check_failed_answer(true);
+    }
+
+    fn check_failed_answer(before_commit: bool) {
+        use crate::workflows::instance::InstanceManager;
+
+        let (db, task, instance_id) = setup_default_completion_gate_task();
+        finish_default_completion_gate_attempt(&db, &task);
+
+        let queue = TaskQueue::new(db.clone());
+        let sessions = SessionManager::new(db.clone());
+        let board = TaskBoard::new(db.clone());
+        let conversation = TaskConversation::new(db.clone());
+
+        // Only an answer queued after the question commits can adopt the
+        // execution directly. An earlier answer needs the failure fallback.
+        let enqueue_answer = || {
+            conversation
+                .add_user_message_with_attachments_and_enqueue(
+                    &task.id,
+                    Some("atlas"),
+                    "Review the Agent Work screen.",
+                    &[],
+                )
+                .unwrap()
+                .1
+                .unwrap()
+        };
+        let mut early_answer = None;
+        let question_attempt_id = save_workflow_question(&db, &task, || {
+            early_answer = before_commit.then(enqueue_answer);
+        });
+        let answer_item = early_answer.unwrap_or_else(enqueue_answer);
         let answer_attempt_id = answer_item.attempt_id.as_deref().unwrap();
         let continuation = InstanceManager::new(db.clone())
             .list_step_executions(&instance_id)
@@ -7405,15 +7924,19 @@ flows:
             .unwrap();
         assert_eq!(
             continuation.continuation_attempt_id.as_deref(),
-            Some(question_attempt_id)
+            Some(if before_commit {
+                question_attempt_id.as_str()
+            } else {
+                answer_attempt_id
+            })
         );
 
         assert!(finalize_successful_task_attempt(
             &db,
             &task.id,
             "atlas",
-            question_attempt_id,
-            question,
+            &question_attempt_id,
+            WORKFLOW_QUESTION,
         )
         .unwrap()
         .is_empty());
@@ -7930,6 +8453,7 @@ flows:
                 container_runtime: "docker",
                 proxied: false,
                 collaboration_token: None,
+                thread_id: None,
             },
         ) else {
             panic!("stdio");
@@ -9433,6 +9957,111 @@ flows:
     }
 
     #[test]
+    fn in_task_threads_isolate_prompts_and_support_session_forking() {
+        use crate::tasks::board::CreateTask;
+        use crate::tasks::threads::{CreateTaskThread, TaskThreadManager, THREAD_KIND_FORK};
+
+        let db = Arc::new(Database::open_memory().unwrap());
+        add_test_agent(&db, "atlas");
+        let board = TaskBoard::new(db.clone());
+        let sessions = SessionManager::new(db.clone());
+        sessions.ensure("atlas", Some("Atlas")).unwrap();
+        let threads = TaskThreadManager::new(db.clone());
+        let conv = TaskConversation::new(db.clone());
+        let queue = TaskQueue::new(db.clone());
+
+        let task = board
+            .create(&CreateTask {
+                title: "Design and implement".into(),
+                agent_id: Some("atlas".into()),
+                ..Default::default()
+            })
+            .unwrap();
+
+        // Main thread completes Turn 1 with native session 'main-thread-acp'.
+        let (_, main_q) = conv
+            .add_user_message_for_thread_with_attachments_and_enqueue(
+                &task.id,
+                Some(&task.id),
+                Some("atlas"),
+                "Main thread question",
+                &[],
+            )
+            .unwrap();
+        let main_item = main_q.unwrap();
+        let main_attempt = main_item.attempt_id.as_deref().unwrap();
+        assert_eq!(
+            build_prompt(&db, &main_item, main_attempt).unwrap().content,
+            "Main thread question"
+        );
+        db.with_conn(|conn| {
+            conn.execute(
+                "UPDATE work_attempts SET runner = 'codex', status = 'completed',
+                    completed_at = '2026-01-01 00:00:01' WHERE id = ?1",
+                [main_attempt],
+            )
+        })
+        .unwrap();
+        sessions
+            .set_native_session(main_attempt, "main-thread-acp")
+            .unwrap();
+
+        // Fork thread inside the same task branches from Main's native session
+        // and only sees its own user prompt, not Main's.
+        let forked = threads
+            .create(
+                &task.id,
+                &CreateTaskThread {
+                    title: Some("Fork: Alternate approach".into()),
+                    kind: Some(THREAD_KIND_FORK.into()),
+                    agent_id: Some("atlas".into()),
+                    fork_source_thread_id: Some(task.id.clone()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let (_, fork_q) = conv
+            .add_user_message_for_thread_with_attachments_and_enqueue(
+                &task.id,
+                Some(&forked.id),
+                Some("atlas"),
+                "Explore option B",
+                &[],
+            )
+            .unwrap();
+        let fork_item = fork_q.unwrap();
+        let fork_attempt = fork_item.attempt_id.as_deref().unwrap();
+        assert_eq!(
+            session_start(&db, &fork_item, "codex").unwrap(),
+            AcpSessionStart::IsolatedFork("main-thread-acp".into())
+        );
+        assert_eq!(
+            build_prompt(&db, &fork_item, fork_attempt).unwrap().content,
+            "Explore option B"
+        );
+
+        // Fresh thread inside the same task starts a brand new ACP session.
+        let fresh = threads
+            .create(
+                &task.id,
+                &CreateTaskThread {
+                    title: Some("QA".into()),
+                    agent_id: Some("atlas".into()),
+                    context: Some(json!({ "session_mode": "new" })),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let fresh_item = queue
+            .enqueue_for_thread(&task.id, &fresh.id, "atlas")
+            .unwrap();
+        assert_eq!(
+            session_start(&db, &fresh_item, "codex").unwrap(),
+            AcpSessionStart::New
+        );
+    }
+
+    #[test]
     fn explicit_task_fork_targets_source_session_and_respects_invalidation() {
         use crate::tasks::board::CreateTask;
 
@@ -9604,6 +10233,7 @@ flows:
                 title: "Resume the DGX experiment".into(),
                 description: Some("Inspect the results and continue the active goal.".into()),
                 continuation_task_id: Some(original.id.clone()),
+                continuation_thread_id: None,
                 conversation_id: None,
                 quota_gate: None,
             })
@@ -9772,6 +10402,7 @@ flows:
     fn terminal_pre_execution_checkpoints_finalize_claimed_dispatches() {
         for checkpoint in ["Preparing runner", "Pulling image", "Starting process"] {
             let db = Arc::new(Database::open_memory().unwrap());
+            add_test_agent(&db, "atlas");
             db.with_conn(|conn| {
                 conn.execute(
                     "INSERT INTO tasks (id,title,agent_id) VALUES ('task','Task','atlas')",
@@ -9803,6 +10434,7 @@ flows:
     #[test]
     fn cancelled_dispatch_releases_only_after_the_worker_exits() {
         let db = Arc::new(Database::open_memory().unwrap());
+        add_test_agent(&db, "atlas");
         db.with_conn(|conn| {
             conn.execute(
                 "INSERT INTO tasks (id, title, agent_id) VALUES ('task-1', 'Cancel me', 'atlas')",

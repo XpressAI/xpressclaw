@@ -79,7 +79,25 @@ fn upgrade_preserves_notification_receipts_and_requires_review_of_open_delegatio
     ).unwrap();
     db.conn()
         .execute_batch(
-            "ALTER TABLE tasks DROP COLUMN parent_review_required;
+            "PRAGMA foreign_keys = OFF;
+        DROP TRIGGER IF EXISTS dashboard_task_message_insert;
+        DROP TRIGGER IF EXISTS dashboard_task_message_update;
+        DROP INDEX idx_task_messages_thread;
+        DROP INDEX idx_work_attempts_thread;
+        DROP INDEX idx_task_queue_thread;
+        DROP INDEX idx_session_events_thread;
+        ALTER TABLE task_messages DROP COLUMN thread_id;
+        ALTER TABLE work_attempts DROP COLUMN thread_id;
+        ALTER TABLE task_queue DROP COLUMN thread_id;
+        ALTER TABLE session_events DROP COLUMN thread_id;
+        ALTER TABLE task_pull_requests DROP COLUMN thread_id;
+        ALTER TABLE schedules DROP COLUMN continuation_thread_id;
+        ALTER TABLE workflow_step_executions DROP COLUMN thread_id;
+        ALTER TABLE tasks DROP COLUMN default_thread_id;
+        ALTER TABLE tasks DROP COLUMN stage;
+        DROP TABLE task_threads;
+        PRAGMA foreign_keys = ON;
+        ALTER TABLE tasks DROP COLUMN parent_review_required;
         DROP TABLE task_directories;
         ALTER TABLE workflows DROP COLUMN quota_deferred_until;
         ALTER TABLE workflows DROP COLUMN quota_deferred_reason;
@@ -576,6 +594,7 @@ fn user_messages_and_scheduled_checks_resume_parents_with_pending_children() {
                     title: "Check progress".into(),
                     description: None,
                     continuation_task_id: Some(parent.id.clone()),
+                    continuation_thread_id: None,
                     conversation_id: None,
                     quota_gate: None,
                 })
@@ -712,6 +731,29 @@ fn wait_is_idempotent_and_a_later_response_from_the_same_parked_attempt_notifies
     board.update_status(&child.id, "in_progress", None).unwrap();
     board.complete_and_roll_up(&child.id, None).unwrap();
     assert!(queue.claim("manager").unwrap().is_some());
+    assert!(board.get(&child.id).unwrap().parent_review_required);
+}
+
+#[test]
+fn parent_acceptance_preserves_unanswered_thread_on_the_worker_task() {
+    use crate::tasks::threads::{TaskThreadManager, UpdateTaskThread};
+    let (db, board, queue, parent, child) = setup();
+    let attempt = finish_child(&db, &board, &queue, &child, "Worker report");
+    let threads = TaskThreadManager::new(db.clone());
+    let side = threads.create(&child.id, &Default::default()).unwrap();
+    threads
+        .update(
+            &child.id,
+            &side.id,
+            &UpdateTaskThread {
+                status: Some("waiting_for_input".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let accept = request(&board, &parent, &child, &attempt, ReviewDecision::Accept);
+    assert!(review(db.clone(), "manager", &child.id, &accept).is_err());
+    assert_eq!(threads.get(&side.id).unwrap().status, "waiting_for_input");
     assert!(board.get(&child.id).unwrap().parent_review_required);
 }
 

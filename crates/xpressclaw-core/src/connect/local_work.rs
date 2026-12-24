@@ -185,18 +185,26 @@ impl ConnectJournal {
     pub fn stop_task(&self, command: &str, expired_at: Option<i64>) -> Result<Option<String>> {
         let stopped = self.db.with_conn(|conn| -> Result<Option<String>> {
             let tx=conn.unchecked_transaction()?;
-            let execution: Option<(String,String,String)> = tx.query_row(
-                "SELECT c.task_id,c.attempt_id,a.status FROM connect_commands c JOIN work_attempts a ON a.id=c.attempt_id
+            let execution: Option<(String,String,String,Option<String>)> = tx.query_row(
+                "SELECT c.task_id,c.attempt_id,a.status,a.thread_id FROM connect_commands c JOIN work_attempts a ON a.id=c.attempt_id
                  WHERE c.id=?1 AND c.status='accepted' AND (?2 IS NULL OR c.lease_until<=?2)
                    AND a.status NOT IN ('completed','failed','cancelled','interrupted')",
-                params![command,expired_at], |r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional()?;
-            let Some((task,attempt,status))=execution else { return Ok(None); };
+                params![command,expired_at], |r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).optional()?;
+            let Some((task,attempt,status,thread_id))=execution else { return Ok(None); };
             let uncertain=expired_at.is_some() && status!="queued";
             let error=if uncertain { "execution_outcome_unknown_after_lease_expiry" } else { "execution_cancelled" };
-            tx.execute("UPDATE work_attempts SET status=?2,error_message=?3,native_session_id=NULL,completed_at=CURRENT_TIMESTAMP WHERE id=?1", params![attempt,if uncertain {"failed"}else{"cancelled"},error])?;
+            let attempt_next = if uncertain { "failed" } else { "cancelled" };
+            let task_next = if uncertain { "blocked" } else { "cancelled" };
+            tx.execute("UPDATE work_attempts SET status=?2,error_message=?3,native_session_id=NULL,completed_at=CURRENT_TIMESTAMP WHERE id=?1", params![attempt,attempt_next,error])?;
             // Retain running queue/container ownership until the worker exits.
             tx.execute("UPDATE task_queue SET status='failed',harness_response=?2,completed_at=CURRENT_TIMESTAMP WHERE attempt_id=?1 AND status='queued'", params![attempt,error])?;
-            tx.execute("UPDATE tasks SET status=?2,active_attempt_id=NULL,updated_at=CURRENT_TIMESTAMP WHERE id=?1", params![task,if uncertain {"blocked"}else{"cancelled"}])?;
+            tx.execute("UPDATE tasks SET status=?2,active_attempt_id=NULL,updated_at=CURRENT_TIMESTAMP WHERE id=?1", params![task,task_next])?;
+            crate::tasks::threads::TaskThreadManager::sync_thread_status_in_transaction(
+                &tx,
+                thread_id.as_deref().unwrap_or(&task),
+                attempt_next,
+                Some(&attempt),
+            )?;
             tx.commit()?;
             Ok(Some(attempt))
         })?;

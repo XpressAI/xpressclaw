@@ -57,6 +57,7 @@ pub struct GithubMcpContext {
     pub workspace: String,
     pub active_repository: Option<String>,
     pub task_id: Option<String>,
+    pub thread_id: Option<String>,
     pub review_lifecycle: bool,
 }
 
@@ -195,6 +196,9 @@ pub fn mcp_server(context: &GithubMcpContext) -> McpServer {
     }
     if let Some(task_id) = &context.task_id {
         env.push(EnvVariable::new("XPRESSCLAW_TASK_ID", task_id));
+        if let Some(thread_id) = &context.thread_id {
+            env.push(EnvVariable::new("XPRESSCLAW_THREAD_ID", thread_id));
+        }
         if context.review_lifecycle {
             env.push(EnvVariable::new("XPRESSCLAW_GITHUB_REVIEW_LIFECYCLE", "1"));
         }
@@ -475,6 +479,7 @@ mod tests {
             workspace: "/workspace".into(),
             active_repository: Some("/workspace/product".into()),
             task_id: None,
+            thread_id: None,
             review_lifecycle: false,
         }))
         .unwrap();
@@ -503,6 +508,7 @@ mod tests {
             workspace: "/workspace".into(),
             active_repository: None,
             task_id: Some("task-123".into()),
+            thread_id: Some("thread-123".into()),
             review_lifecycle: true,
         }))
         .unwrap();

@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use super::queue::TaskQueue;
+use super::threads::TaskThreadManager;
 use crate::db::Database;
 use crate::error::{Error, Result};
 use crate::projects::ensure_project_accepts_work;
@@ -89,6 +90,12 @@ pub struct Task {
     /// Hidden tasks (e.g. idle tasks) are excluded from default list views.
     #[serde(default)]
     pub hidden: bool,
+    /// Primary execution thread inside this Task (ADR-050).
+    #[serde(default)]
+    pub default_thread_id: Option<String>,
+    /// Optional active workflow/pipeline stage label (e.g. Plan, Implement, QA, Review).
+    #[serde(default)]
+    pub stage: Option<String>,
 }
 
 impl Task {
@@ -181,6 +188,13 @@ struct TaskListFilter<'a> {
     agent_id: Option<&'a str>,
     excluded_statuses: &'a [&'a str],
     search: Option<&'a str>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CompletionSource {
+    Automatic,
+    User,
+    Ancestor,
 }
 
 /// Kanban task board with CRUD operations and status transitions.
@@ -378,6 +392,10 @@ impl TaskBoard {
                 req.backlog,
             ],
         )?;
+        crate::tasks::threads::TaskThreadManager::ensure_default_thread_in_transaction(
+            transaction,
+            &id,
+        )?;
         Ok(id)
     }
 
@@ -413,6 +431,10 @@ impl TaskBoard {
                  VALUES (?1, ?2, ?3, 'pending', 0, ?4, 'IDLE', 1, ?5, ?6,
                          (SELECT project_id FROM agents WHERE id = ?4))",
                 rusqlite::params![id, title, description, agent_id, now, now],
+            )?;
+            crate::tasks::threads::TaskThreadManager::ensure_default_thread_in_transaction(
+                &transaction,
+                &id,
             )?;
             transaction.commit()?;
             Ok::<_, Error>(())
@@ -761,6 +783,41 @@ impl TaskBoard {
         Ok(tasks)
     }
 
+    /// Worker callbacks can outlive cancellation, reassignment or another
+    /// thread's turn. Derive the visible state in a single guarded write.
+    pub fn refresh_execution_status(&self, task_id: &str, fallback: TaskStatus) -> Result<()> {
+        if matches!(fallback, TaskStatus::Completed | TaskStatus::Cancelled) {
+            return Err(Error::Task("Execution refresh cannot close a task".into()));
+        }
+        self.db
+            .with_conn(|conn| Self::refresh_execution_status_on_conn(conn, task_id, fallback))
+    }
+
+    pub(crate) fn refresh_execution_status_on_conn(
+        conn: &rusqlite::Connection,
+        task_id: &str,
+        fallback: TaskStatus,
+    ) -> Result<()> {
+        conn.execute(
+                "UPDATE tasks SET status = CASE
+                    WHEN EXISTS (SELECT 1 FROM work_attempts WHERE task_id = ?1
+                                 AND status = 'waiting_for_input') THEN 'waiting_for_input'
+                    WHEN EXISTS (SELECT 1 FROM work_attempts WHERE task_id = ?1
+                                 AND status IN ('preparing','running','review','queued')) THEN 'in_progress'
+                    WHEN EXISTS (SELECT 1 FROM task_threads WHERE task_id = ?1 AND status = 'waiting_for_input')
+                      OR EXISTS (SELECT 1 FROM task_pull_requests WHERE task_id = ?1 AND status = 'attention')
+                      THEN 'waiting_for_input'
+                    WHEN EXISTS (SELECT 1 FROM task_threads WHERE task_id = ?1 AND status = 'blocked')
+                      THEN 'blocked'
+                    WHEN EXISTS (SELECT 1 FROM task_pull_requests WHERE task_id = ?1 AND status = 'waiting')
+                      THEN 'in_progress'
+                    ELSE ?2 END, updated_at = CURRENT_TIMESTAMP
+                 WHERE id = ?1 AND status NOT IN ('completed', 'cancelled')",
+                rusqlite::params![task_id, fallback.as_str()],
+            )?;
+        Ok(())
+    }
+
     pub fn update_status(
         &self,
         task_id: &str,
@@ -836,6 +893,15 @@ impl TaskBoard {
                 rusqlite::params![status, now, task_id],
             )?;
 
+            if matches!(parsed, TaskStatus::Completed | TaskStatus::Cancelled) {
+                crate::tasks::threads::TaskThreadManager::close_open_threads_in_transaction(
+                    &transaction,
+                    task_id,
+                    status,
+                    &now,
+                )?;
+            }
+
             // Release the external review gate in the same transaction as
             // cancellation so a stale poll cannot revive it after a reopen.
             if parsed == TaskStatus::Cancelled {
@@ -852,7 +918,7 @@ impl TaskBoard {
             if parsed == TaskStatus::InProgress {
                 if let Some(aid) = agent_id {
                     ensure_task_agent_project(&transaction, task_id, aid)?;
-                    let previous = synchronize_pull_request_agent(
+                    let affected_sessions = synchronize_main_agent_reassignment(
                         &transaction,
                         task_id,
                         aid,
@@ -862,11 +928,13 @@ impl TaskBoard {
                         "UPDATE tasks SET agent_id = ?1 WHERE id = ?2",
                         rusqlite::params![aid, task_id],
                     )?;
-                    if let Some(previous) = previous {
-                        refresh_logical_session_status(&transaction, &previous)?;
-                        if previous != aid {
-                            refresh_logical_session_status(&transaction, aid)?;
-                        }
+                    transaction.execute(
+                        "UPDATE task_threads SET agent_id = NULLIF(?1, ''), updated_at = ?2
+                         WHERE id = (SELECT COALESCE(default_thread_id, id) FROM tasks WHERE id = ?3)",
+                        rusqlite::params![aid, now, task_id],
+                    )?;
+                    for session_id in affected_sessions {
+                        refresh_logical_session_status(&transaction, &session_id)?;
                     }
                 }
             }
@@ -928,7 +996,7 @@ impl TaskBoard {
 
             if let Some(ref agent_id) = req.agent_id {
                 ensure_task_agent_project(&transaction, task_id, agent_id)?;
-                let previous = synchronize_pull_request_agent(
+                let affected_sessions = synchronize_main_agent_reassignment(
                     &transaction,
                     task_id,
                     agent_id,
@@ -938,11 +1006,13 @@ impl TaskBoard {
                     "UPDATE tasks SET agent_id = ?1, updated_at = ?2 WHERE id = ?3",
                     rusqlite::params![agent_id, now, task_id],
                 )?;
-                if let Some(previous) = previous {
-                    refresh_logical_session_status(&transaction, &previous)?;
-                    if previous != *agent_id {
-                        refresh_logical_session_status(&transaction, agent_id)?;
-                    }
+                transaction.execute(
+                    "UPDATE task_threads SET agent_id = NULLIF(?1, ''), updated_at = ?2
+                     WHERE id = (SELECT COALESCE(default_thread_id, id) FROM tasks WHERE id = ?3)",
+                    rusqlite::params![agent_id, now, task_id],
+                )?;
+                for session_id in affected_sessions {
+                    refresh_logical_session_status(&transaction, &session_id)?;
                 }
             }
 
@@ -991,16 +1061,25 @@ impl TaskBoard {
                 conn,
                 rusqlite::TransactionBehavior::Immediate,
             )?;
-            let parent_project = transaction
+            let (parent_project, default_thread_id): (Option<String>, String) = transaction
                 .query_row(
-                    "SELECT project_id FROM tasks WHERE id = ?1",
+                    "SELECT project_id, COALESCE(default_thread_id, id) FROM tasks WHERE id = ?1",
                     [parent_task_id],
-                    |row| row.get::<_, Option<String>>(0),
+                    |row| Ok((row.get(0)?, row.get(1)?)),
                 )
                 .optional()?
                 .ok_or_else(|| Error::TaskNotFound {
                     id: parent_task_id.to_string(),
                 })?;
+            let plan_thread_id: String = transaction
+                .query_row(
+                    "SELECT COALESCE(thread_id, ?3) FROM work_attempts
+                     WHERE id = ?1 AND task_id = ?2",
+                    rusqlite::params![attempt_id, parent_task_id, default_thread_id],
+                    |row| row.get(0),
+                )
+                .optional()?
+                .unwrap_or_else(|| default_thread_id.clone());
             let mut stmt = transaction.prepare(
                 "SELECT id, context FROM tasks
                  WHERE parent_task_id = ?1 AND provenance = 'native_plan'
@@ -1010,12 +1089,19 @@ impl TaskBoard {
                 .query_map([parent_task_id], |row| {
                     let id: String = row.get(0)?;
                     let context: Option<String> = row.get(1)?;
-                    let index = context
+                    let parsed = context
                         .as_deref()
-                        .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok())
+                        .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok());
+                    let index = parsed
+                        .as_ref()
                         .filter(|value| {
                             value.get("origin").and_then(|value| value.as_str())
                                 == Some("native_plan")
+                                && value
+                                    .get("thread_id")
+                                    .and_then(|value| value.as_str())
+                                    .unwrap_or(default_thread_id.as_str())
+                                    == plan_thread_id.as_str()
                         })
                         .and_then(|value| value.get("index").and_then(|value| value.as_u64()))
                         .map(|value| value as usize);
@@ -1032,6 +1118,7 @@ impl TaskBoard {
                     "lifecycle": "ephemeral",
                     "completion_gate": false,
                     "attempt_id": attempt_id,
+                    "thread_id": plan_thread_id,
                     "index": index,
                 })
                 .to_string();
@@ -1099,21 +1186,56 @@ impl TaskBoard {
     /// Close unfinished ACP plan rows without claiming that speculative work
     /// was completed. Explicitly delegated children are never touched.
     pub fn defer_reported_subtasks(&self, parent_task_id: &str, reason: &str) -> Result<usize> {
+        self.defer_reported_subtasks_for_thread(parent_task_id, None, reason)
+    }
+
+    /// Close unfinished ACP plan rows for a specific thread (or across all
+    /// threads when `thread_id` is `None`).
+    pub fn defer_reported_subtasks_for_thread(
+        &self,
+        parent_task_id: &str,
+        thread_id: Option<&str>,
+        reason: &str,
+    ) -> Result<usize> {
         let now = Utc::now()
             .naive_utc()
             .format("%Y-%m-%d %H:%M:%S")
             .to_string();
         self.db.with_conn(|conn| {
-            Self::defer_reported_subtasks_on_conn(conn, parent_task_id, reason, &now)
+            Self::defer_reported_subtasks_for_thread_on_conn(
+                conn,
+                parent_task_id,
+                thread_id,
+                reason,
+                &now,
+            )
         })
     }
 
-    pub(super) fn defer_reported_subtasks_on_conn(
+    pub(crate) fn defer_reported_subtasks_on_conn(
         conn: &rusqlite::Connection,
         parent_task_id: &str,
         reason: &str,
         now: &str,
     ) -> Result<usize> {
+        Self::defer_reported_subtasks_for_thread_on_conn(conn, parent_task_id, None, reason, now)
+    }
+
+    pub(crate) fn defer_reported_subtasks_for_thread_on_conn(
+        conn: &rusqlite::Connection,
+        parent_task_id: &str,
+        thread_id: Option<&str>,
+        reason: &str,
+        now: &str,
+    ) -> Result<usize> {
+        let default_thread_id: String = conn
+            .query_row(
+                "SELECT COALESCE(default_thread_id, id) FROM tasks WHERE id = ?1",
+                [parent_task_id],
+                |row| row.get(0),
+            )
+            .optional()?
+            .unwrap_or_else(|| parent_task_id.to_string());
         let mut statement = conn.prepare(
             "SELECT id, context FROM tasks
              WHERE parent_task_id = ?1 AND provenance = 'native_plan'
@@ -1124,6 +1246,21 @@ impl TaskBoard {
                 Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?))
             })?
             .filter_map(|row| row.ok())
+            .filter(|(_, raw_context)| {
+                let Some(target_tid) = thread_id else {
+                    return true;
+                };
+                let row_tid = raw_context
+                    .as_deref()
+                    .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok())
+                    .and_then(|v| {
+                        v.get("thread_id")
+                            .and_then(|t| t.as_str())
+                            .map(str::to_owned)
+                    })
+                    .unwrap_or_else(|| default_thread_id.clone());
+                row_tid == target_tid
+            })
             .collect::<Vec<_>>();
         drop(statement);
         for (id, raw_context) in &rows {
@@ -1165,6 +1302,8 @@ impl TaskBoard {
                  JOIN tasks parent ON parent.id = plan.parent_task_id
                  WHERE plan.provenance = 'native_plan'
                    AND parent.status = 'in_progress'
+                   AND NOT EXISTS (SELECT 1 FROM task_threads th
+                                   WHERE th.task_id=parent.id AND th.status='waiting_for_input')
                    AND NOT EXISTS (
                        SELECT 1 FROM work_attempts active
                        WHERE active.task_id = parent.id
@@ -1177,6 +1316,10 @@ impl TaskBoard {
                        WHERE queued.task_id = parent.id
                          AND queued.status IN ('queued', 'running')
                    )
+                   AND (
+                       SELECT COUNT(*) FROM task_threads tt
+                       WHERE tt.task_id = parent.id
+                   ) <= 1
                    AND 'completed' = (
                        SELECT latest.status FROM work_attempts latest
                        WHERE latest.task_id = parent.id
@@ -1205,6 +1348,14 @@ impl TaskBoard {
     /// Derive what the UI should say from actual attempts, queue entries,
     /// review gates, and durable blocking descendants.
     pub fn activity_status(&self, task: &Task) -> Result<String> {
+        // Other threads may still be working when a completed turn needs input.
+        if matches!(task.status, TaskStatus::Pending | TaskStatus::InProgress)
+            && self
+                .db
+                .with_conn(|conn| TaskThreadManager::has_pending_input(conn, &task.id, None))?
+        {
+            return Ok("waiting_for_input".into());
+        }
         if matches!(task.status, TaskStatus::Pending | TaskStatus::InProgress)
             && (task.backlog || super::planning::is_scheduled(task.start_after.as_deref()))
         {
@@ -1310,16 +1461,55 @@ impl TaskBoard {
         &self,
         task_id: &str,
         agent_id: Option<&str>,
+        on_completed: F,
+    ) -> Result<Vec<Task>>
+    where
+        F: FnMut(&Task) -> Result<()>,
+    {
+        // Completion never changes assignment. Retain the argument for callers
+        // that refresh their Agent's session after completion.
+        let _ = agent_id;
+        self.complete_and_roll_up_inner(task_id, CompletionSource::Automatic, on_completed)
+    }
+
+    /// A user's decision applies to the selected task only. Ancestors must
+    /// still pass automatic completion checks, including unanswered questions.
+    pub fn complete_manually_with<F>(&self, task_id: &str, on_completed: F) -> Result<Vec<Task>>
+    where
+        F: FnMut(&Task) -> Result<()>,
+    {
+        self.complete_and_roll_up_inner(task_id, CompletionSource::User, on_completed)
+    }
+
+    /// Roll up automatic completion starting from the parent of an already-
+    /// completed child task. Every visited task (including `first_ancestor_id`)
+    /// follows the ancestor rules so multi-thread parents remain
+    /// open until explicitly completed.
+    pub fn complete_ancestors_with<F>(
+        &self,
+        first_ancestor_id: &str,
+        on_completed: F,
+    ) -> Result<Vec<Task>>
+    where
+        F: FnMut(&Task) -> Result<()>,
+    {
+        self.complete_and_roll_up_inner(first_ancestor_id, CompletionSource::Ancestor, on_completed)
+    }
+
+    fn complete_and_roll_up_inner<F>(
+        &self,
+        start_id: &str,
+        mut source: CompletionSource,
         mut on_completed: F,
     ) -> Result<Vec<Task>>
     where
         F: FnMut(&Task) -> Result<()>,
     {
         let mut completed = Vec::new();
-        let mut current_id = Some(task_id.to_string());
+        let mut current_id = Some(start_id.to_string());
 
         while let Some(id) = current_id {
-            let Some(task) = self.complete_if_ready(&id)? else {
+            let Some(task) = self.complete_if_ready(&id, source)? else {
                 break;
             };
             let parent_task_id = task.parent_task_id.clone();
@@ -1330,18 +1520,22 @@ impl TaskBoard {
                 break;
             }
             current_id = parent_task_id;
+            source = CompletionSource::Ancestor;
         }
-
-        // Completion does not change assignment. Keep this argument for API
-        // compatibility with callers that refresh the first task's session.
-        let _ = agent_id;
-
         Ok(completed)
+    }
+
+    /// A command step owns only its task. The workflow advances that step
+    /// from its saved command result once the task is ready to close.
+    pub(crate) fn complete_command_if_ready(&self, task_id: &str) -> Result<bool> {
+        Ok(self
+            .complete_if_ready(task_id, CompletionSource::Automatic)?
+            .is_some())
     }
 
     /// Complete one task only while every precondition and the nonterminal
     /// status still hold in the same transaction.
-    fn complete_if_ready(&self, task_id: &str) -> Result<Option<Task>> {
+    fn complete_if_ready(&self, task_id: &str, source: CompletionSource) -> Result<Option<Task>> {
         let now = Utc::now()
             .naive_utc()
             .format("%Y-%m-%d %H:%M:%S")
@@ -1356,6 +1550,28 @@ impl TaskBoard {
             if matches!(status.as_str(), "completed" | "cancelled") {
                 transaction.commit()?;
                 return Ok(None);
+            }
+            if source != CompletionSource::User
+                && TaskThreadManager::has_pending_input(&transaction, task_id, None)?
+            {
+                Self::refresh_execution_status_on_conn(
+                    &transaction,
+                    task_id,
+                    TaskStatus::InProgress,
+                )?;
+                transaction.commit()?;
+                return Ok(None);
+            }
+            if source == CompletionSource::Ancestor {
+                let multi_thread: bool = transaction.query_row(
+                    "SELECT COUNT(*) > 1 FROM task_threads WHERE task_id = ?1",
+                    [task_id],
+                    |row| row.get(0),
+                )?;
+                if multi_thread {
+                    transaction.commit()?;
+                    return Ok(None);
+                }
             }
             let pull_request_gate_satisfied: bool = transaction.query_row(
                 "SELECT NOT EXISTS(
@@ -1406,6 +1622,12 @@ impl TaskBoard {
                 transaction.commit()?;
                 return Ok(None);
             }
+            crate::tasks::threads::TaskThreadManager::close_open_threads_in_transaction(
+                &transaction,
+                task_id,
+                "completed",
+                &now,
+            )?;
             let task = transaction.query_row(
                 "SELECT * FROM tasks WHERE id = ?1",
                 [task_id],
@@ -1413,6 +1635,203 @@ impl TaskBoard {
             )??;
             transaction.commit()?;
             Ok(Some(task))
+        })
+    }
+
+    /// Update the active workflow/pipeline stage label on a Task.
+    pub fn set_stage(&self, task_id: &str, stage: Option<&str>) -> Result<()> {
+        let normalized = stage.map(str::trim).filter(|value| !value.is_empty());
+        let now = Utc::now()
+            .naive_utc()
+            .format("%Y-%m-%d %H:%M:%S")
+            .to_string();
+        let updated = self.db.with_conn(|conn| {
+            conn.execute(
+                "UPDATE tasks SET stage = ?1, updated_at = ?2 WHERE id = ?3",
+                rusqlite::params![normalized, now, task_id],
+            )
+            .map_err(Error::from)
+        })?;
+        if updated == 0 {
+            return Err(Error::TaskNotFound {
+                id: task_id.to_string(),
+            });
+        }
+        Ok(())
+    }
+
+    fn ensure_force_completable_on_conn(conn: &rusqlite::Connection, task_id: &str) -> Result<()> {
+        TaskQueue::ensure_locally_scheduled(conn, task_id)?;
+        let (parent_review_required, status): (bool, String) = conn
+            .query_row(
+                "SELECT parent_review_required, status FROM tasks WHERE id = ?1",
+                [task_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?
+            .ok_or_else(|| Error::TaskNotFound {
+                id: task_id.to_string(),
+            })?;
+        if matches!(status.as_str(), "completed" | "cancelled") {
+            return Err(Error::Task("Cannot force complete a finished task".into()));
+        }
+        if parent_review_required {
+            return Err(Error::Task(
+                "The parent Agent must review and accept this delegated result before completion"
+                    .into(),
+            ));
+        }
+        let has_connected_blocker: bool = conn.query_row(
+            "WITH RECURSIVE descendants(id) AS (
+                 SELECT id FROM tasks WHERE parent_task_id = ?1 AND blocks_parent = 1 AND status != 'completed'
+                 UNION ALL
+                 SELECT t.id FROM tasks t
+                 JOIN descendants d ON t.parent_task_id = d.id
+                 WHERE t.blocks_parent = 1 AND t.status != 'completed'
+             )
+             SELECT EXISTS(
+                 SELECT 1 FROM descendants d
+                 JOIN connect_work w ON w.kind = 'task_turn' AND w.local_id = d.id
+             )",
+            [task_id],
+            |row| row.get(0),
+        )?;
+        if has_connected_blocker {
+            return Err(Error::Task(
+                "cannot force-complete while a connected blocking child task is still open".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Close all non-terminal local descendant subtasks beneath `task_id`,
+    /// retire open attempts, queued turns, active PR monitors, and cancelled
+    /// blocking-child gates, and mark `task_id` completed in one atomic
+    /// transaction so no worker can acquire a new lease afterwards (ADR-050).
+    /// The caller must signal and clean up the returned attempts after commit.
+    pub fn force_complete_in_transaction(
+        &self,
+        task_id: &str,
+    ) -> Result<(Task, Vec<String>, Vec<crate::sessions::WorkAttempt>)> {
+        let sessions = crate::sessions::SessionManager::new(self.db.clone());
+        let now = Utc::now()
+            .naive_utc()
+            .format("%Y-%m-%d %H:%M:%S")
+            .to_string();
+        self.db.with_conn(|conn| {
+            let transaction = rusqlite::Transaction::new_unchecked(
+                conn,
+                rusqlite::TransactionBehavior::Immediate,
+            )?;
+            Self::ensure_force_completable_on_conn(&transaction, task_id)?;
+            let mut stmt = transaction.prepare(
+                "WITH RECURSIVE descendants(id) AS (
+                     SELECT id FROM tasks WHERE parent_task_id = ?1
+                     UNION ALL
+                     SELECT t.id FROM tasks t
+                     JOIN descendants d ON t.parent_task_id = d.id
+                 )
+                 SELECT t.id FROM tasks t
+                 JOIN descendants d ON d.id = t.id
+                 WHERE t.provenance != 'native_plan'
+                   AND t.status NOT IN ('completed', 'cancelled')
+                   AND NOT EXISTS (
+                       SELECT 1 FROM connect_work w
+                       WHERE w.kind = 'task_turn' AND w.local_id = t.id
+                   )",
+            )?;
+            let child_ids: Vec<String> = stmt
+                .query_map([task_id], |row| row.get(0))?
+                .collect::<std::result::Result<_, _>>()?;
+            drop(stmt);
+
+            let mut cancelled = Vec::new();
+            let mut collect_and_cancel_attempts =
+                |target_task_id: &str, reason: &str, queue_reason: &str| -> Result<()> {
+                    cancelled.extend(sessions.retire_task_attempts(
+                        &transaction,
+                        target_task_id,
+                        Some(reason),
+                        queue_reason,
+                    )?);
+                    transaction.execute(
+                        "DELETE FROM task_pull_requests
+                     WHERE task_id = ?1 AND number = 0",
+                        [target_task_id],
+                    )?;
+                    transaction.execute(
+                        "UPDATE task_pull_requests
+                     SET status = 'cancelled', next_poll_at = NULL,
+                         last_checked_at = ?1, last_error = NULL
+                     WHERE task_id = ?2 AND status NOT IN ('approved', 'merged', 'cancelled')",
+                        rusqlite::params![Utc::now().to_rfc3339(), target_task_id],
+                    )?;
+                    Ok(())
+                };
+
+            for child_id in &child_ids {
+                collect_and_cancel_attempts(
+                    child_id,
+                    "Completed via parent task",
+                    "completed via parent task",
+                )?;
+                transaction.execute(
+                    "UPDATE tasks
+                     SET status = 'completed',
+                         parent_review_required = 0,
+                         completed_at = COALESCE(completed_at, ?1),
+                         active_attempt_id = NULL,
+                         updated_at = ?1
+                     WHERE id = ?2",
+                    rusqlite::params![now, child_id],
+                )?;
+                crate::tasks::threads::TaskThreadManager::close_open_threads_in_transaction(
+                    &transaction,
+                    child_id,
+                    "completed",
+                    &now,
+                )?;
+            }
+
+            // Clear blocking-parent flags on already-cancelled local children so
+            // cancelled work cannot keep the force-completed parent blocked.
+            transaction.execute(
+                "UPDATE tasks
+                 SET blocks_parent = 0, updated_at = ?1
+                 WHERE parent_task_id = ?2
+                   AND blocks_parent = 1
+                   AND status = 'cancelled'
+                   AND NOT EXISTS (
+                       SELECT 1 FROM connect_work w
+                       WHERE w.kind = 'task_turn' AND w.local_id = tasks.id
+                   )",
+                rusqlite::params![now, task_id],
+            )?;
+
+            collect_and_cancel_attempts(task_id, "Completed by user", "completed by user")?;
+            Self::defer_reported_subtasks_on_conn(&transaction, task_id, "task_completed", &now)?;
+            transaction.execute(
+                "UPDATE tasks
+                 SET status = 'completed',
+                     completed_at = COALESCE(completed_at, ?1),
+                     active_attempt_id = NULL,
+                     updated_at = ?1
+                 WHERE id = ?2",
+                rusqlite::params![now, task_id],
+            )?;
+            crate::tasks::threads::TaskThreadManager::close_open_threads_in_transaction(
+                &transaction,
+                task_id,
+                "completed",
+                &now,
+            )?;
+            let task = transaction.query_row(
+                "SELECT * FROM tasks WHERE id = ?1",
+                [task_id],
+                |row| Ok(row_to_task(row)),
+            )??;
+            transaction.commit()?;
+            Ok((task, child_ids, cancelled))
         })
     }
 
@@ -1486,11 +1905,19 @@ impl TaskBoard {
         let candidates = self.db.with_conn(|conn| -> Result<Vec<Task>> {
             let mut statement = conn.prepare(
                 "SELECT * FROM tasks WHERE hidden=0 AND provenance!='native_plan'
-                 AND (?1 IS NULL OR agent_id=?1)
+                 AND (?1 IS NULL OR EXISTS (
+                     SELECT 1 FROM task_threads th WHERE th.task_id=tasks.id
+                       AND COALESCE(th.agent_id, tasks.agent_id)=?1
+                       AND th.status IN ('blocked','waiting_for_input')
+                 ) OR (agent_id=?1 AND NOT EXISTS (
+                     SELECT 1 FROM task_threads th WHERE th.task_id=tasks.id
+                       AND th.status IN ('blocked','waiting_for_input')
+                 )))
                  AND (status IN ('blocked','waiting_for_input')
                    OR (status IN ('pending','in_progress') AND (
                      EXISTS(SELECT 1 FROM tasks child WHERE child.parent_task_id=tasks.id
                        AND child.blocks_parent=1 AND child.status IN ('blocked','waiting_for_input','cancelled'))
+                     OR EXISTS(SELECT 1 FROM task_threads WHERE task_id=tasks.id AND status='waiting_for_input')
                      OR EXISTS(SELECT 1 FROM work_attempts WHERE task_id=tasks.id AND status='waiting_for_input'))))
                  ORDER BY updated_at DESC, created_at DESC, id DESC",
             )?;
@@ -1684,7 +2111,7 @@ impl TaskBoard {
         tasks: &[BatchTaskInput],
         parent_task_id: Option<&str>,
     ) -> Result<Vec<Task>> {
-        self.create_batch_inner(tasks, parent_task_id, None)
+        self.create_batch_inner(tasks, parent_task_id, None, None)
     }
 
     /// Commit a manager's complete plan and its queue entries together.
@@ -1694,13 +2121,24 @@ impl TaskBoard {
         parent_task_id: Option<&str>,
         creator: &str,
     ) -> Result<Vec<Task>> {
-        self.create_batch_inner(tasks, parent_task_id, Some(creator))
+        self.create_batch_inner(tasks, parent_task_id, None, Some(creator))
+    }
+
+    pub fn create_batch_for_agent_thread(
+        &self,
+        tasks: &[BatchTaskInput],
+        parent_task_id: Option<&str>,
+        parent_thread_id: Option<&str>,
+        creator: &str,
+    ) -> Result<Vec<Task>> {
+        self.create_batch_inner(tasks, parent_task_id, parent_thread_id, Some(creator))
     }
 
     fn create_batch_inner(
         &self,
         tasks: &[BatchTaskInput],
         parent_task_id: Option<&str>,
+        parent_thread_id: Option<&str>,
         creator: Option<&str>,
     ) -> Result<Vec<Task>> {
         if tasks.is_empty() || tasks.len() > 100 {
@@ -1722,6 +2160,29 @@ impl TaskBoard {
                     return Err(Error::ProjectAccess("Parent task was not found in the current Project".into()));
                 }
             }
+            let validated_parent_thread = if let (Some(parent), Some(tid)) = (
+                parent_task_id,
+                parent_thread_id
+                    .map(str::trim)
+                    .filter(|v| !v.is_empty()),
+            ) {
+                let valid: bool = tx.query_row(
+                    "SELECT EXISTS(
+                         SELECT 1 FROM task_threads th
+                         JOIN tasks t ON t.id = th.task_id
+                         WHERE th.id = ?1 AND th.task_id = ?2 AND th.status != 'cancelled'
+                           AND (?3 IS NULL OR COALESCE(th.agent_id, t.agent_id) = ?3)
+                     )",
+                    rusqlite::params![tid, parent, creator],
+                    |row| row.get(0),
+                )?;
+                if !valid {
+                    return Err(Error::ProjectAccess("The originating thread is unavailable or assigned to a different Agent".into()));
+                }
+                Some(tid.to_string())
+            } else {
+                None
+            };
             let mut references = std::collections::HashMap::new();
             let mut ids = Vec::new();
             for input in tasks {
@@ -1734,6 +2195,9 @@ impl TaskBoard {
                 let mut context = serde_json::json!({
                     "session_mode": if input.new_session { "new" } else { "continue" },
                 });
+                if let Some(ref tid) = validated_parent_thread {
+                    context["parent_thread_id"] = serde_json::json!(tid);
+                }
                 if let Some(project) = &project {
                     let assigned = input.agent_id.as_deref().or(creator).unwrap();
                     if !tx.query_row("SELECT EXISTS(SELECT 1 FROM agents WHERE id=?1 AND project_id=?2)",
@@ -1891,6 +2355,14 @@ fn ensure_task_hierarchy_project(
                       AND agents.project_id <> ?2
                 )
                 OR EXISTS (
+                    SELECT 1 FROM task_threads th
+                    JOIN agents ON agents.id = th.agent_id
+                    WHERE th.task_id = tasks.id
+                      AND th.status != 'cancelled'
+                      AND agents.project_id IS NOT NULL
+                      AND agents.project_id <> ?2
+                )
+                OR EXISTS (
                     SELECT 1 FROM conversations
                     WHERE conversations.id = tasks.conversation_id
                       AND conversations.project_id IS NOT NULL
@@ -1928,47 +2400,95 @@ fn ensure_task_hierarchy_project(
     Ok(())
 }
 
-fn synchronize_pull_request_agent(
+fn synchronize_main_agent_reassignment(
     conn: &rusqlite::Connection,
     task_id: &str,
     agent_id: &str,
     agent_repository: Option<(&str, &str)>,
-) -> Result<Option<String>> {
+) -> Result<Vec<String>> {
+    let (previous_agent_id, default_thread_id): (Option<String>, Option<String>) = conn.query_row(
+        "SELECT agent_id, default_thread_id FROM tasks WHERE id = ?1",
+        [task_id],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    let default_thread_id = default_thread_id.unwrap_or_else(|| task_id.to_string());
     let has_active_pull_request: bool = conn.query_row(
         "SELECT EXISTS(
             SELECT 1 FROM task_pull_requests
-            WHERE task_id = ?1 AND status IN ('waiting', 'attention')
+            WHERE task_id = ?1
+              AND COALESCE(thread_id, ?2) = ?2
+              AND status IN ('waiting', 'attention')
          )",
-        [task_id],
+        rusqlite::params![task_id, default_thread_id],
         |row| row.get(0),
     )?;
-    if !has_active_pull_request {
-        return Ok(None);
-    }
-    if agent_id.trim().is_empty() {
-        return Err(Error::Task(
-            "cannot unassign a task while pull-request review monitoring is active".into(),
-        ));
-    }
-    let previous_agent_id: String = conn.query_row(
-        "SELECT agent_id FROM tasks WHERE id = ?1",
-        [task_id],
-        |row| row.get(0),
-    )?;
-    let running_dispatch: bool = conn.query_row(
+    let has_queued_main_work: bool = conn.query_row(
         "SELECT EXISTS(
             SELECT 1 FROM task_queue
-            WHERE task_id = ?1 AND status = 'running'
+            WHERE task_id = ?1
+              AND COALESCE(thread_id, ?2) = ?2
+              AND status = 'queued'
+         ) OR EXISTS(
+            SELECT 1 FROM work_attempts
+            WHERE task_id = ?1
+              AND COALESCE(thread_id, ?2) = ?2
+              AND status = 'queued'
          )",
-        [task_id],
+        rusqlite::params![task_id, default_thread_id],
         |row| row.get(0),
     )?;
-    if previous_agent_id != agent_id && running_dispatch {
-        return Err(Error::Task(
-            "cannot reassign a task while its agent turn is running; stop it first".into(),
-        ));
+
+    if agent_id.trim().is_empty() {
+        if has_active_pull_request {
+            return Err(Error::Task(
+                "cannot unassign a task while pull-request review monitoring is active".into(),
+            ));
+        }
+        if has_queued_main_work {
+            return Err(Error::Task(
+                "cannot unassign a task while queued work is pending on Main; cancel or stop it first".into(),
+            ));
+        }
+        return Ok(Vec::new());
     }
-    if previous_agent_id != agent_id {
+
+    let previous_agent_str = previous_agent_id.as_deref().unwrap_or("");
+    let agent_changed = previous_agent_str != agent_id;
+    let has_mismatched_queued_main_work = has_queued_main_work
+        && conn.query_row(
+            "SELECT EXISTS(
+                SELECT 1 FROM task_queue
+                WHERE task_id = ?1
+                  AND COALESCE(thread_id, ?2) = ?2
+                  AND status = 'queued'
+                  AND agent_id != ?3
+             ) OR EXISTS(
+                SELECT 1 FROM work_attempts
+                WHERE task_id = ?1
+                  AND COALESCE(thread_id, ?2) = ?2
+                  AND status = 'queued'
+                  AND session_id != ?3
+             )",
+            rusqlite::params![task_id, default_thread_id, agent_id],
+            |row| row.get::<_, bool>(0),
+        )?;
+
+    if has_active_pull_request && agent_changed {
+        let running_dispatch: bool = conn.query_row(
+            "SELECT EXISTS(
+                SELECT 1 FROM task_queue
+                WHERE task_id = ?1
+                  AND COALESCE(thread_id, ?2) = ?2
+                  AND status = 'running'
+             )",
+            rusqlite::params![task_id, default_thread_id],
+            |row| row.get(0),
+        )?;
+        if running_dispatch {
+            return Err(Error::Task(
+                "cannot reassign a task while its agent turn is running; stop it first".into(),
+            ));
+        }
         let Some((owner, repo)) = agent_repository else {
             return Err(Error::Task(
                 "cannot reassign a monitored pull request because the destination agent's project-scoped GitHub repository could not be verified".into(),
@@ -1977,10 +2497,12 @@ fn synchronize_pull_request_agent(
         let incompatible_repository: bool = conn.query_row(
             "SELECT EXISTS(
                 SELECT 1 FROM task_pull_requests
-                WHERE task_id = ?1 AND status IN ('waiting', 'attention')
-                  AND (owner != ?2 COLLATE NOCASE OR repo != ?3 COLLATE NOCASE)
+                WHERE task_id = ?1
+                  AND COALESCE(thread_id, ?2) = ?2
+                  AND status IN ('waiting', 'attention')
+                  AND (owner != ?3 COLLATE NOCASE OR repo != ?4 COLLATE NOCASE)
              )",
-            rusqlite::params![task_id, owner, repo],
+            rusqlite::params![task_id, default_thread_id, owner, repo],
             |row| row.get(0),
         )?;
         if incompatible_repository {
@@ -2006,49 +2528,106 @@ fn synchronize_pull_request_agent(
             ));
         }
     }
+
+    if !has_active_pull_request && !has_mismatched_queued_main_work {
+        return Ok(Vec::new());
+    }
+    if has_active_pull_request && !agent_changed && !has_mismatched_queued_main_work {
+        return Ok(Vec::new());
+    }
+
+    let mut affected_sessions: Vec<String> = Vec::new();
+    let mut push_session = |session: String| {
+        if !session.is_empty() && !affected_sessions.contains(&session) {
+            affected_sessions.push(session);
+        }
+    };
+    if let Some(prev) = previous_agent_id {
+        push_session(prev);
+    }
+    {
+        let mut stmt = conn.prepare(
+            "SELECT DISTINCT agent_id FROM task_queue
+             WHERE task_id = ?1 AND COALESCE(thread_id, ?2) = ?2 AND status = 'queued'
+             UNION
+             SELECT DISTINCT session_id FROM work_attempts
+             WHERE task_id = ?1 AND COALESCE(thread_id, ?2) = ?2 AND status = 'queued'",
+        )?;
+        for session in stmt
+            .query_map(rusqlite::params![task_id, default_thread_id], |row| {
+                row.get::<_, String>(0)
+            })?
+            .filter_map(|row| row.ok())
+        {
+            push_session(session);
+        }
+    }
+    push_session(agent_id.to_string());
+
     conn.execute(
         "INSERT OR IGNORE INTO logical_sessions (id, agent_id) VALUES (?1, ?1)",
         [agent_id],
     )?;
-    conn.execute(
-        "UPDATE task_pull_requests SET agent_id = ?1
-         WHERE task_id = ?2 AND status IN ('waiting', 'attention')",
-        rusqlite::params![agent_id, task_id],
-    )?;
+    if has_active_pull_request {
+        conn.execute(
+            "UPDATE task_pull_requests SET agent_id = ?1
+             WHERE task_id = ?2
+               AND COALESCE(thread_id, ?3) = ?3
+               AND status IN ('waiting', 'attention')",
+            rusqlite::params![agent_id, task_id, default_thread_id],
+        )?;
+    }
     conn.execute(
         "UPDATE session_events SET session_id = ?1
          WHERE attempt_id IN (
+            SELECT id FROM work_attempts
+            WHERE task_id = ?2
+              AND COALESCE(thread_id, ?3) = ?3
+              AND status = 'queued'
+            UNION
             SELECT attempt_id FROM task_queue
-            WHERE task_id = ?2 AND status = 'queued' AND attempt_id IS NOT NULL
+            WHERE task_id = ?2
+              AND COALESCE(thread_id, ?3) = ?3
+              AND status = 'queued'
+              AND attempt_id IS NOT NULL
          )",
-        rusqlite::params![agent_id, task_id],
+        rusqlite::params![agent_id, task_id, default_thread_id],
     )?;
     conn.execute(
         "UPDATE attempt_artifacts SET session_id = ?1
          WHERE attempt_id IN (
+            SELECT id FROM work_attempts
+            WHERE task_id = ?2
+              AND COALESCE(thread_id, ?3) = ?3
+              AND status = 'queued'
+            UNION
             SELECT attempt_id FROM task_queue
-            WHERE task_id = ?2 AND status = 'queued' AND attempt_id IS NOT NULL
+            WHERE task_id = ?2
+              AND COALESCE(thread_id, ?3) = ?3
+              AND status = 'queued'
+              AND attempt_id IS NOT NULL
          )",
-        rusqlite::params![agent_id, task_id],
+        rusqlite::params![agent_id, task_id, default_thread_id],
     )?;
     conn.execute(
         "UPDATE work_attempts SET session_id = ?1
-         WHERE id IN (
-            SELECT attempt_id FROM task_queue
-            WHERE task_id = ?2 AND status = 'queued' AND attempt_id IS NOT NULL
-         ) AND status = 'queued'",
-        rusqlite::params![agent_id, task_id],
+         WHERE task_id = ?2
+           AND COALESCE(thread_id, ?3) = ?3
+           AND status = 'queued'",
+        rusqlite::params![agent_id, task_id, default_thread_id],
     )?;
     conn.execute(
         "UPDATE task_queue SET agent_id = ?1
-         WHERE task_id = ?2 AND status = 'queued'",
-        rusqlite::params![agent_id, task_id],
+         WHERE task_id = ?2
+           AND COALESCE(thread_id, ?3) = ?3
+           AND status = 'queued'",
+        rusqlite::params![agent_id, task_id, default_thread_id],
     )?;
     conn.execute(
         "UPDATE tasks SET session_id = ?1 WHERE id = ?2",
         rusqlite::params![agent_id, task_id],
     )?;
-    Ok(Some(previous_agent_id))
+    Ok(affected_sessions)
 }
 
 pub(super) fn refresh_logical_session_status(
@@ -2072,14 +2651,32 @@ pub(super) fn refresh_logical_session_status(
     )?;
     let waiting_task: bool = conn.query_row(
         "SELECT EXISTS(
-            SELECT 1 FROM tasks WHERE agent_id = ?1 AND status = 'waiting_for_input'
+             SELECT 1 FROM task_threads th
+             JOIN tasks t ON t.id = th.task_id
+             WHERE COALESCE(th.agent_id, t.agent_id) = ?1
+               AND th.status = 'waiting_for_input'
+               AND t.status NOT IN ('completed', 'cancelled')
+         )
+         OR EXISTS(
+             SELECT 1 FROM tasks t
+             WHERE t.agent_id = ?1 AND t.status = 'waiting_for_input'
+               AND NOT EXISTS (SELECT 1 FROM task_threads th WHERE th.task_id = t.id AND th.status = 'waiting_for_input')
          )",
         [session_id],
         |row| row.get(0),
     )?;
     let blocked_task: bool = conn.query_row(
         "SELECT EXISTS(
-            SELECT 1 FROM tasks WHERE agent_id = ?1 AND status = 'blocked'
+             SELECT 1 FROM task_threads th
+             JOIN tasks t ON t.id = th.task_id
+             WHERE COALESCE(th.agent_id, t.agent_id) = ?1
+               AND th.status = 'blocked'
+               AND t.status NOT IN ('completed', 'cancelled')
+         )
+         OR EXISTS(
+             SELECT 1 FROM tasks t
+             WHERE t.agent_id = ?1 AND t.status = 'blocked'
+               AND NOT EXISTS (SELECT 1 FROM task_threads th WHERE th.task_id = t.id AND th.status = 'blocked')
          )",
         [session_id],
         |row| row.get(0),
@@ -2197,6 +2794,8 @@ pub(super) fn row_to_task(row: &rusqlite::Row) -> Result<Task> {
             .get::<_, String>("task_type")
             .unwrap_or_else(|_| "normal".to_string()),
         hidden: row.get::<_, i32>("hidden").unwrap_or(0) != 0,
+        default_thread_id: row.get("default_thread_id").unwrap_or(None),
+        stage: row.get("stage").unwrap_or(None),
     })
 }
 
@@ -2942,6 +3541,103 @@ mod tests {
     }
 
     #[test]
+    fn task_reassignment_migrates_queued_main_work_without_affecting_secondary_threads() {
+        let (db, board) = setup();
+        db.with_conn(|conn| {
+            conn.execute_batch(
+                "INSERT INTO agents (id, name, backend, config) VALUES
+                    ('planner', 'Planner', 'codex', '{}'),
+                    ('implementer', 'Implementer', 'codex', '{}'),
+                    ('coder', 'Coder', 'codex', '{}');",
+            )
+        })
+        .unwrap();
+
+        let task = board
+            .create(&CreateTask {
+                title: "Reassign queued task".to_string(),
+                agent_id: Some("planner".to_string()),
+                ..Default::default()
+            })
+            .unwrap();
+        let threads = crate::tasks::threads::TaskThreadManager::new(db.clone());
+        let main_thread_id = threads.resolve_default_thread_id(&task.id).unwrap();
+        let secondary = threads
+            .create(
+                &task.id,
+                &crate::tasks::threads::CreateTaskThread {
+                    title: Some("Implementation".to_string()),
+                    agent_id: Some("coder".to_string()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+
+        let queue = crate::tasks::queue::TaskQueue::new(db.clone());
+        let main_queued = queue.enqueue(&task.id, "planner").unwrap();
+        let secondary_queued = queue
+            .enqueue_for_thread(&task.id, &secondary.id, "coder")
+            .unwrap();
+
+        // Unassigning while queued Main work exists is rejected.
+        let unassign_err = board
+            .update(
+                &task.id,
+                &UpdateTask {
+                    title: None,
+                    description: None,
+                    agent_id: Some(String::new()),
+                    priority: None,
+                },
+            )
+            .unwrap_err();
+        assert!(unassign_err.to_string().contains("cannot unassign"));
+
+        // Reassigning the task migrates queued Main work atomically while
+        // leaving the secondary thread's queued work untouched.
+        let updated = board
+            .update(
+                &task.id,
+                &UpdateTask {
+                    title: None,
+                    description: None,
+                    agent_id: Some("implementer".to_string()),
+                    priority: None,
+                },
+            )
+            .unwrap();
+        assert_eq!(updated.agent_id.as_deref(), Some("implementer"));
+        assert_eq!(
+            threads.get(&main_thread_id).unwrap().agent_id.as_deref(),
+            Some("implementer")
+        );
+        assert_eq!(
+            threads.get(&secondary.id).unwrap().agent_id.as_deref(),
+            Some("coder")
+        );
+
+        assert!(queue.claim("planner").unwrap().is_none());
+        let claimed_main = queue.claim("implementer").unwrap().unwrap();
+        assert_eq!(claimed_main.id, main_queued.id);
+        assert_eq!(
+            crate::sessions::SessionManager::new(db.clone())
+                .get_attempt(claimed_main.attempt_id.as_deref().unwrap())
+                .unwrap()
+                .session_id,
+            "implementer"
+        );
+        let claimed_secondary = queue.claim("coder").unwrap().unwrap();
+        assert_eq!(claimed_secondary.id, secondary_queued.id);
+        assert_eq!(
+            crate::sessions::SessionManager::new(db.clone())
+                .get_attempt(claimed_secondary.attempt_id.as_deref().unwrap())
+                .unwrap()
+                .session_id,
+            "coder"
+        );
+    }
+
+    #[test]
     fn syncs_native_plan_steps_and_rolls_up_completion() {
         let (db, board) = setup();
         db.with_conn(|conn| {
@@ -3026,6 +3722,140 @@ mod tests {
             .unwrap();
         assert_eq!(completed.len(), 1);
         assert_eq!(board.get(&parent.id).unwrap().status, TaskStatus::Completed);
+    }
+
+    #[test]
+    fn sync_and_defer_reported_subtasks_are_isolated_per_thread() {
+        let (db, board) = setup();
+        db.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO agents (id, name, backend, config)
+                 VALUES ('developer', 'Developer', 'codex', '{}'),
+                        ('reviewer', 'Reviewer', 'codex', '{}')",
+                [],
+            )
+        })
+        .unwrap();
+        let threads = crate::tasks::threads::TaskThreadManager::new(db.clone());
+        let parent = board
+            .create(&CreateTask {
+                title: "Multi-thread plan task".to_string(),
+                agent_id: Some("developer".to_string()),
+                ..Default::default()
+            })
+            .unwrap();
+        let main_thread_id = threads.resolve_default_thread_id(&parent.id).unwrap();
+        let review_thread = threads
+            .create(
+                &parent.id,
+                &crate::tasks::threads::CreateTaskThread {
+                    title: Some("Review".to_string()),
+                    agent_id: Some("reviewer".to_string()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let sessions = crate::sessions::SessionManager::new(db.clone());
+        sessions.ensure("developer", None).unwrap();
+        sessions.ensure("reviewer", None).unwrap();
+        db.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO work_attempts
+                    (id, session_id, task_id, thread_id, runner, status)
+                 VALUES ('attempt-main', 'developer', ?1, ?2, 'codex', 'running'),
+                        ('attempt-review', 'reviewer', ?1, ?3, 'codex', 'running')",
+                rusqlite::params![parent.id, main_thread_id, review_thread.id],
+            )
+        })
+        .unwrap();
+
+        board
+            .sync_reported_subtasks(
+                &parent.id,
+                "attempt-main",
+                &[
+                    ReportedSubtask {
+                        title: "Main step 1".to_string(),
+                        status: TaskStatus::Completed,
+                    },
+                    ReportedSubtask {
+                        title: "Main step 2".to_string(),
+                        status: TaskStatus::InProgress,
+                    },
+                    ReportedSubtask {
+                        title: "Main step 3".to_string(),
+                        status: TaskStatus::Pending,
+                    },
+                ],
+            )
+            .unwrap();
+
+        // A shorter plan emitted by a secondary thread must not overwrite or
+        // delete Main's checklist items.
+        let after_second = board
+            .sync_reported_subtasks(
+                &parent.id,
+                "attempt-review",
+                &[ReportedSubtask {
+                    title: "Review diff".to_string(),
+                    status: TaskStatus::InProgress,
+                }],
+            )
+            .unwrap();
+        let main_items: Vec<&Task> = after_second
+            .iter()
+            .filter(|task| {
+                task.context
+                    .as_ref()
+                    .and_then(|ctx| ctx.get("thread_id"))
+                    .and_then(serde_json::Value::as_str)
+                    == Some(main_thread_id.as_str())
+            })
+            .collect();
+        let review_items: Vec<&Task> = after_second
+            .iter()
+            .filter(|task| {
+                task.context
+                    .as_ref()
+                    .and_then(|ctx| ctx.get("thread_id"))
+                    .and_then(serde_json::Value::as_str)
+                    == Some(review_thread.id.as_str())
+            })
+            .collect();
+        assert_eq!(main_items.len(), 3);
+        assert_eq!(main_items[0].title, "Main step 1");
+        assert_eq!(main_items[1].title, "Main step 2");
+        assert_eq!(main_items[2].title, "Main step 3");
+        assert_eq!(review_items.len(), 1);
+        assert_eq!(review_items[0].title, "Review diff");
+
+        // Retiring the review thread's unfinished plan items must leave Main's
+        // live checklist intact.
+        let deferred = board
+            .defer_reported_subtasks_for_thread(
+                &parent.id,
+                Some(&review_thread.id),
+                "successful_attempt_completed",
+            )
+            .unwrap();
+        assert_eq!(deferred, 1);
+
+        let after_defer = board.list_subtasks(&parent.id).unwrap();
+        let review_item = after_defer
+            .iter()
+            .find(|task| task.title == "Review diff")
+            .unwrap();
+        assert_eq!(review_item.status, TaskStatus::Cancelled);
+        let main_step_2 = after_defer
+            .iter()
+            .find(|task| task.title == "Main step 2")
+            .unwrap();
+        let main_step_3 = after_defer
+            .iter()
+            .find(|task| task.title == "Main step 3")
+            .unwrap();
+        assert_eq!(main_step_2.status, TaskStatus::InProgress);
+        assert_eq!(main_step_3.status, TaskStatus::Pending);
     }
 
     #[test]
@@ -3427,6 +4257,52 @@ mod tests {
             .unwrap()
             .is_empty());
         assert_eq!(board.get(&task.id).unwrap().status, TaskStatus::Cancelled);
+    }
+
+    #[test]
+    fn child_roll_up_preserves_unanswered_thread_on_a_single_thread_parent() {
+        let (db, board) = setup();
+        let parent = board
+            .create(&CreateTask {
+                title: "Waiting parent".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        let child = board
+            .create(&CreateTask {
+                title: "Only child".into(),
+                parent_task_id: Some(parent.id.clone()),
+                ..Default::default()
+            })
+            .unwrap();
+        TaskThreadManager::new(db)
+            .update(
+                &parent.id,
+                &parent.id,
+                &super::super::threads::UpdateTaskThread {
+                    status: Some("waiting_for_input".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let completed = board.complete_and_roll_up(&child.id, None).unwrap();
+        assert_eq!(completed.len(), 1);
+        assert_eq!(
+            board.get(&parent.id).unwrap().status,
+            TaskStatus::WaitingForInput
+        );
+        assert!(board
+            .complete_ancestors_with(&parent.id, |_| Ok(()))
+            .unwrap()
+            .is_empty());
+        assert_eq!(
+            board
+                .complete_manually_with(&parent.id, |_| Ok(()))
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(board.get(&parent.id).unwrap().status, TaskStatus::Completed);
     }
 
     #[test]

@@ -298,6 +298,7 @@ impl ConnectJournal {
             tx.execute("UPDATE work_attempts SET status='failed',error_message='execution_state_lost_after_restart',native_session_id=NULL,completed_at=CURRENT_TIMESTAMP WHERE id IN (SELECT attempt_id FROM connect_commands WHERE status='accepted') AND status IN ('queued','preparing','running','waiting_for_input','review')", [])?;
             tx.execute("UPDATE task_queue SET status='failed',completed_at=CURRENT_TIMESTAMP WHERE attempt_id IN (SELECT attempt_id FROM connect_commands WHERE status='accepted') AND status IN ('queued','running')", [])?;
             tx.execute("UPDATE tasks SET status='blocked',active_attempt_id=NULL,updated_at=CURRENT_TIMESTAMP WHERE id IN (SELECT c.task_id FROM connect_commands c JOIN work_attempts a ON a.id=c.attempt_id WHERE c.status='accepted' AND a.error_message='execution_state_lost_after_restart')", [])?;
+            tx.execute("UPDATE task_threads SET status='blocked',active_attempt_id=NULL,updated_at=CURRENT_TIMESTAMP WHERE id IN (SELECT COALESCE(a.thread_id, c.task_id) FROM connect_commands c JOIN work_attempts a ON a.id=c.attempt_id WHERE c.status='accepted' AND a.error_message='execution_state_lost_after_restart')", [])?;
             tx.execute("UPDATE conversation_turns SET status = 'failed', error_message = 'execution_state_lost_after_restart', completed_at = CURRENT_TIMESTAMP WHERE id IN (SELECT turn_id FROM connect_commands WHERE status = 'accepted') AND status IN ('queued', 'running')", [])?;
             tx.commit()?;
             Ok(())

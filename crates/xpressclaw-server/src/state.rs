@@ -8,6 +8,7 @@ use xpressclaw_core::conversations::event_bus::ConversationEventBus;
 use xpressclaw_core::db::Database;
 use xpressclaw_core::docker::manager::DockerManager;
 use xpressclaw_core::llm::router::LlmRouter;
+use xpressclaw_core::sessions::WorkAttempt;
 use xpressclaw_core::tools::mcp_manager::McpManager;
 use xpressclaw_core::workers::acp::{AcpElicitationBroker, AcpInterruptMode, AcpTurnControlBroker};
 use xpressclaw_core::workers::native::{
@@ -263,7 +264,7 @@ impl AppState {
                 return;
             };
             if !xpressclaw_core::tasks::queue::TaskQueue::new(state.db.clone())
-                .has_queued_for_task(task_id)
+                .has_queued_for_thread(task_id, attempt.thread_id.as_deref())
                 .unwrap_or(false)
             {
                 return;
@@ -289,6 +290,55 @@ impl AppState {
                 tracing::warn!(attempt_id, %error, "failed to interrupt unresponsive harness");
             }
         });
+    }
+
+    /// Signal only the attempts retired by the cancellation transaction. A
+    /// failed stop leaves the running dispatch and container marker together
+    /// until the worker exits or startup recovery takes over.
+    pub(crate) async fn cleanup_cancelled_attempts(
+        &self,
+        attempts: &[WorkAttempt],
+        reason: &str,
+    ) -> xpressclaw_core::error::Result<()> {
+        for attempt in attempts {
+            self.turn_controls
+                .request_interrupt(&attempt.id, AcpInterruptMode::Immediate);
+            self.elicitations.cancel_attempt(&attempt.id);
+        }
+        let docker = if attempts.iter().any(|a| a.container_id.is_some()) {
+            self.docker().await
+        } else {
+            None
+        };
+        self.release_cancelled_dispatches(attempts, reason, docker.as_deref())
+            .await
+    }
+
+    pub(crate) async fn release_cancelled_dispatches(
+        &self,
+        attempts: &[WorkAttempt],
+        reason: &str,
+        docker: Option<&DockerManager>,
+    ) -> xpressclaw_core::error::Result<()> {
+        use xpressclaw_core::sessions::SessionManager;
+        let sessions = SessionManager::new(self.db.clone());
+        for attempt in attempts {
+            if attempt.container_id.is_some() {
+                // Worker exit may already have released this lease while we
+                // waited for the engine or stopped a sibling container.
+                let current = sessions.get_attempt(&attempt.id)?;
+                if current.container_id != attempt.container_id {
+                    continue;
+                }
+                let Some(docker) = docker else { continue };
+                if let Err(error) = docker.stop_preserving(&attempt.session_id).await {
+                    tracing::warn!(attempt_id = attempt.id, %error, "retaining cancelled dispatch until worker exit");
+                    continue;
+                }
+            }
+            sessions.release_cancelled_dispatch(attempt, reason)?;
+        }
+        Ok(())
     }
 
     /// Stop one worker attempt without cancelling its task. Any queued user
@@ -330,9 +380,7 @@ impl AppState {
                     "cannot stop the active agent container".to_string(),
                 )
             })?;
-            if docker.is_running(&current.session_id).await {
-                docker.stop_preserving(&current.session_id).await?;
-            }
+            docker.stop_preserving(&current.session_id).await?;
             sessions.clear_container(attempt_id)?;
         }
 
@@ -359,15 +407,9 @@ impl AppState {
             queue.complete(queue_id, "interrupted by user")?;
         }
         if let Some(task_id) = current.task_id.as_deref() {
-            let status = if queue.has_queued_for_task(task_id)? {
-                "in_progress"
-            } else {
-                "pending"
-            };
-            TaskBoard::new(self.db.clone()).update_status(
+            TaskBoard::new(self.db.clone()).refresh_execution_status(
                 task_id,
-                status,
-                Some(&current.session_id),
+                xpressclaw_core::tasks::board::TaskStatus::Pending,
             )?;
         }
         sessions.refresh_status(&current.session_id)?;

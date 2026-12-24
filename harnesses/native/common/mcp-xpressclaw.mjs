@@ -17,6 +17,7 @@ const BASE_URL = (process.env.XPRESSCLAW_URL ?? '').replace(/\/$/, '');
 const CONTROL_TOKEN = process.env.XPRESSCLAW_CONTROL_TOKEN ?? '';
 const AGENT_ID = process.env.XPRESSCLAW_AGENT_ID ?? process.env.AGENT_ID ?? '';
 const TASK_ID = process.env.XPRESSCLAW_TASK_ID ?? '';
+const THREAD_ID = process.env.XPRESSCLAW_THREAD_ID ?? '';
 const CONVERSATION_ID = process.env.XPRESSCLAW_CONVERSATION_ID ?? '';
 const CONNECTED = process.env.XPRESSCLAW_CONNECT === '1';
 const CONNECT_COMMAND_ID = process.env.XPRESSCLAW_CONNECT_COMMAND_ID;
@@ -818,6 +819,7 @@ export function buildWakeupRequest(
   {
     agentId = AGENT_ID,
     taskId = TASK_ID,
+    threadId = THREAD_ID,
     conversationId = CONVERSATION_ID,
   } = {},
 ) {
@@ -846,6 +848,7 @@ export function buildWakeupRequest(
     title: name,
     description: args.message.trim(),
     ...(taskId ? { continuation_task_id: taskId } : {}),
+    ...(taskId && threadId ? { continuation_thread_id: threadId } : {}),
     ...(!taskId && conversationId ? { conversation_id: conversationId } : {}),
     ...(hasDelay ? { delay_seconds: args.delay_seconds } : { run_at: args.run_at.trim() }),
   };
@@ -1291,7 +1294,11 @@ async function callTool(name, argumentsValue) {
   if (name === 'create_task' || name === 'create_tasks') {
     const args = argumentsValue ?? {};
     const parent_task_id = Object.hasOwn(args, 'parent_task_id') ? args.parent_task_id : (TASK_ID || null);
-    return api(`${environmentPath}/tasks${name === 'create_tasks' ? '/batch' : ''}`, { method: 'POST', body: JSON.stringify({ ...args, parent_task_id }) });
+    const body = { ...args, parent_task_id };
+    if (THREAD_ID && parent_task_id && parent_task_id === TASK_ID) {
+      body.parent_thread_id = THREAD_ID;
+    }
+    return api(`${environmentPath}/tasks${name === 'create_tasks' ? '/batch' : ''}`, { method: 'POST', body: JSON.stringify(body) });
   }
   if (name === 'update_task_planning') {
     const { task_id, ...change } = argumentsValue;
@@ -1325,7 +1332,9 @@ async function callTool(name, argumentsValue) {
   if (name === 'publish_task_files') {
     if (!TASK_ID) throw new Error('This turn has no task');
     if (!Array.isArray(argumentsValue?.files)) throw new Error('files is required');
-    return api(`${environmentPath}/tasks/${encodeURIComponent(TASK_ID)}/files`, { method: 'POST', body: JSON.stringify({ content: argumentsValue.content ?? '', files: argumentsValue.files.map(file => path.resolve(file)) }) });
+    const body = { content: argumentsValue.content ?? '', files: argumentsValue.files.map(file => path.resolve(file)) };
+    if (THREAD_ID) body.thread_id = THREAD_ID;
+    return api(`${environmentPath}/tasks/${encodeURIComponent(TASK_ID)}/files`, { method: 'POST', body: JSON.stringify(body) });
   }
   if (name === 'review_delegated_task') {
     if (!TASK_ID) throw new Error('Review delegated results from their parent task.');

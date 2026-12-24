@@ -160,6 +160,7 @@ fn ui_domain_mask_for_table(table: &str) -> u32 {
         | "conversation_turns"
         | "conversation_agent_sessions" => ui_domains::CONVERSATIONS,
         "tasks"
+        | "task_threads"
         | "task_messages"
         | "task_message_attachments"
         | "task_message_sync"
@@ -3037,6 +3038,7 @@ fn schema_migrations() -> &'static [(u32, &'static str)] {
         (57, MIGRATION_V57),
         (58, include_str!("tasks/directories.sql")),
         (59, MIGRATION_V59),
+        (60, include_str!("tasks/threads.sql")),
     ]
 }
 
@@ -3274,7 +3276,7 @@ mod tests {
                 |row| row.get(0),
             )
             .unwrap();
-        assert_eq!(version, "59");
+        assert_eq!(version, "60");
         let visualization_table: i64 = conn
             .query_row(
                 "SELECT COUNT(*) FROM sqlite_master
@@ -4417,6 +4419,81 @@ flows:
         assert!(tables.contains(&"dashboard_metric_points".to_string()));
         assert!(tables.contains(&"dashboard_git_baselines".to_string()));
         assert!(tables.contains(&"workflow_instance_agent_bindings".to_string()));
+        assert!(tables.contains(&"task_threads".to_string()));
+    }
+
+    #[test]
+    fn migration_v60_losslessly_backfills_existing_tasks_messages_and_sessions() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("upgrade-v60.db");
+        ensure_sqlite_vec();
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        register_sql_functions(&conn).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE config (key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP);",
+        )
+        .unwrap();
+        for (version, sql) in schema_migrations() {
+            if *version >= 60 {
+                break;
+            }
+            conn.execute_batch(sql).unwrap();
+            conn.execute(
+                "INSERT OR REPLACE INTO config (key, value) VALUES ('schema_version', ?1)",
+                [version.to_string()],
+            )
+            .unwrap();
+        }
+        conn.execute_batch(
+            "INSERT INTO agents (id, name, backend, config) VALUES ('atlas', 'Atlas', 'native', '{}');
+             INSERT INTO logical_sessions (id, agent_id) VALUES ('atlas', 'atlas');
+             INSERT INTO tasks (id, title, status, agent_id) VALUES ('legacy-task', 'Legacy work', 'completed', 'atlas');
+             INSERT INTO task_messages (task_id, role, content) VALUES ('legacy-task', 'user', 'Hello'), ('legacy-task', 'assistant', 'Hi there');
+             INSERT INTO work_attempts (id, session_id, task_id, runner, status, native_session_id)
+                VALUES ('att-1', 'atlas', 'legacy-task', 'codex', 'completed', 'acp-sess-123');
+             INSERT INTO session_events (session_id, attempt_id, task_id, source_type, event_type, summary, payload)
+                VALUES ('atlas', 'att-1', 'legacy-task', 'acp', 'agent_message', 'Hi there', '{}');",
+        )
+        .unwrap();
+        drop(conn);
+
+        let db = Database::open(&path).unwrap();
+        db.with_conn(|conn| {
+            let default_tid: Option<String> = conn.query_row(
+                "SELECT default_thread_id FROM tasks WHERE id = 'legacy-task'",
+                [],
+                |row| row.get(0),
+            )?;
+            let (thread_title, thread_status): (String, String) = conn.query_row(
+                "SELECT title, status FROM task_threads WHERE id = 'legacy-task' AND task_id = 'legacy-task'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?;
+            let msg_tids: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM task_messages WHERE task_id = 'legacy-task' AND thread_id = 'legacy-task'",
+                [],
+                |row| row.get(0),
+            )?;
+            let (att_tid, native_id): (Option<String>, Option<String>) = conn.query_row(
+                "SELECT thread_id, native_session_id FROM work_attempts WHERE id = 'att-1'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?;
+            let ev_tid: Option<String> = conn.query_row(
+                "SELECT thread_id FROM session_events WHERE attempt_id = 'att-1'",
+                [],
+                |row| row.get(0),
+            )?;
+            assert_eq!(default_tid.as_deref(), Some("legacy-task"));
+            assert_eq!(thread_title, "Main");
+            assert_eq!(thread_status, "completed");
+            assert_eq!(msg_tids, 2);
+            assert_eq!(att_tid.as_deref(), Some("legacy-task"));
+            assert_eq!(native_id.as_deref(), Some("acp-sess-123"));
+            assert_eq!(ev_tid.as_deref(), Some("legacy-task"));
+            Ok::<_, rusqlite::Error>(())
+        })
+        .unwrap();
     }
 
     #[test]

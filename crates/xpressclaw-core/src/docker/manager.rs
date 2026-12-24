@@ -844,7 +844,7 @@ impl DockerManager {
     pub async fn stop_preserving(&self, agent_id: &str) -> Result<()> {
         self.stop_agent_forwards(agent_id).await;
         let container_name = self.owned_project_container_name(agent_id)?;
-        if !self.is_container_running(&container_name).await {
+        if !self.running_for_stop(&container_name).await? {
             return Ok(());
         }
         let stop_opts = StopContainerOptions { t: 2 };
@@ -854,7 +854,7 @@ impl DockerManager {
             .await
         {
             warn!(agent_id, %error, "error stopping retained Agent container");
-            if self.is_container_running(&container_name).await {
+            if self.running_for_stop(&container_name).await? {
                 return Err(Error::Container(format!(
                     "failed to stop retained Agent container: {error}"
                 )));
@@ -862,6 +862,17 @@ impl DockerManager {
         }
         info!(agent_id, "stopped and retained Agent container");
         Ok(())
+    }
+
+    // A missing container is stopped. A failed inspection cannot release a lease.
+    async fn running_for_stop(&self, name: &str) -> Result<bool> {
+        let Some(container) = self.inspect_optional(name).await? else {
+            return Ok(false);
+        };
+        container
+            .state
+            .and_then(|state| state.running)
+            .ok_or_else(|| Error::Container(format!("missing running state for container {name}")))
     }
 
     /// Whether this named container is a retained project environment.

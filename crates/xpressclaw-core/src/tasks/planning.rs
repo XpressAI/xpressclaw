@@ -60,6 +60,19 @@ pub(super) const ELIGIBLE: &str = "
     AND t.backlog = 0
     AND (t.start_after IS NULL OR julianday(t.start_after) <= julianday(?1))
     AND NOT EXISTS (SELECT 1 FROM projects p WHERE p.id = t.project_id AND p.deletion_started_at IS NOT NULL)
+    AND candidate.task_id = t.id AND candidate.session_id = q.agent_id
+    AND COALESCE(candidate.thread_id, t.default_thread_id, t.id) = COALESCE(q.thread_id, t.default_thread_id, t.id)
+    AND EXISTS (
+      SELECT 1 FROM task_threads th
+      JOIN agents exec_agent ON exec_agent.id = q.agent_id
+      WHERE th.id = COALESCE(q.thread_id, t.default_thread_id, t.id) AND th.task_id = t.id
+        AND th.status NOT IN ('completed', 'cancelled')
+        AND exec_agent.project_id IS t.project_id
+        AND q.agent_id = CASE
+            WHEN th.id = COALESCE(t.default_thread_id, t.id) THEN COALESCE(t.agent_id, th.agent_id)
+            ELSE COALESCE(th.agent_id, t.agent_id)
+        END
+    )
     AND NOT EXISTS (
       SELECT 1 FROM task_dependencies d JOIN tasks dependency ON dependency.id = d.depends_on_id
       WHERE d.task_id = t.id AND dependency.status != 'completed'
@@ -68,9 +81,10 @@ pub(super) const ELIGIBLE: &str = "
       SELECT 1 FROM tasks child
       WHERE child.parent_task_id = t.id AND child.blocks_parent = 1 AND child.status != 'completed'
     ) OR ({recovery_grant}) OR (
-      candidate.session_id = t.agent_id AND q.agent_id = t.agent_id
-      AND EXISTS (SELECT 1 FROM task_messages message
-                  WHERE message.id = candidate.trigger_message_id AND message.task_id = t.id AND message.role = 'user')
+      EXISTS (SELECT 1 FROM task_messages message
+              WHERE message.id = candidate.trigger_message_id
+                AND message.task_id = t.id AND message.role = 'user'
+                AND COALESCE(message.thread_id, t.default_thread_id, t.id) = COALESCE(q.thread_id, t.default_thread_id, t.id))
       AND NOT EXISTS (SELECT 1 FROM connect_work w WHERE w.kind = 'task_turn' AND w.local_id = t.id)
       AND NOT EXISTS (SELECT 1 FROM workflow_step_executions execution
                       WHERE execution.continuation_attempt_id = candidate.id
@@ -110,6 +124,8 @@ fn snapshot_sql() -> String {
 
 const SNAPSHOT: &str = "WITH facts AS (
  SELECT tasks.*,
+   EXISTS(SELECT 1 FROM task_threads th WHERE th.task_id=tasks.id AND th.status='waiting_for_input')
+   OR EXISTS(SELECT 1 FROM work_attempts a WHERE a.task_id=tasks.id AND a.status='waiting_for_input') AS needs_input,
    EXISTS(SELECT 1 FROM task_queue q WHERE q.task_id = tasks.id AND q.status = 'running') AS claimed,
    EXISTS(SELECT 1 FROM work_attempts a WHERE a.task_id = tasks.id AND a.status IN ('preparing','running')) AS live,
    EXISTS(SELECT 1 FROM task_queue q WHERE q.task_id = tasks.id AND q.status = 'queued') AS queued,
@@ -126,7 +142,7 @@ const SNAPSHOT: &str = "WITH facts AS (
  SELECT facts.*,
  CASE
    WHEN status IN ('completed','cancelled') THEN 'done'
-   WHEN status = 'waiting_for_input' OR EXISTS(SELECT 1 FROM work_attempts a WHERE a.task_id = facts.id AND a.status = 'waiting_for_input') THEN 'input'
+   WHEN status = 'waiting_for_input' OR needs_input THEN 'input'
    WHEN live THEN 'working'
    WHEN reviewing THEN 'review'
    WHEN claimed THEN 'working'
@@ -141,7 +157,7 @@ const SNAPSHOT: &str = "WITH facts AS (
    WHEN status IN ('completed','cancelled') THEN 'Finished tasks cannot be planned. Open task details to reopen work.'
    WHEN claimed OR live THEN 'This task has an active turn. Planning cannot interrupt it.'
    WHEN reviewing THEN 'Pull-request review must be handled in task details.'
-   WHEN status IN ('waiting_for_input','blocked') OR EXISTS(SELECT 1 FROM work_attempts a WHERE a.task_id = facts.id AND a.status = 'waiting_for_input') THEN 'Respond or retry in task details before planning another turn.'
+   WHEN status IN ('waiting_for_input','blocked') OR needs_input THEN 'Respond or retry in task details before planning another turn.'
    ELSE NULL
  END AS planning_disabled_reason
  FROM facts
@@ -325,16 +341,17 @@ impl TaskPlanner {
             crate::projects::require_project_task(conn, &project, id)?;
             let task = read_planning(conn, id)?;
             let mut statement = conn.prepare(
-                "SELECT id,role,content,timestamp FROM task_messages WHERE task_id=?1 ORDER BY id DESC LIMIT 20"
+                "SELECT id,role,content,timestamp,COALESCE(thread_id,task_id),agent_id FROM task_messages WHERE task_id=?1 ORDER BY id DESC LIMIT 20"
             )?;
             let mut messages = statement.query_map([id], |row| Ok(serde_json::json!({
                 "id": row.get::<_, i64>(0)?, "role": row.get::<_, String>(1)?,
                 "content": row.get::<_, String>(2)?, "timestamp": row.get::<_, String>(3)?,
+                "thread_id":row.get::<_,String>(4)?, "agent_id":row.get::<_,Option<String>>(5)?,
             })))?.collect::<std::result::Result<Vec<_>, _>>()?;
             messages.reverse();
             let latest_attempt = conn.query_row(
-                "SELECT id,status,COALESCE(result,error_message,'') FROM work_attempts WHERE task_id=?1 ORDER BY created_at DESC,rowid DESC LIMIT 1", [id],
-                |row| Ok(serde_json::json!({"id":row.get::<_,String>(0)?,"status":row.get::<_,String>(1)?,"result":row.get::<_,String>(2)?})),
+                "SELECT id,status,COALESCE(result,error_message,''),COALESCE(thread_id,task_id),session_id FROM work_attempts WHERE task_id=?1 ORDER BY created_at DESC,rowid DESC LIMIT 1", [id],
+                |row| Ok(serde_json::json!({"id":row.get::<_,String>(0)?,"status":row.get::<_,String>(1)?,"result":row.get::<_,String>(2)?, "thread_id":row.get::<_,String>(3)?, "agent_id":row.get::<_,String>(4)?})),
             ).optional()?;
             Ok(serde_json::json!({"task": task, "messages": messages, "latest_attempt":latest_attempt}))
         })
@@ -395,12 +412,19 @@ impl TaskPlanner {
                 PlanningAction::Assign { agent_id } => {
                     if agent_id.is_empty() { return Err(Error::Task("Choose an assigned agent".into())); }
                     ensure_task_agent_project(&tx, id, agent_id)?;
+                    let default_thread_id =
+                        crate::tasks::threads::TaskThreadManager::ensure_default_thread_in_transaction(&tx, id)?;
                     tx.execute("INSERT OR IGNORE INTO logical_sessions (id, agent_id) VALUES (?1, ?1)", [agent_id])?;
-                    tx.execute("UPDATE session_events SET session_id = ?1 WHERE attempt_id IN (SELECT attempt_id FROM task_queue WHERE task_id = ?2 AND status = 'queued')", params![agent_id, id])?;
-                    tx.execute("UPDATE attempt_artifacts SET session_id = ?1 WHERE attempt_id IN (SELECT attempt_id FROM task_queue WHERE task_id = ?2 AND status = 'queued')", params![agent_id, id])?;
-                    tx.execute("UPDATE work_attempts SET session_id = ?1 WHERE task_id = ?2 AND status = 'queued'", params![agent_id, id])?;
-                    tx.execute("UPDATE task_queue SET agent_id = ?1 WHERE task_id = ?2 AND status = 'queued'", params![agent_id, id])?;
+                    tx.execute("UPDATE session_events SET session_id = ?1 WHERE attempt_id IN (SELECT attempt_id FROM task_queue WHERE task_id = ?2 AND COALESCE(thread_id, task_id) = ?3 AND status = 'queued')", params![agent_id, id, default_thread_id])?;
+                    tx.execute("UPDATE attempt_artifacts SET session_id = ?1 WHERE attempt_id IN (SELECT attempt_id FROM task_queue WHERE task_id = ?2 AND COALESCE(thread_id, task_id) = ?3 AND status = 'queued')", params![agent_id, id, default_thread_id])?;
+                    tx.execute("UPDATE work_attempts SET session_id = ?1 WHERE task_id = ?2 AND COALESCE(thread_id, task_id) = ?3 AND status = 'queued'", params![agent_id, id, default_thread_id])?;
+                    tx.execute("UPDATE task_queue SET agent_id = ?1 WHERE task_id = ?2 AND COALESCE(thread_id, task_id) = ?3 AND status = 'queued'", params![agent_id, id, default_thread_id])?;
                     tx.execute("UPDATE tasks SET agent_id = ?1, session_id = ?1 WHERE id = ?2", params![agent_id, id])?;
+                    tx.execute(
+                        "UPDATE task_threads SET agent_id = ?1, updated_at = CURRENT_TIMESTAMP
+                         WHERE id = ?2",
+                        params![agent_id, default_thread_id],
+                    )?;
                     if let Some(previous) = current.task.agent_id.as_deref() { refresh_logical_session_status(&tx, previous)?; }
                     refresh_logical_session_status(&tx, agent_id)?;
                 }
@@ -435,8 +459,19 @@ impl TaskPlanner {
             // task identity. Existing queued work is coalesced by enqueue.
             if matches!(request.change, PlanningAction::Queue | PlanningAction::Schedule { .. } | PlanningAction::Assign { .. }) {
                 let updated = read_planning(&tx, id)?;
-                if let Some(agent_id) = updated.task.agent_id.as_deref().filter(|_| !updated.task.backlog) {
-                    TaskQueue::enqueue_in_transaction(&tx, id, agent_id)?;
+                let has_other_queued_or_running: bool = if matches!(request.change, PlanningAction::Assign { .. }) {
+                    false
+                } else {
+                    tx.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM task_queue WHERE task_id = ?1 AND status IN ('queued', 'running'))",
+                        [id],
+                        |row| row.get(0),
+                    )?
+                };
+                if !has_other_queued_or_running {
+                    if let Some(agent_id) = updated.task.agent_id.as_deref().filter(|_| !updated.task.backlog) {
+                        TaskQueue::enqueue_in_transaction(&tx, id, agent_id)?;
+                    }
                 }
             }
             let updated = read_planning(&tx, id)?;
@@ -1166,6 +1201,89 @@ mod tests {
         );
         db.with_conn(|conn| conn.execute_batch("INSERT INTO projects(id,name,deletion_started_at) VALUES('deleting','Deleting',CURRENT_TIMESTAMP); UPDATE tasks SET project_id = 'deleting' WHERE title = 'C';")).unwrap();
         assert!(queue.enqueue(&c.id, "atlas").is_err());
+    }
+
+    #[test]
+    fn explicit_user_reply_on_secondary_thread_bypasses_blocking_child() {
+        let db = Arc::new(Database::open_memory().unwrap());
+        let agents = crate::agents::registry::AgentRegistry::new(db.clone());
+        agents.ensure("planner", "native").unwrap();
+        agents.ensure("coder", "native").unwrap();
+        db.with_conn(|conn| {
+            conn.execute_batch(
+                "INSERT INTO projects (id, name) VALUES ('shared', 'Shared');
+                 UPDATE agents SET project_id = 'shared' WHERE id IN ('planner', 'coder');",
+            )
+        })
+        .unwrap();
+        let board = TaskBoard::new(db.clone());
+        let queue = TaskQueue::new(db.clone());
+        let threads = crate::tasks::threads::TaskThreadManager::new(db.clone());
+        let conversation = crate::tasks::conversation::TaskConversation::new(db.clone());
+
+        let parent = board
+            .create(&CreateTask {
+                title: "Parent".into(),
+                agent_id: Some("planner".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        let _blocking_child = board
+            .create(&CreateTask {
+                title: "Blocking child".into(),
+                agent_id: Some("planner".into()),
+                parent_task_id: Some(parent.id.clone()),
+                ..Default::default()
+            })
+            .unwrap();
+        let coder_thread = threads
+            .create(
+                &parent.id,
+                &crate::tasks::threads::CreateTaskThread {
+                    title: Some("Coder".into()),
+                    agent_id: Some("coder".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+
+        // A bare enqueue without an explicit user message stays blocked by the child.
+        queue
+            .enqueue_for_thread(&parent.id, &coder_thread.id, "coder")
+            .unwrap();
+        assert!(queue.claim("coder").unwrap().is_none());
+
+        // An explicit user message on the secondary thread admits the coder turn through the child blocker.
+        let msg = conversation
+            .add_message_for_thread(
+                &parent.id,
+                &coder_thread.id,
+                "user",
+                "Help unblock the child task.",
+            )
+            .unwrap();
+        db.with_conn(|conn| {
+            let tx = conn.unchecked_transaction()?;
+            TaskQueue::enqueue_continuation_for_thread_message_in_transaction(
+                &tx,
+                &parent.id,
+                &coder_thread.id,
+                "coder",
+                msg.id,
+                &msg.timestamp,
+            )?;
+            tx.commit()?;
+            Ok::<_, Error>(())
+        })
+        .unwrap();
+
+        let claimed = queue
+            .claim("coder")
+            .unwrap()
+            .expect("explicit user reply on secondary thread should claim past blocking child");
+        assert_eq!(claimed.task_id, parent.id);
+        assert_eq!(claimed.thread_id.as_deref(), Some(coder_thread.id.as_str()));
+        assert_eq!(claimed.agent_id, "coder");
     }
 }
 

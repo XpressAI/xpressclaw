@@ -20,9 +20,7 @@ use xpressclaw_core::{
         },
         manager::DockerManager,
     },
-    tasks::{
-        attachments::DecodedImageAttachment, board::TaskBoard, conversation::TaskConversation,
-    },
+    tasks::{attachments::DecodedImageAttachment, conversation::TaskConversation},
 };
 
 type ApiError = (StatusCode, Json<Value>);
@@ -403,6 +401,8 @@ struct PublishInput {
     #[serde(default)]
     content: String,
     files: Vec<String>,
+    #[serde(default)]
+    thread_id: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -467,12 +467,11 @@ async fn publish_task_files(
 ) -> ApiResult<Json<Value>> {
     authorize(&state, &agent_id, &headers)?;
     require_agent(&headers, &agent_id)?;
-    let task = TaskBoard::new(state.db.clone())
-        .get(&task_id)
-        .map_err(bad)?;
-    if task.agent_id.as_deref() != Some(&agent_id) {
-        return Err(forbidden());
-    }
+    let conversation = TaskConversation::new(state.db.clone());
+    let attempt_id = conversation
+        .publication_attempt(&task_id, &agent_id, input.thread_id.as_deref())
+        .map_err(bad)?
+        .ok_or_else(forbidden)?;
     if input.files.is_empty() || input.files.len() > 8 {
         return Err(bad("Publish between 1 and 8 files or folders"));
     }
@@ -481,9 +480,10 @@ async fn publish_task_files(
         docker.container_files(&agent_id, request)
     })
     .await?;
-    let message = TaskConversation::new(state.db.clone())
-        .add_message_with_attachments(&task_id, "assistant", &input.content, &files)
-        .map_err(bad)?;
+    let message = conversation
+        .publish_attempt_files(&task_id, &agent_id, &attempt_id, &input.content, &files)
+        .map_err(bad)?
+        .ok_or_else(forbidden)?;
     Ok(Json(json!(message)))
 }
 
@@ -550,6 +550,7 @@ mod tests {
     use http_body_util::BodyExt;
     use std::sync::Arc;
     use tower::ServiceExt;
+    use xpressclaw_core::tasks::board::TaskBoard;
     use xpressclaw_core::{
         agents::registry::AgentRegistry,
         config::{AgentConfig, Config},
@@ -1024,5 +1025,120 @@ mod tests {
                 .unwrap();
             assert_eq!(response.status(), StatusCode::FORBIDDEN);
         }
+    }
+
+    #[tokio::test]
+    async fn secondary_thread_agent_is_authorized_to_publish_files_to_its_thread() {
+        let (app, db) = app();
+        let board = TaskBoard::new(db.clone());
+        let task = board
+            .create(&CreateTask {
+                title: "Plan and implement".into(),
+                agent_id: Some("atlas".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        let thread_manager = xpressclaw_core::tasks::threads::TaskThreadManager::new(db.clone());
+        let coder_thread = thread_manager
+            .create(
+                &task.id,
+                &xpressclaw_core::tasks::threads::CreateTaskThread {
+                    title: Some("Coder".into()),
+                    kind: Some("thread".into()),
+                    agent_id: Some("helper".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let cancelled_thread = thread_manager
+            .create(
+                &task.id,
+                &xpressclaw_core::tasks::threads::CreateTaskThread {
+                    title: Some("Cancelled".into()),
+                    kind: Some("thread".into()),
+                    agent_id: Some("helper".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        thread_manager
+            .update(
+                &task.id,
+                &cancelled_thread.id,
+                &xpressclaw_core::tasks::threads::UpdateTaskThread {
+                    status: Some("cancelled".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+
+        let queue = xpressclaw_core::tasks::queue::TaskQueue::new(db.clone());
+        queue
+            .enqueue_for_thread(&task.id, &coder_thread.id, "helper")
+            .unwrap();
+        let item = queue.claim("helper").unwrap().unwrap();
+        let attempt = item.attempt_id.as_deref().unwrap();
+        let sessions = xpressclaw_core::sessions::SessionManager::new(db.clone());
+        sessions
+            .transition_attempt(attempt, "running", "Working", None, None)
+            .unwrap();
+        let chat = TaskConversation::new(db.clone());
+        for tid in [Some(coder_thread.id.as_str()), None] {
+            assert_eq!(
+                chat.publication_attempt(&task.id, "helper", tid)
+                    .unwrap()
+                    .as_deref(),
+                Some(attempt)
+            );
+        }
+        for tid in [&task.id, &cancelled_thread.id] {
+            assert!(chat
+                .publication_attempt(&task.id, "helper", Some(tid))
+                .unwrap()
+                .is_none());
+        }
+        let published = chat
+            .publish_attempt_files(&task.id, "helper", attempt, "Saved", &[])
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            published.thread_id.as_deref(),
+            Some(coder_thread.id.as_str())
+        );
+        assert_eq!(published.agent_id.as_deref(), Some("helper"));
+
+        // End-to-end HTTP route check: helper passes authorization (hits empty-files 400), outsider gets 403.
+        let (status, _) = planning_request(
+            &app,
+            "POST",
+            &format!("/helper/tasks/{}/files", task.id),
+            "helper",
+            json!({"files": [], "content": "Artifacts", "thread_id": coder_thread.id}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+
+        let (status, _) = planning_request(
+            &app,
+            "POST",
+            &format!("/outsider/tasks/{}/files", task.id),
+            "outsider",
+            json!({"files": [], "content": "Artifacts", "thread_id": coder_thread.id}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        sessions
+            .cancel_task_attempts(&task.id, "Cancelled while copying")
+            .unwrap();
+        assert!(chat
+            .publish_attempt_files(&task.id, "helper", attempt, "Too late", &[])
+            .unwrap()
+            .is_none());
+        assert_eq!(
+            chat.get_messages_after_for_thread(&task.id, Some(&coder_thread.id), None)
+                .unwrap()
+                .len(),
+            1
+        );
     }
 }

@@ -41,6 +41,7 @@ pub enum GithubReviewGate {
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub struct TaskPullRequest {
     pub task_id: String,
+    pub thread_id: Option<String>,
     pub agent_id: String,
     pub owner: String,
     pub repo: String,
@@ -56,6 +57,29 @@ pub struct TaskPullRequest {
     pub last_feedback_at: Option<String>,
     pub after_cursor: Option<String>,
     pub last_error: Option<String>,
+}
+
+impl TaskPullRequest {
+    /// A poll may return after a cancellation and re-registration of the
+    /// same PR. Assignment changes within the same thread remain valid.
+    pub(crate) fn is_current(&self, conn: &rusqlite::Connection) -> Result<bool> {
+        Ok(conn.query_row(
+            "SELECT EXISTS(
+                SELECT 1 FROM task_pull_requests
+                WHERE task_id = ?1 AND owner = ?2 AND repo = ?3 AND number = ?4
+                  AND status = 'waiting' AND thread_id IS ?5 AND expires_at = ?6
+            )",
+            rusqlite::params![
+                self.task_id,
+                self.owner,
+                self.repo,
+                self.number as i64,
+                self.thread_id,
+                self.expires_at
+            ],
+            |row| row.get(0),
+        )?)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -111,23 +135,68 @@ impl GithubReviewManager {
         registration_id: &str,
         registration_key: &str,
     ) -> Result<(String, bool)> {
+        self.begin_registration_for_thread(
+            task_id,
+            agent_id,
+            None,
+            repository,
+            registration_id,
+            registration_key,
+        )
+    }
+
+    pub fn begin_registration_for_thread(
+        &self,
+        task_id: &str,
+        agent_id: &str,
+        thread_id: Option<&str>,
+        repository: &str,
+        registration_id: &str,
+        registration_key: &str,
+    ) -> Result<(String, bool)> {
         validate_registration_id(registration_id)?;
         validate_registration_key(registration_key)?;
         let (owner, repo) = parse_repository(repository)?;
         let now = Utc::now();
         self.db.with_conn(|conn| {
             let transaction = conn.unchecked_transaction()?;
-            activate_registration_task_in_connection(&transaction, task_id, agent_id)?;
+            let resolved_thread_id = activate_registration_task_in_connection(
+                &transaction,
+                task_id,
+                agent_id,
+                thread_id,
+            )?;
+            // Clean up any retired number=0 sentinel before checking for an active gate.
+            transaction.execute(
+                "DELETE FROM task_pull_requests
+                 WHERE task_id = ?1 AND owner = ?2 AND repo = ?3 AND number = 0
+                   AND status NOT IN ('waiting', 'attention')",
+                rusqlite::params![task_id, owner, repo],
+            )?;
             let existing = transaction
                 .query_row(
-                    "SELECT url, registration_key FROM task_pull_requests
-                     WHERE task_id = ?1 AND owner = ?2 AND repo = ?3 AND number = 0",
+                    "SELECT url, registration_key, agent_id, thread_id FROM task_pull_requests
+                     WHERE task_id = ?1 AND owner = ?2 AND repo = ?3 AND number = 0
+                       AND status IN ('waiting', 'attention')",
                     rusqlite::params![task_id, owner, repo],
-                    |row| Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?)),
+                    |row| {
+                        Ok((
+                            row.get::<_, String>(0)?,
+                            row.get::<_, Option<String>>(1)?,
+                            row.get::<_, String>(2)?,
+                            row.get::<_, Option<String>>(3)?,
+                        ))
+                    },
                 )
                 .optional()?;
-            if let Some((existing_id, existing_key)) = existing {
-                if existing_key.as_deref() != Some(registration_key) {
+            if let Some((existing_id, existing_key, existing_agent, existing_thread)) = existing {
+                if existing_key.as_deref() != Some(registration_key)
+                    || existing_agent != agent_id
+                    || existing_thread
+                        .as_deref()
+                        .unwrap_or(task_id)
+                        != resolved_thread_id
+                {
                     return Err(Error::Task(
                         "another pull-request publication is still awaiting durable registration; retry that pull request before publishing a different one"
                             .into(),
@@ -138,12 +207,13 @@ impl GithubReviewManager {
             }
             transaction.execute(
                 "INSERT INTO task_pull_requests
-                    (task_id, agent_id, owner, repo, number, url, status,
+                    (task_id, thread_id, agent_id, owner, repo, number, url, status,
                      started_at, expires_at, next_poll_at, poll_interval_seconds, last_error,
                      registration_key)
-                 VALUES (?1, ?2, ?3, ?4, 0, ?5, 'attention', ?6, ?7, NULL, ?8, ?9, ?10)",
+                 VALUES (?1, ?2, ?3, ?4, ?5, 0, ?6, 'attention', ?7, ?8, NULL, ?9, ?10, ?11)",
                 rusqlite::params![
                     task_id,
+                    resolved_thread_id,
                     agent_id,
                     owner,
                     repo,
@@ -170,15 +240,37 @@ impl GithubReviewManager {
         registration_id: &str,
         registration_key: &str,
     ) -> Result<()> {
-        self.validate_registration_task(task_id, agent_id)?;
+        self.cancel_registration_for_thread(
+            task_id,
+            agent_id,
+            None,
+            repository,
+            registration_id,
+            registration_key,
+        )
+    }
+
+    pub fn cancel_registration_for_thread(
+        &self,
+        task_id: &str,
+        agent_id: &str,
+        thread_id: Option<&str>,
+        repository: &str,
+        registration_id: &str,
+        registration_key: &str,
+    ) -> Result<()> {
         validate_registration_id(registration_id)?;
         validate_registration_key(registration_key)?;
         let (owner, repo) = parse_repository(repository)?;
         self.db.with_conn(|conn| {
-            conn.execute(
+            let tx = conn.unchecked_transaction()?;
+            let requested_thread =
+                validate_registration_task_in_connection(&tx, task_id, agent_id, thread_id)?;
+            tx.execute(
                 "DELETE FROM task_pull_requests
                  WHERE task_id = ?1 AND agent_id = ?2 AND owner = ?3 AND repo = ?4
-                   AND number = 0 AND url = ?5 AND registration_key = ?6",
+                   AND number = 0 AND url = ?5 AND registration_key = ?6
+                   AND COALESCE(thread_id, task_id) = ?7",
                 rusqlite::params![
                     task_id,
                     agent_id,
@@ -186,8 +278,10 @@ impl GithubReviewManager {
                     repo,
                     registration_id,
                     registration_key,
+                    requested_thread,
                 ],
             )?;
+            tx.commit()?;
             Ok::<_, Error>(())
         })
     }
@@ -202,7 +296,7 @@ impl GithubReviewManager {
         repository: &str,
         url: &str,
     ) -> Result<TaskPullRequest> {
-        self.register_with_registration_id(task_id, agent_id, repository, url, None)
+        self.register_with_registration_id(task_id, agent_id, None, repository, url, None)
     }
 
     /// Replace the sentinel armed by one specific managed GitHub command with
@@ -217,11 +311,34 @@ impl GithubReviewManager {
         registration_id: &str,
         registration_key: &str,
     ) -> Result<TaskPullRequest> {
+        self.register_pending_for_thread(
+            task_id,
+            agent_id,
+            None,
+            repository,
+            url,
+            registration_id,
+            registration_key,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn register_pending_for_thread(
+        &self,
+        task_id: &str,
+        agent_id: &str,
+        thread_id: Option<&str>,
+        repository: &str,
+        url: &str,
+        registration_id: &str,
+        registration_key: &str,
+    ) -> Result<TaskPullRequest> {
         validate_registration_id(registration_id)?;
         validate_registration_key(registration_key)?;
         self.register_with_registration_id(
             task_id,
             agent_id,
+            thread_id,
             repository,
             url,
             Some((registration_id, registration_key)),
@@ -232,6 +349,7 @@ impl GithubReviewManager {
         &self,
         task_id: &str,
         agent_id: &str,
+        thread_id: Option<&str>,
         repository: &str,
         url: &str,
         registration: Option<(&str, &str)>,
@@ -254,39 +372,87 @@ impl GithubReviewManager {
         let next_poll_at = now.to_rfc3339();
         self.db.with_conn(|conn| {
             let transaction = conn.unchecked_transaction()?;
-            activate_registration_task_in_connection(&transaction, task_id, agent_id)?;
+            let resolved_thread_id = activate_registration_task_in_connection(
+                &transaction,
+                task_id,
+                agent_id,
+                thread_id,
+            )?;
             if let Some((registration_id, registration_key)) = registration {
-                let sentinel_exists = transaction.query_row(
-                    "SELECT EXISTS(
-                        SELECT 1 FROM task_pull_requests
-                        WHERE task_id = ?1 AND agent_id = ?2 AND owner = ?3 AND repo = ?4
-                          AND number = 0 AND url = ?5 AND registration_key = ?6
-                     )",
-                    rusqlite::params![
-                        task_id,
-                        agent_id,
-                        expected_owner,
-                        expected_repo,
-                        registration_id,
-                        registration_key,
-                    ],
-                    |row| row.get::<_, bool>(0),
-                )?;
-                if !sentinel_exists {
+                let sentinel_thread: Option<Option<String>> = transaction
+                    .query_row(
+                        "SELECT thread_id FROM task_pull_requests
+                         WHERE task_id = ?1 AND agent_id = ?2 AND owner = ?3 AND repo = ?4
+                           AND number = 0 AND url = ?5 AND registration_key = ?6
+                           AND status IN ('waiting', 'attention')",
+                        rusqlite::params![
+                            task_id,
+                            agent_id,
+                            expected_owner,
+                            expected_repo,
+                            registration_id,
+                            registration_key,
+                        ],
+                        |row| row.get(0),
+                    )
+                    .optional()?;
+                let Some(sentinel_thread_id) = sentinel_thread else {
                     return Err(Error::Task(
                         "pull-request registration no longer matches its durable publication gate; begin the retry before registering it"
                             .into(),
                     ));
+                };
+                if let Some(sentinel_tid) = sentinel_thread_id {
+                    if sentinel_tid != resolved_thread_id {
+                        return Err(Error::Task(
+                            "pull-request registration gate belongs to a different thread".into(),
+                        ));
+                    }
+                }
+            }
+            // Prevent a different thread from hijacking an active PR monitor.
+            let existing_owner: Option<(Option<String>, String)> = transaction
+                .query_row(
+                    "SELECT thread_id, status FROM task_pull_requests
+                     WHERE task_id = ?1 AND owner = ?2 AND repo = ?3 AND number = ?4",
+                    rusqlite::params![
+                        task_id,
+                        expected_owner,
+                        expected_repo,
+                        pull_request.number as i64,
+                    ],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .optional()?;
+            if let Some((existing_tid, existing_status)) = existing_owner {
+                if existing_status != "cancelled" {
+                    let existing_resolved = existing_tid.as_deref().unwrap_or(task_id);
+                    if existing_resolved != resolved_thread_id {
+                        return Err(Error::Task(
+                            "pull request is already monitored by another thread on this task"
+                                .into(),
+                        ));
+                    }
                 }
             }
             transaction.execute(
                 "INSERT INTO task_pull_requests
-                    (task_id, agent_id, owner, repo, number, url, status,
+                    (task_id, thread_id, agent_id, owner, repo, number, url, status,
                      started_at, expires_at, next_poll_at, poll_interval_seconds)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'waiting', ?7, ?8, ?9, ?10)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'waiting', ?8, ?9, ?10, ?11)
                  ON CONFLICT(task_id, owner, repo, number) DO UPDATE SET
+                    thread_id = CASE
+                        WHEN task_pull_requests.status = 'cancelled'
+                            THEN excluded.thread_id
+                        ELSE COALESCE(task_pull_requests.thread_id, excluded.thread_id)
+                    END,
                     agent_id = excluded.agent_id,
                     url = excluded.url,
+                    started_at = CASE WHEN task_pull_requests.status = 'cancelled'
+                                      THEN excluded.started_at ELSE task_pull_requests.started_at END,
+                    after_cursor = CASE WHEN task_pull_requests.status != 'cancelled' THEN task_pull_requests.after_cursor END,
+                    last_activity_at = CASE WHEN task_pull_requests.status != 'cancelled' THEN task_pull_requests.last_activity_at END,
+                    last_feedback_at = CASE WHEN task_pull_requests.status != 'cancelled' THEN task_pull_requests.last_feedback_at END,
                     status = CASE
                         WHEN task_pull_requests.status IN ('approved', 'merged')
                             THEN task_pull_requests.status
@@ -302,10 +468,11 @@ impl GithubReviewManager {
                             THEN NULL
                         ELSE excluded.next_poll_at
                     END,
-                    poll_interval_seconds = ?10,
+                    poll_interval_seconds = ?11,
                     last_error = NULL",
                 rusqlite::params![
                     task_id,
+                    resolved_thread_id,
                     agent_id,
                     expected_owner,
                     expected_repo,
@@ -349,9 +516,23 @@ impl GithubReviewManager {
         )
     }
 
-    fn validate_registration_task(&self, task_id: &str, agent_id: &str) -> Result<()> {
-        self.db
-            .with_conn(|conn| validate_registration_task_in_connection(conn, task_id, agent_id))
+    /// Whether the task has at least one approved/merged pull request and no
+    /// remaining unsatisfied (waiting/attention) pull requests.
+    pub fn has_satisfied_pull_requests(&self, task_id: &str) -> Result<bool> {
+        self.db.with_conn(|conn| {
+            conn.query_row(
+                "SELECT EXISTS(
+                     SELECT 1 FROM task_pull_requests
+                     WHERE task_id = ?1 AND status IN ('approved', 'merged')
+                 ) AND NOT EXISTS(
+                     SELECT 1 FROM task_pull_requests
+                     WHERE task_id = ?1 AND status NOT IN ('approved', 'merged', 'cancelled')
+                 )",
+                [task_id],
+                |row| row.get(0),
+            )
+            .map_err(Error::from)
+        })
     }
 
     pub fn gate(&self, task_id: &str) -> Result<GithubReviewGate> {
@@ -382,7 +563,7 @@ impl GithubReviewManager {
     fn get(&self, task_id: &str, owner: &str, repo: &str, number: u64) -> Result<TaskPullRequest> {
         self.db.with_conn(|conn| {
             conn.query_row(
-                "SELECT task_id, agent_id, owner, repo, number, url, status,
+                "SELECT task_id, thread_id, agent_id, owner, repo, number, url, status,
                         started_at, expires_at, next_poll_at, poll_interval_seconds,
                         last_checked_at, last_activity_at, last_feedback_at,
                         after_cursor, last_error
@@ -398,7 +579,7 @@ impl GithubReviewManager {
     fn waiting(&self) -> Result<Vec<TaskPullRequest>> {
         self.db.with_conn(|conn| {
             let mut statement = conn.prepare(
-                "SELECT task_id, agent_id, owner, repo, number, url, status,
+                "SELECT task_id, thread_id, agent_id, owner, repo, number, url, status,
                         started_at, expires_at, next_poll_at, poll_interval_seconds,
                         last_checked_at, last_activity_at, last_feedback_at,
                         after_cursor, last_error
@@ -412,19 +593,46 @@ impl GithubReviewManager {
         })
     }
 
-    /// Refresh a possibly stale polling snapshot from the task's current
-    /// assignment before any queue or session work is attributed to an agent.
+    /// Refresh a possibly stale polling snapshot from the task's or owning
+    /// thread's current assignment before any queue or session work is
+    /// attributed to an agent.
     fn synchronize_assignment(&self, item: &TaskPullRequest) -> Result<Option<String>> {
         self.db.with_conn(|conn| {
             let transaction = conn.unchecked_transaction()?;
-            let agent_id: Option<String> = transaction.query_row(
-                "SELECT agent_id FROM tasks WHERE id = ?1",
-                [&item.task_id],
-                |row| row.get(0),
-            )?;
-            let agent_id = agent_id.filter(|agent_id| !agent_id.trim().is_empty());
-            if agent_id.as_deref() != Some(&item.agent_id) {
-                if let Some(ref agent_id) = agent_id {
+            if !item.is_current(&transaction)? {
+                return Ok::<_, Error>(None);
+            }
+            let (task_agent_id, default_thread_id): (Option<String>, Option<String>) = transaction
+                .query_row(
+                    "SELECT agent_id, default_thread_id FROM tasks WHERE id = ?1",
+                    [&item.task_id],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )?;
+            let default_thread_id = default_thread_id.unwrap_or_else(|| item.task_id.clone());
+            let resolved_agent = if let Some(thread_id) = item
+                .thread_id
+                .as_deref()
+                .filter(|tid| *tid != default_thread_id)
+            {
+                let thread_agent: Option<Option<String>> = transaction
+                    .query_row(
+                        "SELECT agent_id FROM task_threads
+                         WHERE id = ?1 AND task_id = ?2 AND status NOT IN ('cancelled')",
+                        rusqlite::params![thread_id, item.task_id],
+                        |row| row.get(0),
+                    )
+                    .optional()?;
+                let Some(thread_agent) = thread_agent else {
+                    return Ok(None);
+                };
+                thread_agent
+                    .filter(|agent_id| !agent_id.trim().is_empty())
+                    .or_else(|| task_agent_id.filter(|agent_id| !agent_id.trim().is_empty()))
+            } else {
+                task_agent_id.filter(|agent_id| !agent_id.trim().is_empty())
+            };
+            if resolved_agent.as_deref() != Some(&item.agent_id) {
+                if let Some(ref agent_id) = resolved_agent {
                     transaction.execute(
                         "UPDATE task_pull_requests SET agent_id = ?1
                          WHERE task_id = ?2 AND owner = ?3 AND repo = ?4 AND number = ?5
@@ -440,7 +648,7 @@ impl GithubReviewManager {
                 }
             }
             transaction.commit()?;
-            Ok(agent_id)
+            Ok(resolved_agent)
         })
     }
 
@@ -449,13 +657,16 @@ impl GithubReviewManager {
             conn.execute(
                 "UPDATE task_pull_requests SET status = 'cancelled', next_poll_at = NULL,
                     last_checked_at = ?1, last_error = NULL
-                 WHERE task_id = ?2 AND owner = ?3 AND repo = ?4 AND number = ?5",
+                 WHERE task_id = ?2 AND owner = ?3 AND repo = ?4 AND number = ?5
+                   AND status = 'waiting' AND thread_id IS ?6 AND expires_at = ?7",
                 rusqlite::params![
                     Utc::now().to_rfc3339(),
                     item.task_id,
                     item.owner,
                     item.repo,
                     item.number as i64,
+                    item.thread_id,
+                    item.expires_at,
                 ],
             )?;
             Ok::<_, Error>(())
@@ -478,7 +689,8 @@ impl GithubReviewManager {
                     poll_interval_seconds = ?4,
                     last_checked_at = ?3,
                     last_error = NULL
-                 WHERE task_id = ?5 AND owner = ?6 AND repo = ?7 AND number = ?8",
+                 WHERE task_id = ?5 AND owner = ?6 AND repo = ?7 AND number = ?8
+                   AND status = 'waiting' AND thread_id IS ?9 AND expires_at = ?10",
                 rusqlite::params![
                     activity.map(|activity| activity.at.to_rfc3339()),
                     activity.map(|activity| activity.cursor.as_str()),
@@ -488,6 +700,8 @@ impl GithubReviewManager {
                     item.owner,
                     item.repo,
                     item.number as i64,
+                    item.thread_id,
+                    item.expires_at,
                 ],
             )?;
             Ok::<_, Error>(())
@@ -503,7 +717,8 @@ impl GithubReviewManager {
             conn.execute(
                 "UPDATE task_pull_requests SET next_poll_at = ?1,
                     poll_interval_seconds = ?2, last_checked_at = ?3, last_error = ?4
-                 WHERE task_id = ?5 AND owner = ?6 AND repo = ?7 AND number = ?8",
+                 WHERE task_id = ?5 AND owner = ?6 AND repo = ?7 AND number = ?8
+                   AND status = 'waiting' AND thread_id IS ?9 AND expires_at = ?10",
                 rusqlite::params![
                     (now + ChronoDuration::seconds(delay)).to_rfc3339(),
                     (delay * 2).min(MAX_POLL_INTERVAL_SECONDS),
@@ -513,6 +728,8 @@ impl GithubReviewManager {
                     item.owner,
                     item.repo,
                     item.number as i64,
+                    item.thread_id,
+                    item.expires_at,
                 ],
             )?;
             Ok::<_, Error>(())
@@ -524,17 +741,19 @@ fn validate_registration_task_in_connection(
     conn: &rusqlite::Connection,
     task_id: &str,
     agent_id: &str,
-) -> Result<()> {
+    thread_id: Option<&str>,
+) -> Result<String> {
     let task = conn
         .query_row(
-            "SELECT agent_id, status, hidden, context FROM tasks WHERE id = ?1",
+            "SELECT agent_id, default_thread_id, status, hidden, context FROM tasks WHERE id = ?1",
             [task_id],
             |row| {
                 Ok((
                     row.get::<_, Option<String>>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, i32>(2)?,
-                    row.get::<_, Option<String>>(3)?,
+                    row.get::<_, Option<String>>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, i32>(3)?,
+                    row.get::<_, Option<String>>(4)?,
                 ))
             },
         )
@@ -542,7 +761,8 @@ fn validate_registration_task_in_connection(
         .ok_or_else(|| Error::TaskNotFound {
             id: task_id.to_string(),
         })?;
-    let (assigned_agent, status, hidden, context) = task;
+    let (assigned_agent, default_thread_id, status, hidden, context) = task;
+    let default_thread_id = default_thread_id.unwrap_or_else(|| task_id.to_string());
     let workflow_owned = context
         .as_deref()
         .and_then(|value| serde_json::from_str::<Value>(value).ok())
@@ -564,24 +784,69 @@ fn validate_registration_task_in_connection(
             "cannot register a pull request for a finished task".into(),
         ));
     }
-    if assigned_agent.as_deref() != Some(agent_id) {
+    if let Some(requested_thread_id) = thread_id.map(str::trim).filter(|value| !value.is_empty()) {
+        let thread_agent: Option<Option<String>> = conn
+            .query_row(
+                "SELECT agent_id FROM task_threads
+                 WHERE id = ?1 AND task_id = ?2 AND status NOT IN ('cancelled')",
+                rusqlite::params![requested_thread_id, task_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let Some(thread_agent) = thread_agent else {
+            return Err(Error::Task(
+                "the pull request thread does not exist on this task".into(),
+            ));
+        };
+        let effective_agent = thread_agent.as_deref().or(assigned_agent.as_deref());
+        if effective_agent != Some(agent_id) {
+            return Err(Error::Task(
+                "the pull request was not created by this thread's assigned agent".into(),
+            ));
+        }
+        return Ok(requested_thread_id.to_string());
+    }
+    if assigned_agent.as_deref() == Some(agent_id) {
+        return Ok(default_thread_id);
+    }
+    let matching_thread: Option<String> = conn
+        .query_row(
+            "SELECT id FROM task_threads
+             WHERE task_id = ?1 AND agent_id = ?2 AND status NOT IN ('cancelled')
+             ORDER BY created_at DESC, id DESC
+             LIMIT 1",
+            rusqlite::params![task_id, agent_id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let Some(matching_thread) = matching_thread else {
         return Err(Error::Task(
             "the pull request was not created by this task's assigned agent".into(),
         ));
-    }
-    Ok(())
+    };
+    Ok(matching_thread)
 }
 
 fn activate_registration_task_in_connection(
     conn: &rusqlite::Connection,
     task_id: &str,
     agent_id: &str,
-) -> Result<()> {
-    validate_registration_task_in_connection(conn, task_id, agent_id)?;
+    thread_id: Option<&str>,
+) -> Result<String> {
+    let resolved_thread_id =
+        validate_registration_task_in_connection(conn, task_id, agent_id, thread_id)?;
     let changed = conn.execute(
         "UPDATE tasks SET status = 'in_progress', completed_at = NULL,
             updated_at = CURRENT_TIMESTAMP
-         WHERE id = ?1 AND agent_id = ?2
+         WHERE id = ?1
+           AND (
+               agent_id = ?2
+               OR EXISTS(
+                   SELECT 1 FROM task_threads
+                   WHERE task_id = ?1 AND agent_id = ?2
+                     AND status NOT IN ('cancelled')
+               )
+           )
            AND status NOT IN ('completed', 'cancelled')",
         rusqlite::params![task_id, agent_id],
     )?;
@@ -590,27 +855,28 @@ fn activate_registration_task_in_connection(
             "cannot register a pull request because the task finished or changed assignment".into(),
         ));
     }
-    Ok(())
+    Ok(resolved_thread_id)
 }
 
 fn row_to_pull_request(row: &rusqlite::Row<'_>) -> rusqlite::Result<TaskPullRequest> {
     Ok(TaskPullRequest {
         task_id: row.get(0)?,
-        agent_id: row.get(1)?,
-        owner: row.get(2)?,
-        repo: row.get(3)?,
-        number: row.get::<_, i64>(4)? as u64,
-        url: row.get(5)?,
-        status: row.get(6)?,
-        started_at: row.get(7)?,
-        expires_at: row.get(8)?,
-        next_poll_at: row.get(9)?,
-        poll_interval_seconds: row.get(10)?,
-        last_checked_at: row.get(11)?,
-        last_activity_at: row.get(12)?,
-        last_feedback_at: row.get(13)?,
-        after_cursor: row.get(14)?,
-        last_error: row.get(15)?,
+        thread_id: row.get(1)?,
+        agent_id: row.get(2)?,
+        owner: row.get(3)?,
+        repo: row.get(4)?,
+        number: row.get::<_, i64>(5)? as u64,
+        url: row.get(6)?,
+        status: row.get(7)?,
+        started_at: row.get(8)?,
+        expires_at: row.get(9)?,
+        next_poll_at: row.get(10)?,
+        poll_interval_seconds: row.get(11)?,
+        last_checked_at: row.get(12)?,
+        last_activity_at: row.get(13)?,
+        last_feedback_at: row.get(14)?,
+        after_cursor: row.get(15)?,
+        last_error: row.get(16)?,
     })
 }
 
@@ -737,8 +1003,9 @@ pub async fn poll_reviews_once(db: &Arc<Database>, config: &Config) -> Result<u3
                         })
                         .unwrap_or(true)
                     && !task_has_dispatch_in_flight(db, &item.task_id)?;
-                if latest.is_some() || reminder_due {
-                    enqueue_review_follow_up(db, &item, latest, snapshot.unresolved_threads)?;
+                if (latest.is_some() || reminder_due)
+                    && enqueue_review_follow_up(db, &item, latest, snapshot.unresolved_threads)?
+                {
                     manager.record_feedback(&item, latest)?;
                     changes += 1;
                 } else {
@@ -757,10 +1024,17 @@ pub async fn poll_reviews_once(db: &Arc<Database>, config: &Config) -> Result<u3
 fn require_user_attention(db: &Arc<Database>, item: &TaskPullRequest, reason: &str) -> Result<()> {
     let agent_id = db.with_conn(|conn| {
         let transaction = conn.unchecked_transaction()?;
-        let (agent_id, task_status): (Option<String>, String) = transaction.query_row(
-            "SELECT agent_id, status FROM tasks WHERE id = ?1",
+            if !item.is_current(&transaction)? {
+                return Ok::<_, Error>(None);
+            }
+        let (task_agent_id, default_thread_id, task_status): (
+            Option<String>,
+            Option<String>,
+            String,
+        ) = transaction.query_row(
+            "SELECT agent_id, default_thread_id, status FROM tasks WHERE id = ?1",
             [&item.task_id],
-            |row| Ok((row.get(0)?, row.get(1)?)),
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )?;
         if matches!(task_status.as_str(), "completed" | "cancelled") {
             transaction.execute(
@@ -779,9 +1053,17 @@ fn require_user_attention(db: &Arc<Database>, item: &TaskPullRequest, reason: &s
             transaction.commit()?;
             return Ok::<_, Error>(None);
         }
-        let agent_id = agent_id
+        let default_thread_id = default_thread_id.unwrap_or_else(|| item.task_id.clone());
+        let target_thread_id = item.thread_id.as_deref().unwrap_or(&default_thread_id);
+        let Some(thread_agent) = transaction.query_row(
+            "SELECT agent_id FROM task_threads WHERE id = ?1 AND task_id = ?2
+                AND status NOT IN ('completed', 'cancelled')",
+            rusqlite::params![target_thread_id, item.task_id],
+            |row| row.get::<_,Option<String>>(0),
+        ).optional()? else { return Ok(None); };
+        let agent_id = thread_agent.or(task_agent_id)
             .filter(|agent_id| !agent_id.trim().is_empty())
-            .ok_or_else(|| Error::Task("review task no longer has an assigned agent".into()))?;
+            .ok_or_else(|| Error::Task("review thread no longer has an assigned agent".into()))?;
         let changed = transaction.execute(
             "UPDATE task_pull_requests SET agent_id = ?1, status = 'attention',
                 next_poll_at = NULL, last_checked_at = ?2, last_error = ?3
@@ -802,9 +1084,10 @@ fn require_user_attention(db: &Arc<Database>, item: &TaskPullRequest, reason: &s
             return Ok(None);
         }
         transaction.execute(
-            "INSERT INTO task_messages (task_id, role, content) VALUES (?1, 'assistant', ?2)",
+            "INSERT INTO task_messages (task_id, thread_id, role, content) VALUES (?1, ?2, 'assistant', ?3)",
             rusqlite::params![
                 item.task_id,
+                target_thread_id,
                 format!("GitHub review monitoring needs your input. {reason}"),
             ],
         )?;
@@ -812,6 +1095,14 @@ fn require_user_attention(db: &Arc<Database>, item: &TaskPullRequest, reason: &s
             "UPDATE tasks SET status = 'waiting_for_input', completed_at = NULL,
                 updated_at = CURRENT_TIMESTAMP WHERE id = ?1",
             [&item.task_id],
+        )?;
+        transaction.execute(
+            "UPDATE task_threads
+             SET status = 'waiting_for_input',
+                 updated_at = CURRENT_TIMESTAMP
+             WHERE id = ?1 AND task_id = ?2
+               AND status NOT IN ('completed', 'cancelled', 'queued', 'in_progress')",
+            rusqlite::params![target_thread_id, item.task_id],
         )?;
         transaction.commit()?;
         Ok(Some(agent_id))
@@ -827,7 +1118,7 @@ fn enqueue_review_follow_up(
     item: &TaskPullRequest,
     latest: Option<&ReviewActivity>,
     unresolved_threads: usize,
-) -> Result<()> {
+) -> Result<bool> {
     let activity = latest.map(format_activity).unwrap_or_else(|| {
         format!("GitHub still reports {unresolved_threads} unresolved review thread(s).")
     });
@@ -835,13 +1126,13 @@ fn enqueue_review_follow_up(
         "Automated GitHub review follow-up for {}\n\n{}\n\nInspect the entire pull request, all unresolved review threads, conversation comments, requested changes, and CI—not just the activity quoted above. Address every actionable comment, run the relevant validation, commit and push the fixes, reply to reviewers, and resolve each thread once its fix is published. Keep the pull request ready for review. If the configured automated reviewer requires an explicit re-review request after fixes, send it (for example, comment `@codex review`). Do not mark this task complete while it awaits review; XpressClaw will continue monitoring until the pull request is approved or merged.",
         item.url, activity
     );
-    let Some((agent_id, _)) = TaskQueue::new(db.clone())
-        .enqueue_review_follow_up_for_current_agent(&item.task_id, &message)?
+    let Some((agent_id, _)) =
+        TaskQueue::new(db.clone()).enqueue_review_follow_up_for_pr(item, &message)?
     else {
-        return Ok(());
+        return Ok(false);
     };
     SessionManager::new(db.clone()).refresh_status(&agent_id)?;
-    Ok(())
+    Ok(true)
 }
 
 fn format_activity(activity: &ReviewActivity) -> String {
@@ -885,6 +1176,9 @@ fn finalize_if_satisfied(
     );
     let completion = db.with_conn(|conn| {
         let transaction = conn.unchecked_transaction()?;
+            if !item.is_current(&transaction)? {
+                return Ok::<_, Error>(None);
+            }
         let task = transaction
             .query_row(
                 "SELECT status, agent_id, parent_task_id, parent_review_required FROM tasks WHERE id = ?1",
@@ -953,23 +1247,49 @@ fn finalize_if_satisfied(
             transaction.commit()?;
             return Ok(None);
         }
+        // Keep the real review outcome, but don't retire a question, defer its
+        // plan, publish a completion message or advance the workflow.
+        if crate::tasks::threads::TaskThreadManager::has_pending_input(&transaction, &item.task_id, None)? {
+            TaskBoard::refresh_execution_status_on_conn(&transaction, &item.task_id, TaskStatus::InProgress)?;
+            transaction.commit()?;
+            return Ok(None);
+        }
 
         let completed_at = Utc::now()
             .naive_utc()
             .format("%Y-%m-%d %H:%M:%S")
             .to_string();
-        transaction.execute(
-            "UPDATE tasks SET status = 'cancelled', updated_at = ?1, completed_at = NULL,
-                context = json_set(
-                    COALESCE(context, '{}'),
-                    '$.plan_disposition', 'deferred',
-                    '$.resolved_reason', 'review_gate_satisfied',
-                    '$.resolved_at', ?1
-                )
-             WHERE parent_task_id = ?2 AND provenance = 'native_plan'
-               AND status NOT IN ('completed', 'cancelled')",
-            rusqlite::params![completed_at, item.task_id],
+        let default_thread_id: String = transaction
+            .query_row(
+                "SELECT COALESCE(default_thread_id, id) FROM tasks WHERE id = ?1",
+                [&item.task_id],
+                |row| row.get(0),
+            )
+            .optional()?
+            .unwrap_or_else(|| item.task_id.clone());
+        let item_thread_id = item
+            .thread_id
+            .clone()
+            .unwrap_or_else(|| default_thread_id.clone());
+        let item_thread_has_open_attempt: bool = transaction.query_row(
+            "SELECT EXISTS(
+                SELECT 1 FROM work_attempts
+                WHERE task_id = ?1
+                  AND COALESCE(thread_id, ?3) = ?2
+                  AND status IN ('queued', 'preparing', 'running', 'waiting_for_input', 'review')
+             )",
+            rusqlite::params![item.task_id, item_thread_id, default_thread_id],
+            |row| row.get(0),
         )?;
+        if !item_thread_has_open_attempt {
+            TaskBoard::defer_reported_subtasks_for_thread_on_conn(
+                &transaction,
+                &item.task_id,
+                Some(&item_thread_id),
+                "review_gate_satisfied",
+                &completed_at,
+            )?;
+        }
         let subtasks_complete: bool = transaction.query_row(
             "SELECT NOT EXISTS(
                 SELECT 1 FROM tasks
@@ -991,10 +1311,17 @@ fn finalize_if_satisfied(
             transaction.commit()?;
             return Ok(None);
         }
+        TaskBoard::defer_reported_subtasks_on_conn(
+            &transaction,
+            &item.task_id,
+            "review_gate_satisfied",
+            &completed_at,
+        )?;
 
         transaction.execute(
-            "INSERT INTO task_messages (task_id, role, content) VALUES (?1, 'assistant', ?2)",
-            rusqlite::params![item.task_id, message],
+            "INSERT INTO task_messages (task_id, thread_id, role, content)
+             VALUES (?1, COALESCE(?2, (SELECT default_thread_id FROM tasks WHERE id = ?1), ?1), 'assistant', ?3)",
+            rusqlite::params![item.task_id, item.thread_id, message],
         )?;
         let changed = transaction.execute(
             "UPDATE tasks SET status = 'completed', updated_at = ?1, completed_at = ?1
@@ -1006,6 +1333,12 @@ fn finalize_if_satisfied(
                 "review completion lost ownership of the task status transition".into(),
             ));
         }
+        crate::tasks::threads::TaskThreadManager::close_open_threads_in_transaction(
+            &transaction,
+            &item.task_id,
+            "completed",
+            &completed_at,
+        )?;
         transaction.commit()?;
         Ok(Some((agent_id, parent_task_id)))
     })?;
@@ -1035,7 +1368,7 @@ fn finalize_if_satisfied(
     advance_completed_workflow(&item.task_id);
     if board.get(&item.task_id)?.status == crate::tasks::board::TaskStatus::Completed {
         if let Some(parent_task_id) = parent_task_id {
-            board.complete_and_roll_up_with(&parent_task_id, None, |completed| {
+            board.complete_ancestors_with(&parent_task_id, |completed| {
                 advance_completed_workflow(&completed.id);
                 Ok(())
             })?;
@@ -1500,6 +1833,143 @@ mod tests {
     }
 
     #[test]
+    fn review_preserves_unanswered_thread_until_the_user_responds() {
+        use crate::tasks::conversation::FinalAssistantAttempt;
+        use crate::tasks::threads::{CreateTaskThread, TaskThreadManager};
+        for outcome in [ReviewOutcome::Approved, ReviewOutcome::Merged] {
+            let (db, task_id) = setup_task(None);
+            let board = TaskBoard::new(db.clone());
+            let threads = TaskThreadManager::new(db.clone());
+            let side = threads
+                .create(
+                    &task_id,
+                    &CreateTaskThread {
+                        agent_id: Some("reviewer-codex".into()),
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+            let manager = GithubReviewManager::new(db.clone());
+            let pr = manager
+                .register(
+                    &task_id,
+                    "project-codex",
+                    "XpressAI/xpressclaw",
+                    "https://github.com/XpressAI/xpressclaw/pull/151",
+                )
+                .unwrap();
+            let queue = TaskQueue::new(db.clone());
+            let chat = TaskConversation::new(db.clone());
+            queue
+                .enqueue_for_thread(&task_id, &side.id, "reviewer-codex")
+                .unwrap();
+            let turn = queue.claim("reviewer-codex").unwrap().unwrap();
+            let question = "NEEDS_USER_INPUT: Which environment?";
+            chat.complete_final_assistant_attempt(FinalAssistantAttempt {
+                task_id: &task_id,
+                queue_id: turn.id,
+                attempt_id: turn.attempt_id.as_deref().unwrap(),
+                completion_summary: question,
+                content: question,
+                visualizations: &[],
+                published_files: &[],
+            })
+            .unwrap()
+            .unwrap();
+            // Poll before the native worker runs its post-commit callbacks.
+            finalize_if_satisfied(&db, &pr, outcome).unwrap();
+            assert_eq!(manager.gate(&task_id).unwrap(), GithubReviewGate::Satisfied);
+            assert_eq!(
+                board.get(&task_id).unwrap().status,
+                TaskStatus::WaitingForInput
+            );
+            assert_eq!(threads.get(&side.id).unwrap().status, "waiting_for_input");
+            assert!(chat.get_messages(&task_id).unwrap().is_empty());
+            assert!(!queue.has_active_response_for_task(&task_id).unwrap());
+
+            chat.add_user_message_for_thread_with_attachments_and_enqueue(
+                &task_id,
+                Some(&side.id),
+                Some("reviewer-codex"),
+                "Staging",
+                &[],
+            )
+            .unwrap();
+            let answer = queue.claim("reviewer-codex").unwrap().unwrap();
+            assert_eq!(answer.thread_id.as_deref(), Some(side.id.as_str()));
+            let attempt = answer.attempt_id.as_deref().unwrap();
+            chat.complete_final_assistant_attempt(FinalAssistantAttempt {
+                task_id: &task_id,
+                queue_id: answer.id,
+                attempt_id: attempt,
+                completion_summary: "Deployed",
+                content: "Deployed",
+                visualizations: &[],
+                published_files: &[],
+            })
+            .unwrap()
+            .unwrap();
+            native::finalize_successful_task_attempt(
+                &db,
+                &task_id,
+                "reviewer-codex",
+                attempt,
+                "Deployed",
+            )
+            .unwrap();
+            assert_eq!(board.get(&task_id).unwrap().status, TaskStatus::Completed);
+        }
+    }
+
+    #[test]
+    fn review_feedback_waits_for_the_owner_but_not_an_unrelated_question() {
+        use crate::tasks::threads::{TaskThreadManager, UpdateTaskThread};
+        let (db, task_id) = setup_task(None);
+        let manager = GithubReviewManager::new(db.clone());
+        let pr = manager
+            .register(
+                &task_id,
+                "project-codex",
+                "XpressAI/xpressclaw",
+                "https://github.com/XpressAI/xpressclaw/pull/151",
+            )
+            .unwrap();
+        let threads = TaskThreadManager::new(db.clone());
+        let side = threads.create(&task_id, &Default::default()).unwrap();
+        let change = |id: &str, status: &str| {
+            threads
+                .update(
+                    &task_id,
+                    id,
+                    &UpdateTaskThread {
+                        status: Some(status.into()),
+                        ..Default::default()
+                    },
+                )
+                .unwrap()
+        };
+        change(&task_id, "waiting_for_input");
+        assert!(!enqueue_review_follow_up(&db, &pr, None, 1).unwrap());
+        assert!(TaskConversation::new(db.clone())
+            .get_messages(&task_id)
+            .unwrap()
+            .is_empty());
+        change(&side.id, "waiting_for_input");
+        change(&task_id, "idle");
+        assert!(enqueue_review_follow_up(&db, &pr, None, 1).unwrap());
+        assert_eq!(threads.get(&side.id).unwrap().status, "waiting_for_input");
+        let board = TaskBoard::new(db.clone());
+        assert_eq!(
+            board.list_attention(Some("project-codex")).unwrap().len(),
+            1
+        );
+        let planning = crate::tasks::planning::TaskPlanner::new(db)
+            .get(&task_id)
+            .unwrap();
+        assert_eq!(planning.planning.lane, "input");
+    }
+
+    #[test]
     fn registers_ordinary_task_pr_and_gates_completion() {
         let (db, task_id) = setup_task(None);
         let manager = GithubReviewManager::new(db);
@@ -1784,6 +2254,70 @@ flows:
             execution_statuses(&parent_instance),
             vec![("__source_task__".to_string(), "running".to_string())]
         );
+    }
+
+    #[test]
+    fn a_retired_poll_cannot_change_a_re_registered_pr_on_another_thread() {
+        use crate::tasks::threads::{CreateTaskThread, TaskThreadManager, UpdateTaskThread};
+        let (db, task_id) = setup_task(None);
+        let manager = GithubReviewManager::new(db.clone());
+        let threads = TaskThreadManager::new(db.clone());
+        let branch = threads
+            .create(
+                &task_id,
+                &CreateTaskThread {
+                    agent_id: Some("reviewer-codex".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let repository = "XpressAI/xpressclaw";
+        let url = "https://github.com/XpressAI/xpressclaw/pull/151";
+        let stale = manager
+            .register_with_registration_id(
+                &task_id,
+                "reviewer-codex",
+                Some(&branch.id),
+                repository,
+                url,
+                None,
+            )
+            .unwrap();
+        threads
+            .update(
+                &task_id,
+                &branch.id,
+                &UpdateTaskThread {
+                    status: Some("cancelled".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let current = manager
+            .register(&task_id, "project-codex", repository, url)
+            .unwrap();
+        assert_eq!(manager.synchronize_assignment(&stale).unwrap(), None);
+        enqueue_review_follow_up(&db, &stale, None, 1).unwrap();
+        manager.record_feedback(&stale, None).unwrap();
+        manager.defer(&stale, Some("old error")).unwrap();
+        require_user_attention(&db, &stale, "stale notice").unwrap();
+        finalize_if_satisfied(&db, &stale, ReviewOutcome::Approved).unwrap();
+        manager.cancel(&stale).unwrap();
+        assert_eq!(
+            manager
+                .get(&task_id, "XpressAI", "xpressclaw", 151)
+                .unwrap(),
+            current
+        );
+        assert!(!TaskQueue::new(db.clone())
+            .has_queued_for_task(&task_id)
+            .unwrap());
+        assert!(TaskConversation::new(db.clone())
+            .get_messages(&task_id)
+            .unwrap()
+            .is_empty());
+        finalize_if_satisfied(&db, &current, ReviewOutcome::Merged).unwrap();
+        assert_eq!(manager.gate(&task_id).unwrap(), GithubReviewGate::Satisfied);
     }
 
     #[test]
@@ -2468,6 +3002,7 @@ flows:
 
         let item = TaskPullRequest {
             task_id: "task".into(),
+            thread_id: None,
             agent_id: "agent".into(),
             owner: "owner".into(),
             repo: "repo".into(),

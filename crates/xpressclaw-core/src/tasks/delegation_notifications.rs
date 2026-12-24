@@ -13,12 +13,14 @@ use crate::{
 const OUTCOMES: &str = "
  SELECT reported.* FROM (
  SELECT child.id AS child_id, child.parent_task_id AS parent_id, child.title,
-        child.agent_id, COALESCE(a.id, '') AS attempt_id,
+        COALESCE(a.session_id, child.agent_id) AS agent_id, COALESCE(a.id, '') AS attempt_id,
+        json_extract(child.context, '$.parent_thread_id') AS parent_thread_id,
         child.status AS task_status, a.status AS response_status,
         CASE WHEN child.status='completed' THEN CASE WHEN a.status='completed' THEN 'completed' END
              WHEN child.status='cancelled' OR a.status='cancelled' THEN 'cancelled'
              WHEN child.status='blocked' OR a.status IN ('failed','interrupted') THEN 'blocked'
              WHEN child.status='waiting_for_input' OR a.status='waiting_for_input'
+                  OR EXISTS(SELECT 1 FROM task_threads input WHERE input.task_id=child.id AND input.status='waiting_for_input')
              THEN 'waiting_for_input'
              WHEN a.status='completed' OR child.status='completed' THEN 'completed' END AS outcome,
         CASE WHEN a.status IN ('failed','interrupted') THEN substr(a.error_message,1,1500) ELSE substr(a.result,1,1500) END AS error_message
@@ -32,8 +34,17 @@ const OUTCOMES: &str = "
  ) reported
  WHERE NOT EXISTS (SELECT 1 FROM task_delegation_notifications reviewed
        JOIN tasks parent ON parent.id=reported.parent_id
+       LEFT JOIN task_threads pth
+         ON pth.id = reported.parent_thread_id
+        AND pth.task_id = parent.id
+        AND pth.status != 'cancelled'
        WHERE reviewed.child_task_id=reported.child_id AND reviewed.parent_task_id=reported.parent_id
-         AND reviewed.parent_agent_id=parent.agent_id AND reviewed.child_attempt_id=reported.attempt_id
+         AND reviewed.parent_agent_id=CASE
+             WHEN pth.id IS NULL OR pth.id = COALESCE(parent.default_thread_id, parent.id)
+                 THEN COALESCE(parent.agent_id, pth.agent_id)
+             ELSE COALESCE(pth.agent_id, parent.agent_id)
+         END
+         AND reviewed.child_attempt_id=reported.attempt_id
          AND reviewed.decision IS NOT NULL
          AND (reviewed.child_status=reported.outcome
               OR (reviewed.decision='wait' AND reviewed.child_status='completed'
@@ -47,8 +58,16 @@ pub(super) fn recovery_grant_sql() -> String {
         JOIN ({OUTCOMES}) outcome ON outcome.child_id=n.child_task_id
           AND outcome.parent_id=n.parent_task_id AND outcome.attempt_id=n.child_attempt_id
           AND outcome.outcome=n.child_status
+        JOIN tasks child_task ON child_task.id = n.child_task_id
+        LEFT JOIN task_threads pth
+          ON pth.id = json_extract(child_task.context, '$.parent_thread_id')
+         AND pth.task_id = t.id
+         AND pth.status != 'cancelled'
         WHERE n.parent_task_id=t.id AND r.response_attempt_id=q.attempt_id
-          AND t.agent_id=q.agent_id AND n.parent_agent_id=q.agent_id AND candidate.session_id=q.agent_id
+          AND COALESCE(pth.agent_id, t.agent_id)=q.agent_id
+          AND n.parent_agent_id=q.agent_id AND candidate.session_id=q.agent_id
+          AND COALESCE(q.thread_id, q.task_id)=COALESCE(pth.id, t.default_thread_id, t.id)
+          AND COALESCE(candidate.thread_id, candidate.task_id)=COALESCE(pth.id, t.default_thread_id, t.id)
           AND NOT EXISTS (SELECT 1 FROM connect_work w WHERE w.kind='task_turn' AND w.local_id=t.id)
     )"
     )
@@ -61,7 +80,8 @@ pub(super) fn retire_stale_in_transaction(
     tx: &Transaction<'_>,
     task_id: Option<&str>,
 ) -> Result<()> {
-    let mut stmt = tx.prepare(&format!("SELECT candidate.id, q.id, t.id, candidate.session_id
+    let mut stmt = tx.prepare(&format!("SELECT candidate.id, q.id, t.id, candidate.session_id,
+            COALESCE(candidate.thread_id, q.thread_id, t.default_thread_id, t.id)
         FROM task_delegation_automatic_responses automatic
         JOIN work_attempts candidate ON candidate.id=automatic.response_attempt_id
         JOIN task_queue q ON q.attempt_id=candidate.id
@@ -77,19 +97,30 @@ pub(super) fn retire_stale_in_transaction(
                 r.get::<_, i64>(1)?,
                 r.get::<_, String>(2)?,
                 r.get::<_, String>(3)?,
+                r.get::<_, String>(4)?,
             ))
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     let reason = "Delegated result is no longer current; unused notification response superseded";
-    for (attempt, queue, task, agent) in stale {
+    for (attempt, queue, task, agent, thread_id) in stale {
         tx.execute("UPDATE work_attempts SET status='cancelled', completed_at=CURRENT_TIMESTAMP, result=NULL WHERE id=?1", [&attempt])?;
         tx.execute("UPDATE task_queue SET status='failed', completed_at=CURRENT_TIMESTAMP, harness_response=?2 WHERE id=?1", params![queue,reason])?;
         tx.execute(
             "UPDATE tasks SET active_attempt_id=NULL WHERE id=?1 AND active_attempt_id=?2",
             params![task, attempt],
         )?;
-        tx.execute("INSERT INTO session_events(session_id,attempt_id,task_id,source_type,source_id,event_type,summary)
-            VALUES(?1,?2,?3,'task',?3,'delegation_superseded',?4)", params![agent,attempt,task,reason])?;
+        crate::tasks::threads::TaskThreadManager::sync_thread_status_in_transaction(
+            tx,
+            &thread_id,
+            "interrupted",
+            Some(&attempt),
+        )?;
+        super::board::refresh_logical_session_status(tx, &agent)?;
+        tx.execute(
+            "INSERT INTO session_events(session_id,attempt_id,task_id,thread_id,source_type,source_id,event_type,summary)
+             VALUES(?1,?2,?3,?4,'task',?3,'delegation_superseded',?5)",
+            params![agent, attempt, task, thread_id, reason],
+        )?;
     }
     Ok(())
 }
@@ -100,18 +131,31 @@ pub(super) fn reconcile_in_transaction(tx: &Transaction<'_>) -> Result<()> {
     retire_stale_in_transaction(tx, None)?;
     let mut stmt = tx.prepare(&format!(
         "SELECT outcome.child_id, outcome.parent_id, outcome.title, outcome.agent_id,
-                outcome.attempt_id, outcome.outcome, outcome.error_message, parent.agent_id
+                outcome.attempt_id, outcome.outcome, outcome.error_message,
+                COALESCE(pth.agent_id, parent.agent_id) AS owner_agent_id,
+                COALESCE(pth.id, parent.default_thread_id, parent.id) AS target_thread_id
          FROM ({OUTCOMES}) outcome
-         JOIN tasks parent ON parent.id=outcome.parent_id
-         JOIN agents owner ON owner.id=parent.agent_id AND owner.project_id=parent.project_id
+         JOIN tasks child_task ON child_task.id = outcome.child_id
+         JOIN tasks parent ON parent.id = outcome.parent_id
+         LEFT JOIN task_threads pth
+           ON pth.id = json_extract(child_task.context, '$.parent_thread_id')
+          AND pth.task_id = parent.id
+          AND pth.status != 'cancelled'
+         JOIN agents owner ON owner.id = COALESCE(pth.agent_id, parent.agent_id)
+          AND owner.project_id = parent.project_id
          WHERE outcome.outcome IS NOT NULL
+           AND NOT EXISTS (SELECT 1 FROM task_threads input
+               WHERE input.id=COALESCE(pth.id,parent.default_thread_id,parent.id)
+                 AND input.task_id=parent.id AND input.status='waiting_for_input')
            AND parent.status NOT IN ('completed','cancelled') AND parent.hidden=0
            AND parent.provenance!='native_plan'
            AND NOT EXISTS (SELECT 1 FROM projects p WHERE p.id=parent.project_id
                AND p.deletion_started_at IS NOT NULL)
            AND NOT EXISTS (SELECT 1 FROM connect_work w WHERE w.kind='task_turn' AND w.local_id=parent.id)
            AND NOT EXISTS (SELECT 1 FROM task_delegation_notifications n
-               WHERE n.parent_task_id=parent.id AND n.parent_agent_id=parent.agent_id AND n.child_task_id=outcome.child_id
+               WHERE n.parent_task_id=parent.id
+                 AND n.parent_agent_id=COALESCE(pth.agent_id, parent.agent_id)
+                 AND n.child_task_id=outcome.child_id
                  AND n.child_attempt_id=outcome.attempt_id AND n.child_status=outcome.outcome)
          ORDER BY parent.id, outcome.child_id"
     ))?;
@@ -126,10 +170,13 @@ pub(super) fn reconcile_in_transaction(tx: &Transaction<'_>) -> Result<()> {
                 row.get::<_, String>(5)?,
                 row.get::<_, Option<String>>(6)?,
                 row.get::<_, String>(7)?,
+                row.get::<_, String>(8)?,
             ))
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
-    for (child, parent, title, agent, child_attempt, status, error, owner) in notifications {
+    for (child, parent, title, agent, child_attempt, status, error, owner, target_thread_id) in
+        notifications
+    {
         let details = serde_json::json!({
             "task_id": child, "title": title, "agent_id": agent, "status": status,
             "error": error, "attempt_id": child_attempt,
@@ -144,11 +191,17 @@ pub(super) fn reconcile_in_transaction(tx: &Transaction<'_>) -> Result<()> {
             agent.as_deref().unwrap_or("Unassigned"),
             error.as_deref().unwrap_or("Open the child task for details."),
         );
-        let message =
-            TaskConversation::insert_text_message_in_transaction(tx, &parent, "system", &content)?;
-        let response = TaskQueue::enqueue_delegation_notification_in_transaction(
+        let message = TaskConversation::insert_text_message_for_thread_in_transaction(
             tx,
             &parent,
+            &target_thread_id,
+            "system",
+            &content,
+        )?;
+        let response = TaskQueue::enqueue_delegation_notification_for_thread_in_transaction(
+            tx,
+            &parent,
+            &target_thread_id,
             &owner,
             message.id,
             &message.timestamp,
@@ -163,12 +216,13 @@ pub(super) fn reconcile_in_transaction(tx: &Transaction<'_>) -> Result<()> {
         tx.execute("INSERT INTO task_delegation_responses(response_attempt_id,notification_id) VALUES(?1,?2)", params![response,notification_id])?;
         tx.execute(
             "INSERT INTO session_events
-             (session_id, attempt_id, task_id, source_type, source_id, event_type, summary, payload)
-             VALUES (?1, ?2, ?3, 'task', ?3, ?6, ?4, ?5)",
+             (session_id, attempt_id, task_id, thread_id, source_type, source_id, event_type, summary, payload)
+             VALUES (?1, ?2, ?3, ?4, 'task', ?3, ?7, ?5, ?6)",
             params![
                 owner,
                 response,
                 parent,
+                target_thread_id,
                 format!("{heading}: {title}"),
                 details.to_string(),
                 if status == "completed" {
@@ -184,12 +238,20 @@ pub(super) fn reconcile_in_transaction(tx: &Transaction<'_>) -> Result<()> {
     // or any new work. Workflow-owned responses retain their exclusive prompt.
     tx.execute(&format!("INSERT OR IGNORE INTO task_delegation_responses(response_attempt_id,notification_id)
         SELECT q.attempt_id,n.id FROM task_delegation_notifications n
-        JOIN tasks t ON t.id=n.parent_task_id AND t.agent_id=n.parent_agent_id
+        JOIN tasks t ON t.id=n.parent_task_id
+        JOIN tasks child_task ON child_task.id = n.child_task_id
+        LEFT JOIN task_threads pth
+          ON pth.id = json_extract(child_task.context, '$.parent_thread_id')
+         AND pth.task_id = t.id
+         AND pth.status != 'cancelled'
         JOIN ({OUTCOMES}) outcome ON outcome.child_id=n.child_task_id
           AND outcome.parent_id=t.id AND outcome.attempt_id=n.child_attempt_id AND outcome.outcome=n.child_status
-        JOIN task_queue q ON q.task_id=t.id AND q.agent_id=t.agent_id AND q.status='queued'
-        JOIN work_attempts a ON a.id=q.attempt_id AND a.session_id=t.agent_id AND a.status='queued'
-        WHERE t.status NOT IN ('completed','cancelled')
+        JOIN task_queue q ON q.task_id=t.id AND q.agent_id=n.parent_agent_id AND q.status='queued'
+          AND COALESCE(q.thread_id, q.task_id)=COALESCE(pth.id, t.default_thread_id, t.id)
+        JOIN work_attempts a ON a.id=q.attempt_id AND a.session_id=n.parent_agent_id AND a.status='queued'
+          AND COALESCE(a.thread_id, a.task_id)=COALESCE(pth.id, t.default_thread_id, t.id)
+        WHERE COALESCE(pth.agent_id, t.agent_id)=n.parent_agent_id
+          AND t.status NOT IN ('completed','cancelled')
           AND NOT EXISTS (SELECT 1 FROM connect_work w WHERE w.kind='task_turn' AND w.local_id=t.id)
           AND NOT EXISTS (SELECT 1 FROM workflow_step_executions e WHERE e.continuation_attempt_id=a.id)"), [])?;
     Ok(())
@@ -201,9 +263,19 @@ pub(crate) fn prompt(db: &Database, task_id: &str, attempt_id: &str) -> Result<O
     db.with_conn(|conn| {
         let mut stmt = conn.prepare(&format!(
             "SELECT m.content, EXISTS(SELECT 1 FROM ({OUTCOMES}) outcome
+                LEFT JOIN task_threads pth
+                  ON pth.id = outcome.parent_thread_id
+                 AND pth.task_id = t.id
+                 AND pth.status != 'cancelled'
                 WHERE outcome.child_id=n.child_task_id AND outcome.parent_id=n.parent_task_id
                   AND outcome.attempt_id=n.child_attempt_id AND outcome.outcome=n.child_status
-                  AND t.agent_id=n.parent_agent_id AND a.session_id=n.parent_agent_id)
+                  AND CASE
+                      WHEN pth.id IS NULL OR pth.id = COALESCE(t.default_thread_id, t.id)
+                          THEN COALESCE(t.agent_id, pth.agent_id)
+                      ELSE COALESCE(pth.agent_id, t.agent_id)
+                  END = n.parent_agent_id
+                  AND a.session_id=n.parent_agent_id
+                  AND COALESCE(a.thread_id, a.task_id)=COALESCE(pth.id, t.default_thread_id, t.id))
              FROM task_delegation_notifications n
              JOIN task_delegation_responses r ON r.notification_id=n.id
              JOIN tasks t ON t.id=n.parent_task_id
@@ -707,6 +779,11 @@ mod tests {
                     .unwrap();
                 assert_eq!(retired.status, "cancelled");
                 assert!(retired.result.is_none());
+                let main_thread = crate::tasks::threads::TaskThreadManager::new(db.clone())
+                    .get_for_task(&parent.id, parent.default_thread_id.as_deref().unwrap())
+                    .unwrap();
+                assert_eq!(main_thread.status, "idle");
+                assert!(main_thread.active_attempt_id.is_none());
                 assert_eq!(
                     count(&db, "task_delegation_notifications"),
                     1,
@@ -861,6 +938,59 @@ mod tests {
     }
 
     #[test]
+    fn retry_on_a_sibling_does_not_adopt_an_automatic_delegation_response() {
+        let (db, board, queue, parent, child) = setup();
+        let sibling = crate::tasks::threads::TaskThreadManager::new(db.clone())
+            .create(&parent.id, &Default::default())
+            .unwrap();
+        let work = queue
+            .enqueue_for_thread(&parent.id, &sibling.id, "parent")
+            .unwrap();
+        fail(&db, &board, &queue, &child);
+        reconcile(&db);
+        assert_eq!(count(&db, "task_delegation_automatic_responses"), 1);
+        queue
+            .ensure_enqueued_for_thread(&parent.id, Some(&sibling.id), "parent")
+            .unwrap();
+        board.update_status(&child.id, "completed", None).unwrap();
+        reconcile(&db);
+        assert_eq!(queue.pending_count("parent").unwrap(), 1);
+        assert_eq!(queue.get(work.id).unwrap().status, "queued");
+    }
+
+    #[test]
+    fn child_notifications_cannot_answer_a_parked_parent_question() {
+        use crate::tasks::threads::{TaskThreadManager, UpdateTaskThread};
+        let (db, board, queue, parent, child) = setup();
+        let threads = TaskThreadManager::new(db.clone());
+        threads
+            .update(
+                &parent.id,
+                &parent.id,
+                &UpdateTaskThread {
+                    status: Some("waiting_for_input".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        fail(&db, &board, &queue, &child);
+        reconcile(&db);
+        assert_eq!(count(&db, "task_delegation_notifications"), 0);
+        assert_eq!(threads.get(&parent.id).unwrap().status, "waiting_for_input");
+        TaskConversation::new(db.clone())
+            .add_user_message_with_attachments_and_enqueue(
+                &parent.id,
+                Some("parent"),
+                "Proceed",
+                &[],
+            )
+            .unwrap();
+        reconcile(&db);
+        assert_eq!(count(&db, "task_delegation_notifications"), 1);
+        assert_eq!(queue.pending_count("parent").unwrap(), 1);
+    }
+
+    #[test]
     fn stale_notification_only_response_retires_after_restart() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("state.db");
@@ -936,7 +1066,25 @@ mod tests {
         board.update_status(&child.id, "completed", None).unwrap();
         db.conn()
             .execute_batch(
-                "DROP TABLE task_delegation_automatic_responses;
+                "PRAGMA foreign_keys = OFF;
+            DROP TRIGGER IF EXISTS dashboard_task_message_insert;
+            DROP TRIGGER IF EXISTS dashboard_task_message_update;
+            DROP INDEX idx_task_messages_thread;
+            DROP INDEX idx_work_attempts_thread;
+            DROP INDEX idx_task_queue_thread;
+            DROP INDEX idx_session_events_thread;
+            ALTER TABLE task_messages DROP COLUMN thread_id;
+            ALTER TABLE work_attempts DROP COLUMN thread_id;
+            ALTER TABLE task_queue DROP COLUMN thread_id;
+            ALTER TABLE session_events DROP COLUMN thread_id;
+            ALTER TABLE workflow_step_executions DROP COLUMN thread_id;
+            ALTER TABLE task_pull_requests DROP COLUMN thread_id;
+            ALTER TABLE schedules DROP COLUMN continuation_thread_id;
+            ALTER TABLE tasks DROP COLUMN default_thread_id;
+            ALTER TABLE tasks DROP COLUMN stage;
+            DROP TABLE task_threads;
+            PRAGMA foreign_keys = ON;
+            DROP TABLE task_delegation_automatic_responses;
             DROP TABLE task_directories;
             ALTER TABLE workflows DROP COLUMN quota_deferred_until;
             ALTER TABLE workflows DROP COLUMN quota_deferred_reason;
@@ -1000,5 +1148,120 @@ mod tests {
             .unwrap()
             .contains("container settings"));
         assert_eq!(count(&db, "task_delegation_notifications"), 2);
+    }
+
+    #[test]
+    fn secondary_thread_delegation_delivers_live_recovery_prompt_and_allows_review() {
+        let db = Arc::new(Database::open_memory().unwrap());
+        for agent in ["planner", "coder", "worker"] {
+            AgentRegistry::new(db.clone())
+                .ensure(agent, "native")
+                .unwrap();
+        }
+        db.conn()
+            .execute_batch(
+                "UPDATE agents SET project_id='planner' WHERE id IN ('coder', 'worker');",
+            )
+            .unwrap();
+        let board = TaskBoard::new(db.clone());
+        let queue = TaskQueue::new(db.clone());
+        let threads = crate::tasks::threads::TaskThreadManager::new(db.clone());
+
+        let parent = board
+            .create(&CreateTask {
+                title: "Multi-agent feature".into(),
+                agent_id: Some("planner".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        let coder_thread = threads
+            .create(
+                &parent.id,
+                &crate::tasks::threads::CreateTaskThread {
+                    title: Some("Coder".into()),
+                    agent_id: Some("coder".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let children = board
+            .create_batch_for_agent_thread(
+                &[crate::tasks::board::BatchTaskInput {
+                    ref_name: None,
+                    title: "Run targeted benchmark".into(),
+                    description: None,
+                    agent_id: Some("worker".into()),
+                    priority: None,
+                    backlog: false,
+                    start_after: None,
+                    depends_on: None,
+                    new_session: false,
+                }],
+                Some(&parent.id),
+                Some(&coder_thread.id),
+                "coder",
+            )
+            .unwrap();
+        let child = &children[0];
+        let child_item = queue.claim("worker").unwrap().unwrap();
+        let child_attempt = child_item.attempt_id.clone().unwrap();
+        assert!(board.get(&child.id).unwrap().parent_review_required);
+        SessionManager::new(db.clone())
+            .transition_attempt(
+                &child_attempt,
+                "completed",
+                "Benchmark passed",
+                Some("All 12 benchmarks passed."),
+                None,
+            )
+            .unwrap();
+        queue
+            .complete(child_item.id, "All 12 benchmarks passed.")
+            .unwrap();
+        board.complete_and_roll_up(&child.id, None).unwrap();
+
+        reconcile(&db);
+        // Main's planner should not receive coder's delegated result; coder should.
+        assert!(queue.claim("planner").unwrap().is_none());
+        let coder_item = queue.claim("coder").unwrap().unwrap();
+        assert_eq!(
+            coder_item.thread_id.as_deref(),
+            Some(coder_thread.id.as_str())
+        );
+        let text = prompt(&db, &parent.id, coder_item.attempt_id.as_deref().unwrap())
+            .unwrap()
+            .unwrap();
+        assert!(
+            text.contains("All 12 benchmarks passed."),
+            "expected live delegation report, got: {text}"
+        );
+        assert!(
+            !text.contains("no longer current"),
+            "secondary thread prompt should remain current: {text}"
+        );
+
+        // Coder can accept the delegated result, and OUTCOMES stops reporting it.
+        let revision = board.get(&child.id).unwrap().revision;
+        let (accepted, _) = crate::tasks::delegation_review::review(
+            db.clone(),
+            "coder",
+            &child.id,
+            &crate::tasks::delegation_review::ReviewRequest {
+                parent_task_id: parent.id.clone(),
+                expected_attempt_id: child_attempt,
+                expected_revision: revision,
+                decision: crate::tasks::delegation_review::ReviewDecision::Accept,
+                guidance: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(accepted.status, crate::tasks::board::TaskStatus::Completed);
+        let event_thread: String = db.conn().query_row(
+            "SELECT thread_id FROM session_events WHERE task_id=?1 AND event_type='delegation_review'",
+            [&parent.id], |row| row.get(0),
+        ).unwrap();
+        assert_eq!(event_thread, coder_thread.id);
+        reconcile(&db);
+        assert_eq!(count(&db, "task_delegation_notifications"), 1);
     }
 }

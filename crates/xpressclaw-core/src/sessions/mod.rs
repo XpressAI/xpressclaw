@@ -31,6 +31,8 @@ pub struct WorkAttempt {
     pub id: String,
     pub session_id: String,
     pub task_id: Option<String>,
+    #[serde(default)]
+    pub thread_id: Option<String>,
     pub queue_id: Option<i64>,
     pub kind: String,
     pub runner: String,
@@ -62,6 +64,8 @@ pub struct SessionEvent {
     pub session_id: String,
     pub attempt_id: Option<String>,
     pub task_id: Option<String>,
+    #[serde(default)]
+    pub thread_id: Option<String>,
     pub source_type: String,
     pub source_id: Option<String>,
     pub event_type: String,
@@ -248,16 +252,71 @@ impl SessionManager {
     }
 
     pub fn append_event(&self, session_id: &str, event: NewEvent<'_>) -> Result<SessionEvent> {
+        self.append_event_for_thread(session_id, None, event)
+    }
+
+    pub fn append_event_for_thread(
+        &self,
+        session_id: &str,
+        explicit_thread_id: Option<&str>,
+        event: NewEvent<'_>,
+    ) -> Result<SessionEvent> {
         let payload = serde_json::to_string(&event.payload)?;
         let id = self.db.with_conn(|conn| {
+            let thread_id: Option<String> = explicit_thread_id
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+                .filter(|tid| {
+                    conn.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM task_threads WHERE id = ?1)",
+                        [tid],
+                        |row| row.get::<_, bool>(0),
+                    )
+                    .unwrap_or(false)
+                })
+                .map(str::to_string)
+                .or_else(|| {
+                    if let Some(attempt_id) = event.attempt_id {
+                        conn.query_row(
+                            "SELECT thread_id FROM work_attempts WHERE id = ?1",
+                            [attempt_id],
+                            |row| row.get::<_, Option<String>>(0),
+                        )
+                        .optional()
+                        .ok()
+                        .flatten()
+                        .flatten()
+                    } else {
+                        None
+                    }
+                })
+                .or_else(|| {
+                    event.task_id.and_then(|task_id| {
+                        conn.query_row(
+                            "SELECT COALESCE(default_thread_id, id) FROM tasks WHERE id = ?1",
+                            [task_id],
+                            |row| row.get::<_, String>(0),
+                        )
+                        .ok()
+                        .filter(|tid| {
+                            conn.query_row(
+                                "SELECT EXISTS(SELECT 1 FROM task_threads WHERE id = ?1)",
+                                [tid],
+                                |row| row.get::<_, bool>(0),
+                            )
+                            .unwrap_or(false)
+                        })
+                    })
+                });
             conn.execute(
                 "INSERT INTO session_events
-                 (session_id, attempt_id, task_id, source_type, source_id, event_type, summary, payload)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                 (session_id, attempt_id, task_id, thread_id, source_type, source_id, event_type, summary, payload)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
                 rusqlite::params![
                     session_id,
                     event.attempt_id,
                     event.task_id,
+                    thread_id,
                     event.source_type,
                     event.source_id,
                     event.event_type,
@@ -279,7 +338,7 @@ impl SessionManager {
         self.db.with_conn(|conn| {
             conn.query_row(
                 "SELECT id, session_id, attempt_id, task_id, source_type, source_id,
-                        event_type, summary, payload, created_at
+                        event_type, summary, payload, created_at, thread_id
                  FROM session_events WHERE id = ?1",
                 [id],
                 row_to_event,
@@ -329,28 +388,28 @@ impl SessionManager {
             let (sql, pivot) = match (after, event_type.is_some()) {
                 (Some(after_id), false) => (
                     "SELECT id, session_id, attempt_id, task_id, source_type, source_id,
-                            event_type, summary, payload, created_at
+                            event_type, summary, payload, created_at, thread_id
                      FROM session_events WHERE session_id = ?1 AND id > ?2
                      ORDER BY id ASC LIMIT ?3",
                     after_id,
                 ),
                 (None, false) => (
                     "SELECT id, session_id, attempt_id, task_id, source_type, source_id,
-                            event_type, summary, payload, created_at
+                            event_type, summary, payload, created_at, thread_id
                      FROM session_events WHERE session_id = ?1 AND id > ?2
                      ORDER BY id DESC LIMIT ?3",
                     -1,
                 ),
                 (Some(after_id), true) => (
                     "SELECT id, session_id, attempt_id, task_id, source_type, source_id,
-                            event_type, summary, payload, created_at
+                            event_type, summary, payload, created_at, thread_id
                      FROM session_events WHERE session_id = ?1 AND id > ?2 AND event_type = ?4
                      ORDER BY id ASC LIMIT ?3",
                     after_id,
                 ),
                 (None, true) => (
                     "SELECT id, session_id, attempt_id, task_id, source_type, source_id,
-                            event_type, summary, payload, created_at
+                            event_type, summary, payload, created_at, thread_id
                      FROM session_events WHERE session_id = ?1 AND id > ?2 AND event_type = ?4
                      ORDER BY id DESC LIMIT ?3",
                     -1,
@@ -457,7 +516,8 @@ impl SessionManager {
                 "SELECT id, session_id, task_id, queue_id, kind, runner, status, prompt,
                         native_session_id, container_id, result, error_message,
                         created_at, started_at, completed_at, context_used, context_size,
-                        trigger_message_id, response_queued_at, response_started_at, error_dismissed_at
+                        trigger_message_id, response_queued_at, response_started_at, error_dismissed_at,
+                        thread_id
                  FROM work_attempts WHERE id = ?1",
                 [attempt_id],
                 row_to_attempt,
@@ -525,6 +585,115 @@ impl SessionManager {
                       COALESCE(completed_at,created_at) DESC, rowid DESC LIMIT 1",
                 rusqlite::params![task_id, agent_id, runner, include_active],
                 row_to_attempt,
+            )
+            .optional()
+            .map_err(Error::from)
+        })
+    }
+
+    /// Thread-scoped control attempt selection (ADR-050).
+    pub fn thread_control_attempt(
+        &self,
+        thread_id: &str,
+        agent_id: &str,
+        runner: &str,
+        include_active: bool,
+    ) -> Result<Option<WorkAttempt>> {
+        self.db.with_conn(|conn| {
+            conn.query_row(
+                "SELECT id, session_id, task_id, queue_id, kind, runner, status, prompt,
+                    native_session_id, container_id, result, error_message,
+                    created_at, started_at, completed_at, context_used, context_size,
+                    trigger_message_id, response_queued_at, response_started_at, error_dismissed_at,
+                    thread_id
+             FROM work_attempts
+             WHERE COALESCE(thread_id, task_id) = ?1 AND session_id = ?2 AND runner = ?3
+               AND ((status IN ('completed','interrupted')
+                    AND native_session_id IS NOT NULL AND TRIM(native_session_id) != '')
+                 OR (?4 AND status IN ('preparing','running','waiting_for_input','review')))
+             ORDER BY CASE WHEN status IN ('completed','interrupted') THEN 1 ELSE 0 END,
+                      COALESCE(completed_at,created_at) DESC, rowid DESC LIMIT 1",
+                rusqlite::params![thread_id, agent_id, runner, include_active],
+                row_to_attempt,
+            )
+            .optional()
+            .map_err(Error::from)
+        })
+    }
+
+    /// Resolve the latest saved local native ACP session ID for `thread_id` on
+    /// `agent_id`/`runner` that a forked thread can branch from at dispatch time.
+    pub fn thread_fork_source_session(
+        &self,
+        thread_id: &str,
+        agent_id: &str,
+        runner: &str,
+    ) -> Result<Option<String>> {
+        self.db.with_conn(|conn| {
+            conn.query_row(
+                "SELECT native_session_id FROM work_attempts
+                 WHERE COALESCE(thread_id, task_id) = ?1 AND session_id = ?2 AND runner = ?3
+                   AND NOT EXISTS(SELECT 1 FROM connect_commands c WHERE c.attempt_id = work_attempts.id)
+                   AND native_session_id IS NOT NULL AND TRIM(native_session_id) != ''
+                   AND status IN ('completed', 'interrupted')
+                 ORDER BY COALESCE(completed_at, created_at) DESC, rowid DESC LIMIT 1",
+                rusqlite::params![thread_id, agent_id, runner],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(Error::from)
+        })
+    }
+
+    /// Whether `thread_id` has a saved local native ACP session for `agent_id`
+    /// (and optional `runner`) that can be forked into a new thread.
+    pub fn has_forkable_thread_session(
+        &self,
+        thread_id: &str,
+        agent_id: &str,
+        runner: Option<&str>,
+    ) -> Result<bool> {
+        self.db.with_conn(|conn| {
+            conn.query_row(
+                "SELECT 1 FROM work_attempts
+                 WHERE COALESCE(thread_id, task_id) = ?1 AND session_id = ?2
+                   AND (?3 IS NULL OR runner = ?3)
+                   AND NOT EXISTS(SELECT 1 FROM connect_commands c WHERE c.attempt_id = work_attempts.id)
+                   AND native_session_id IS NOT NULL AND TRIM(native_session_id) != ''
+                   AND status IN ('completed', 'interrupted', 'running', 'waiting_for_input', 'review')
+                 LIMIT 1",
+                rusqlite::params![thread_id, agent_id, runner],
+                |_| Ok(()),
+            )
+            .optional()
+            .map(|row| row.is_some())
+            .map_err(Error::from)
+        })
+    }
+
+    /// Thread-scoped durable ACP control event lookup (ADR-050).
+    pub fn thread_control_event(
+        &self,
+        thread_id: &str,
+        agent_id: &str,
+        runner: &str,
+        native_id: &str,
+        event_type: &str,
+    ) -> Result<Option<SessionEvent>> {
+        self.db.with_conn(|conn| {
+            conn.query_row(
+                "SELECT e.id,e.session_id,e.attempt_id,e.task_id,e.source_type,e.source_id,
+                    e.event_type,e.summary,e.payload,e.created_at,e.thread_id
+             FROM session_events e JOIN work_attempts a ON a.id=e.attempt_id
+             WHERE COALESCE(a.thread_id, a.task_id)=?1 AND e.session_id=?2 AND a.session_id=?2
+               AND a.native_session_id=?4 AND e.event_type=?5
+               AND ((e.source_type='acp' AND e.source_id=?3)
+                 OR (e.source_type='user' AND a.runner=?3))
+               AND (json_extract(e.payload,'$.native_session_id') IS NULL
+                    OR json_extract(e.payload,'$.native_session_id')=?4)
+             ORDER BY e.id DESC LIMIT 1",
+                rusqlite::params![thread_id, agent_id, runner, native_id, event_type],
+                row_to_event,
             )
             .optional()
             .map_err(Error::from)
@@ -625,7 +794,8 @@ impl SessionManager {
                 "SELECT id, session_id, task_id, queue_id, kind, runner, status, prompt,
                         native_session_id, container_id, result, error_message,
                         created_at, started_at, completed_at, context_used, context_size,
-                        trigger_message_id, response_queued_at, response_started_at, error_dismissed_at
+                        trigger_message_id, response_queued_at, response_started_at, error_dismissed_at,
+                        thread_id
                  FROM work_attempts WHERE session_id = ?1",
             );
             let mut values: Vec<Box<dyn rusqlite::types::ToSql>> =
@@ -675,7 +845,15 @@ impl SessionManager {
         event_limit: i64,
         attempt_limit: i64,
     ) -> Result<TaskActivity> {
-        self.task_activity_inner(task_id, after, before, event_limit, attempt_limit, false)
+        self.task_activity_inner(
+            task_id,
+            None,
+            after,
+            before,
+            event_limit,
+            attempt_limit,
+            false,
+        )
     }
 
     /// Slimmed task activity feed for the UI HTTP endpoint: avoids transferring
@@ -690,12 +868,43 @@ impl SessionManager {
         event_limit: i64,
         attempt_limit: i64,
     ) -> Result<TaskActivity> {
-        self.task_activity_inner(task_id, after, before, event_limit, attempt_limit, true)
+        self.task_activity_inner(
+            task_id,
+            None,
+            after,
+            before,
+            event_limit,
+            attempt_limit,
+            true,
+        )
     }
 
+    /// Thread-scoped slimmed activity feed for the UI HTTP endpoint (ADR-050).
+    pub fn thread_activity_feed(
+        &self,
+        task_id: &str,
+        thread_id: &str,
+        after: Option<i64>,
+        before: Option<i64>,
+        event_limit: i64,
+        attempt_limit: i64,
+    ) -> Result<TaskActivity> {
+        self.task_activity_inner(
+            task_id,
+            Some(thread_id),
+            after,
+            before,
+            event_limit,
+            attempt_limit,
+            true,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn task_activity_inner(
         &self,
         task_id: &str,
+        thread_id: Option<&str>,
         after: Option<i64>,
         before: Option<i64>,
         event_limit: i64,
@@ -708,14 +917,15 @@ impl SessionManager {
             ));
         }
         self.db.with_conn(|conn| {
-            // Select matching rowids via the covering (task_id, created_at DESC)
-            // index first so SQLite never reads prompt/result overflow pages for
-            // older attempts outside the requested window.
+            let thread_filter = thread_id.map(str::to_string);
+            // Select matching rowids via the covering index first so SQLite
+            // never reads prompt/result overflow pages for older attempts.
             let attempt_sql = if slim_feed {
                 "WITH recent_attempts AS (
                      SELECT rowid, ROW_NUMBER() OVER (ORDER BY created_at DESC, rowid DESC) AS rn
                      FROM work_attempts
                      WHERE task_id = ?1
+                       AND (?3 IS NULL OR COALESCE(thread_id, task_id) = ?3)
                      ORDER BY created_at DESC, rowid DESC
                      LIMIT ?2
                  )
@@ -724,7 +934,8 @@ impl SessionManager {
                         CASE WHEN r.rn = 1 AND a.status = 'completed' THEN a.result ELSE NULL END AS result,
                         a.error_message, a.created_at, a.started_at, a.completed_at,
                         a.context_used, a.context_size, a.trigger_message_id,
-                        a.response_queued_at, a.response_started_at, a.error_dismissed_at
+                        a.response_queued_at, a.response_started_at, a.error_dismissed_at,
+                        a.thread_id
                  FROM recent_attempts r
                  JOIN work_attempts a ON a.rowid = r.rowid
                  ORDER BY r.rn ASC"
@@ -732,11 +943,13 @@ impl SessionManager {
                 "SELECT id, session_id, task_id, queue_id, kind, runner, status, prompt,
                         native_session_id, container_id, result, error_message,
                         created_at, started_at, completed_at, context_used, context_size,
-                        trigger_message_id, response_queued_at, response_started_at, error_dismissed_at
+                        trigger_message_id, response_queued_at, response_started_at, error_dismissed_at,
+                        thread_id
                  FROM work_attempts
                  WHERE rowid IN (
                      SELECT rowid FROM work_attempts
                      WHERE task_id = ?1
+                       AND (?3 IS NULL OR COALESCE(thread_id, task_id) = ?3)
                      ORDER BY created_at DESC, rowid DESC
                      LIMIT ?2
                  )
@@ -744,7 +957,10 @@ impl SessionManager {
             };
             let mut attempt_stmt = conn.prepare(attempt_sql)?;
             let attempts = attempt_stmt
-                .query_map(rusqlite::params![task_id, attempt_limit], row_to_attempt)?
+                .query_map(
+                    rusqlite::params![task_id, attempt_limit, thread_filter],
+                    row_to_attempt,
+                )?
                 .filter_map(|row| row.ok())
                 .collect();
 
@@ -757,22 +973,34 @@ impl SessionManager {
                 "payload"
             };
             let (where_and_order, pivot, descending) = if let Some(after_id) = after {
-                ("WHERE task_id = ?1 AND id > ?2 ORDER BY id ASC LIMIT ?3", after_id, false)
+                (
+                    "WHERE task_id = ?1 AND (?4 IS NULL OR COALESCE(thread_id, task_id) = ?4) AND id > ?2 ORDER BY id ASC LIMIT ?3",
+                    after_id,
+                    false,
+                )
             } else if let Some(before_id) = before {
-                ("WHERE task_id = ?1 AND id < ?2 ORDER BY id DESC LIMIT ?3", before_id, true)
+                (
+                    "WHERE task_id = ?1 AND (?4 IS NULL OR COALESCE(thread_id, task_id) = ?4) AND id < ?2 ORDER BY id DESC LIMIT ?3",
+                    before_id,
+                    true,
+                )
             } else {
-                ("WHERE task_id = ?1 AND id > ?2 ORDER BY id DESC LIMIT ?3", -1, true)
+                (
+                    "WHERE task_id = ?1 AND (?4 IS NULL OR COALESCE(thread_id, task_id) = ?4) AND id > ?2 ORDER BY id DESC LIMIT ?3",
+                    -1,
+                    true,
+                )
             };
             let event_sql = format!(
                 "SELECT id, session_id, attempt_id, task_id, source_type, source_id,
-                        event_type, summary, {payload_expr}, created_at
+                        event_type, summary, {payload_expr}, created_at, thread_id
                  FROM session_events {where_and_order}"
             );
             let mut event_stmt = conn.prepare(&event_sql)?;
             let fetch_limit = event_limit.saturating_add(1);
             let mut events: Vec<_> = event_stmt
                 .query_map(
-                    rusqlite::params![task_id, pivot, fetch_limit],
+                    rusqlite::params![task_id, pivot, fetch_limit, thread_filter],
                     if slim_feed {
                         row_to_feed_event
                     } else {
@@ -823,6 +1051,8 @@ impl SessionManager {
         let attempt = self.get_attempt(attempt_id)?;
         let is_terminal = matches!(status, "completed" | "failed" | "cancelled" | "interrupted");
         let transitioned = self.db.with_conn(|conn| {
+            let tx = conn.unchecked_transaction()?;
+            let conn = &tx;
             let updated = conn.execute(
                 "UPDATE work_attempts SET status = ?1,
                     started_at = CASE WHEN ?1 IN ('preparing', 'running')
@@ -846,6 +1076,22 @@ impl SessionManager {
             if updated == 0 {
                 return Ok::<_, Error>(false);
             }
+            if status == "cancelled" {
+                conn.execute(
+                    "UPDATE task_queue SET status = 'failed', completed_at = CURRENT_TIMESTAMP,
+                         harness_response = 'cancelled by user'
+                     WHERE attempt_id = ?1 AND status = 'queued'",
+                    [attempt_id],
+                )?;
+            }
+            if let Some(thread_id) = attempt.thread_id.as_deref().or(attempt.task_id.as_deref()) {
+                crate::tasks::threads::TaskThreadManager::sync_thread_status_in_transaction(
+                    &tx,
+                    thread_id,
+                    status,
+                    Some(attempt_id),
+                )?;
+            }
             let session_status = self.derive_status_with_conn(conn, &attempt.session_id)?;
             conn.execute(
                 "UPDATE logical_sessions SET status = ?1, latest_summary = ?2,
@@ -859,6 +1105,7 @@ impl SessionManager {
                     rusqlite::params![attempt.task_id, attempt_id],
                 )?;
             }
+            tx.commit()?;
             Ok::<_, Error>(true)
         })?;
         if !transitioned {
@@ -929,27 +1176,21 @@ impl SessionManager {
             .transpose()
     }
 
-    /// Apply the durable half of whole-task cancellation inside a caller-owned
-    /// transaction.
-    pub(crate) fn cancel_task_attempts_in_transaction(
+    /// Retire work under the writer lock. Only the returned attempts can need
+    /// runtime cleanup. Keep their running queue rows until stop or worker exit.
+    pub(crate) fn retire_task_attempts(
         &self,
         transaction: &rusqlite::Transaction<'_>,
         task_id: &str,
-        summary: &str,
-    ) -> Result<Option<Vec<WorkAttempt>>> {
-        let task_status: String =
-            transaction.query_row("SELECT status FROM tasks WHERE id = ?1", [task_id], |row| {
-                row.get(0)
-            })?;
-        if task_status == "completed" {
-            return Ok(None);
-        }
-
+        reason: Option<&str>,
+        queue_reason: &str,
+    ) -> Result<Vec<WorkAttempt>> {
         let mut statement = transaction.prepare(
             "SELECT id, session_id, task_id, queue_id, kind, runner, status, prompt,
                         native_session_id, container_id, result, error_message,
                         created_at, started_at, completed_at, context_used, context_size,
-                        trigger_message_id, response_queued_at, response_started_at, error_dismissed_at
+                        trigger_message_id, response_queued_at, response_started_at, error_dismissed_at,
+                        thread_id
                  FROM work_attempts
                  WHERE task_id = ?1
                    AND status NOT IN ('completed', 'failed', 'cancelled', 'interrupted')
@@ -962,10 +1203,10 @@ impl SessionManager {
 
         transaction.execute(
             "UPDATE work_attempts SET status = 'cancelled',
-                    completed_at = CURRENT_TIMESTAMP, error_message = NULL
+                    completed_at = CURRENT_TIMESTAMP, error_message = ?2
                  WHERE task_id = ?1
                    AND status NOT IN ('completed', 'failed', 'cancelled', 'interrupted')",
-            [task_id],
+            rusqlite::params![task_id, reason],
         )?;
         for attempt in &attempts {
             let prompt_message_id = transaction
@@ -991,16 +1232,47 @@ impl SessionManager {
         // container lease until the caller finishes asynchronous cleanup.
         transaction.execute(
             "UPDATE task_queue SET status = 'failed', completed_at = CURRENT_TIMESTAMP,
-                    harness_response = 'cancelled by user'
+                    harness_response = ?2
                  WHERE task_id = ?1 AND status = 'queued'",
-            [task_id],
+            rusqlite::params![task_id, queue_reason],
         )?;
+        Ok(attempts)
+    }
+
+    /// Apply the durable half of whole-task cancellation inside a caller-owned
+    /// transaction.
+    pub(crate) fn cancel_task_attempts_in_transaction(
+        &self,
+        transaction: &rusqlite::Transaction<'_>,
+        task_id: &str,
+        summary: &str,
+    ) -> Result<Option<Vec<WorkAttempt>>> {
+        let task_status: String =
+            transaction.query_row("SELECT status FROM tasks WHERE id = ?1", [task_id], |row| {
+                row.get(0)
+            })?;
+        if task_status == "completed" {
+            return Ok(None);
+        }
+
+        let attempts =
+            self.retire_task_attempts(transaction, task_id, None, "cancelled by user")?;
         transaction.execute(
             "UPDATE tasks SET status = 'cancelled', completed_at = NULL,
                     active_attempt_id = NULL,
                     updated_at = CURRENT_TIMESTAMP
                  WHERE id = ?1 AND status != 'completed'",
             [task_id],
+        )?;
+        let now = chrono::Utc::now()
+            .naive_utc()
+            .format("%Y-%m-%d %H:%M:%S")
+            .to_string();
+        crate::tasks::threads::TaskThreadManager::close_open_threads_in_transaction(
+            transaction,
+            task_id,
+            "cancelled",
+            &now,
         )?;
         crate::tasks::board::TaskBoard::release_child_parent_reviews_in_transaction(
             transaction,
@@ -1045,7 +1317,8 @@ impl SessionManager {
                 "SELECT id, session_id, task_id, queue_id, kind, runner, status, prompt,
                         native_session_id, container_id, result, error_message,
                         created_at, started_at, completed_at, context_used, context_size,
-                        trigger_message_id, response_queued_at, response_started_at, error_dismissed_at
+                        trigger_message_id, response_queued_at, response_started_at, error_dismissed_at,
+                        thread_id
                  FROM work_attempts WHERE id = ?1",
                 [attempt_id],
                 row_to_attempt,
@@ -1109,16 +1382,51 @@ impl SessionManager {
                 |row| row.get::<_, String>(0),
             )
             .optional()?;
-        let current_task_status: String =
-            transaction.query_row("SELECT status FROM tasks WHERE id = ?1", [task_id], |row| {
-                row.get(0)
-            })?;
+        let (current_task_status, default_thread_id): (String, String) = transaction.query_row(
+            "SELECT status, COALESCE(default_thread_id, id) FROM tasks WHERE id = ?1",
+            [task_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        let owning_thread_id = attempt
+            .thread_id
+            .as_deref()
+            .unwrap_or(default_thread_id.as_str());
         let next_task_status = if matches!(current_task_status.as_str(), "completed" | "cancelled")
             || replacement_attempt_id.is_some()
         {
             current_task_status
+        } else if crate::tasks::threads::TaskThreadManager::has_pending_input(
+            transaction,
+            task_id,
+            Some(owning_thread_id),
+        )? {
+            // Cancelling the continuation may discard its own question but
+            // cannot restore a terminal source status over a sibling's question.
+            "waiting_for_input".to_string()
         } else {
             restore_task_status.to_string()
+        };
+        let main_replacement_attempt_id = if owning_thread_id == default_thread_id {
+            transaction
+                .query_row(
+                    "SELECT id FROM work_attempts
+                     WHERE task_id = ?1
+                       AND COALESCE(thread_id, task_id) = ?2
+                       AND status IN ('queued', 'preparing', 'running',
+                                      'waiting_for_input', 'review')
+                     ORDER BY rowid DESC LIMIT 1",
+                    rusqlite::params![task_id, default_thread_id],
+                    |row| row.get::<_, String>(0),
+                )
+                .optional()?
+        } else {
+            transaction
+                .query_row(
+                    "SELECT active_attempt_id FROM tasks WHERE id = ?1",
+                    [task_id],
+                    |row| row.get::<_, Option<String>>(0),
+                )?
+                .filter(|active_id| active_id != attempt_id)
         };
         transaction.execute(
             "UPDATE tasks
@@ -1128,8 +1436,33 @@ impl SessionManager {
                      ELSE NULL END,
                  updated_at = CURRENT_TIMESTAMP
              WHERE id = ?3",
-            rusqlite::params![next_task_status, replacement_attempt_id, task_id],
+            rusqlite::params![next_task_status, main_replacement_attempt_id, task_id],
         )?;
+        if matches!(next_task_status.as_str(), "completed" | "cancelled") {
+            let now = chrono::Utc::now()
+                .naive_utc()
+                .format("%Y-%m-%d %H:%M:%S")
+                .to_string();
+            crate::tasks::threads::TaskThreadManager::close_open_threads_in_transaction(
+                transaction,
+                task_id,
+                &next_task_status,
+                &now,
+            )?;
+        } else {
+            let reconciled_attempt_status =
+                if next_task_status == "blocked" && replacement_attempt_id.is_none() {
+                    "failed"
+                } else {
+                    "interrupted"
+                };
+            crate::tasks::threads::TaskThreadManager::sync_thread_status_in_transaction(
+                transaction,
+                owning_thread_id,
+                reconciled_attempt_status,
+                Some(attempt_id),
+            )?;
+        }
 
         let session_status = self.derive_status_with_conn(transaction, &attempt.session_id)?;
         transaction.execute(
@@ -1208,6 +1541,30 @@ impl SessionManager {
             cancelled.push(self.get_attempt(&attempt.id)?);
         }
         Ok(cancelled)
+    }
+
+    /// Clear only the cancelled attempt's own lease. A worker may have
+    /// acquired its container after the cancellation snapshot was taken.
+    pub fn release_cancelled_dispatch(&self, attempt: &WorkAttempt, reason: &str) -> Result<()> {
+        self.db.with_conn(|conn| {
+            let tx = conn.unchecked_transaction()?;
+            let released = tx.execute(
+                "UPDATE work_attempts SET container_id = NULL
+                 WHERE id = ?1 AND session_id = ?2 AND status = 'cancelled'
+                   AND container_id IS ?3",
+                rusqlite::params![attempt.id, attempt.session_id, attempt.container_id],
+            )?;
+            if released == 1 {
+                tx.execute(
+                    "UPDATE task_queue SET status = 'failed', completed_at = CURRENT_TIMESTAMP,
+                         harness_response = ?3
+                     WHERE id = ?1 AND attempt_id = ?2 AND status IN ('queued','running')",
+                    rusqlite::params![attempt.queue_id, attempt.id, reason],
+                )?;
+            }
+            tx.commit()?;
+            Ok(())
+        })
     }
 
     pub fn set_container(&self, attempt_id: &str, container_id: &str) -> Result<()> {
@@ -1413,9 +1770,21 @@ impl SessionManager {
             return Ok("running".to_string());
         }
         let waiting: i64 = conn.query_row(
-            "SELECT EXISTS(SELECT 1 FROM tasks
-             WHERE agent_id = ?1 AND status = 'waiting_for_input' AND hidden=0 AND provenance!='native_plan')
-             OR EXISTS(SELECT 1 FROM work_attempts WHERE session_id=?1 AND status='waiting_for_input')",
+            "SELECT EXISTS(
+                 SELECT 1 FROM task_threads th
+                 JOIN tasks t ON t.id = th.task_id
+                 WHERE COALESCE(th.agent_id, t.agent_id) = ?1
+                   AND th.status = 'waiting_for_input'
+                   AND t.hidden = 0 AND t.provenance != 'native_plan'
+                   AND t.status NOT IN ('completed', 'cancelled')
+             )
+             OR EXISTS(
+                 SELECT 1 FROM tasks t
+                 WHERE t.agent_id = ?1 AND t.status = 'waiting_for_input'
+                   AND t.hidden = 0 AND t.provenance != 'native_plan'
+                   AND NOT EXISTS (SELECT 1 FROM task_threads th WHERE th.task_id = t.id AND th.status = 'waiting_for_input')
+             )
+             OR EXISTS(SELECT 1 FROM work_attempts WHERE session_id = ?1 AND status = 'waiting_for_input')",
             [session_id],
             |row| row.get(0),
         )?;
@@ -1423,15 +1792,30 @@ impl SessionManager {
             return Ok("waiting_for_input".to_string());
         }
         let blocked: i64 = conn.query_row(
-            "SELECT COUNT(*) FROM tasks t
-             WHERE t.agent_id = ?1 AND t.hidden=0 AND t.provenance!='native_plan'
-               AND (t.status='blocked' OR (
-                 t.status IN ('pending','in_progress') AND t.backlog=0
-                 AND (t.start_after IS NULL OR julianday(t.start_after)<=julianday('now'))
-                 AND NOT EXISTS (SELECT 1 FROM task_queue q WHERE q.task_id=t.id AND q.status='running')
-                 AND NOT EXISTS (SELECT 1 FROM task_pull_requests pr WHERE pr.task_id=t.id AND pr.status IN ('waiting','attention'))
-                 AND EXISTS (SELECT 1 FROM tasks child WHERE child.parent_task_id=t.id
-                   AND child.blocks_parent=1 AND child.status IN ('blocked','waiting_for_input','cancelled'))))",
+            "SELECT EXISTS(
+                 SELECT 1 FROM task_threads th
+                 JOIN tasks t ON t.id = th.task_id
+                 WHERE COALESCE(th.agent_id, t.agent_id) = ?1
+                   AND th.status = 'blocked'
+                   AND t.hidden = 0 AND t.provenance != 'native_plan'
+                   AND t.status NOT IN ('completed', 'cancelled')
+             )
+             OR EXISTS(
+                 SELECT 1 FROM tasks t
+                 WHERE t.agent_id = ?1 AND t.hidden = 0 AND t.provenance != 'native_plan'
+                   AND (
+                     (t.status = 'blocked'
+                      AND NOT EXISTS (SELECT 1 FROM task_threads th WHERE th.task_id = t.id AND th.status = 'blocked'))
+                     OR (
+                       t.status IN ('pending', 'in_progress') AND t.backlog = 0
+                       AND (t.start_after IS NULL OR julianday(t.start_after) <= julianday('now'))
+                       AND NOT EXISTS (SELECT 1 FROM task_queue q WHERE q.task_id = t.id AND q.status = 'running')
+                       AND NOT EXISTS (SELECT 1 FROM task_pull_requests pr WHERE pr.task_id = t.id AND pr.status IN ('waiting', 'attention'))
+                       AND EXISTS (SELECT 1 FROM tasks child WHERE child.parent_task_id = t.id
+                         AND child.blocks_parent = 1 AND child.status IN ('blocked', 'waiting_for_input', 'cancelled'))
+                     )
+                   )
+             )",
             [session_id],
             |row| row.get(0),
         )?;
@@ -1472,6 +1856,7 @@ fn row_to_attempt(row: &rusqlite::Row<'_>) -> rusqlite::Result<WorkAttempt> {
         id: row.get(0)?,
         session_id: row.get(1)?,
         task_id: row.get(2)?,
+        thread_id: row.get("thread_id").ok().flatten(),
         queue_id: row.get(3)?,
         kind: row.get(4)?,
         runner: row.get(5)?,
@@ -1499,6 +1884,7 @@ fn row_to_event(row: &rusqlite::Row<'_>) -> rusqlite::Result<SessionEvent> {
         session_id: row.get(1)?,
         attempt_id: row.get(2)?,
         task_id: row.get(3)?,
+        thread_id: row.get("thread_id").ok().flatten(),
         source_type: row.get(4)?,
         source_id: row.get(5)?,
         event_type: row.get(6)?,
@@ -1532,6 +1918,7 @@ fn row_to_feed_event(row: &rusqlite::Row<'_>) -> rusqlite::Result<SessionEvent> 
         session_id: row.get(1)?,
         attempt_id: row.get(2)?,
         task_id: row.get(3)?,
+        thread_id: row.get("thread_id").ok().flatten(),
         source_type: row.get(4)?,
         source_id: row.get(5)?,
         event_type,
