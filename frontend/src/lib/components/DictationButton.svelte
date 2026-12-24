@@ -3,11 +3,18 @@
 	import { preparePcmRecording } from '$lib/pcmRecording';
 	import { isTauri } from '@tauri-apps/api/core';
 	import { Mic, Square, X, LoaderCircle } from '@lucide/svelte';
-	import { loadSpeechSettings, speechSettings, transcribeAudio } from '$lib/speech';
+	import { dictationSource, loadSpeechSettings, speechSettings, transcribeAudio } from '$lib/speech';
+	import { deviceDictationAvailable, startDeviceDictation, type DeviceDictation } from '$lib/deviceDictation';
 
-	let { disabled = false, error = $bindable(''), ontranscript }: { disabled?: boolean; error?: string; ontranscript: (text: string) => void } = $props();
+	// source 'auto' follows the instance's saved dictation choice and falls back to
+	// whichever of the two is usable; 'device' always uses the browser.
+	let { disabled = false, error = $bindable(''), source = 'auto', ontranscript }: { disabled?: boolean; error?: string; source?: 'auto' | 'device'; ontranscript: (text: string) => void } = $props();
 	let phase = $state<'idle' | 'permission' | 'recording' | 'transcribing'>('idle');
 	let supported = $state(false);
+	let deviceAvailable = $state(false);
+	let device: DeviceDictation | undefined;
+	const useService = $derived(source === 'auto' && Boolean($speechSettings?.enabled) && (dictationSource($speechSettings) === 'service' || !deviceAvailable));
+	const available = $derived(useService || deviceAvailable);
 	let recorder: MediaRecorder | undefined;
 	let pcm: ReturnType<typeof preparePcmRecording> | undefined;
 	let stream: MediaStream | undefined;
@@ -17,10 +24,11 @@
 
 	onMount(() => {
 		supported = !!navigator.mediaDevices?.getUserMedia && (typeof MediaRecorder !== 'undefined' || typeof AudioWorkletNode !== 'undefined');
+		deviceAvailable = deviceDictationAvailable();
 		void loadSpeechSettings();
 	});
 	onDestroy(() => { cancel(); error = ''; });
-	$effect(() => { if (disabled || !$speechSettings?.enabled) cancel(); });
+	$effect(() => { if (disabled || !available) cancel(); });
 
 	function releaseMicrophone() {
 		clearTimeout(timer);
@@ -36,11 +44,19 @@
 		recorder = undefined;
 		pcm?.cancel();
 		pcm = undefined;
+		device?.cancel();
+		device = undefined;
 		releaseMicrophone();
 		phase = 'idle';
 	}
 
 	function finish() {
+		if (device) {
+			clearTimeout(timer);
+			phase = 'transcribing';
+			device.finish();
+			return;
+		}
 		if (pcm) pcm.stop();
 		else if (recorder?.state === 'recording') recorder.stop();
 		releaseMicrophone();
@@ -66,8 +82,34 @@
 		}
 	}
 
+	function startDevice() {
+		const current = ++generation;
+		phase = 'permission';
+		const settle = (apply: () => void) => {
+			if (current !== generation) return;
+			clearTimeout(timer);
+			device = undefined;
+			phase = 'idle';
+			apply();
+		};
+		try {
+			device = startDeviceDictation({
+				onlistening: () => {
+					if (current !== generation) return;
+					phase = 'recording';
+					timer = setTimeout(finish, 5 * 60 * 1000);
+				},
+				ontranscript: (text) => settle(() => ontranscript(text)),
+				onerror: (message) => settle(() => { error = message; }),
+			});
+		} catch (cause) {
+			settle(() => { error = cause instanceof Error ? cause.message : 'Speech recognition is unavailable in this browser.'; });
+		}
+	}
+
 	async function start() {
 		error = '';
+		if (!useService) { startDevice(); return; }
 		if (!supported) {
 			error = !window.isSecureContext ? 'Connect to the instance with HTTPS or localhost to use the microphone.' : 'Audio recording is unavailable in this browser or webview.';
 			return;
@@ -137,7 +179,7 @@
 	}
 </script>
 
-{#if $speechSettings?.enabled}
+{#if available}
 	<div class="relative flex items-center gap-1">
 		<!-- The status sits before the button so the microphone stays beside Send while recording. -->
 		{#if phase !== 'idle'}
@@ -149,7 +191,7 @@
 			onclick={() => phase === 'recording' ? finish() : start()}
 			disabled={disabled || phase === 'permission' || phase === 'transcribing'}
 			aria-label={phase === 'recording' ? 'Finish dictation' : 'Dictate message'}
-			title={phase === 'recording' ? 'Finish and transcribe (5 minute limit)' : 'Dictate a message'}
+			title={phase === 'recording' ? 'Finish and transcribe (5 minute limit)' : useService ? 'Dictate a message' : 'Dictate a message with this browser\'s speech recognition'}
 			class="flex h-8 w-8 items-center justify-center rounded-md text-muted-foreground hover:bg-accent hover:text-foreground disabled:opacity-40"
 		>
 			{#if phase === 'recording'}<Square size={15} class="text-red-400" />

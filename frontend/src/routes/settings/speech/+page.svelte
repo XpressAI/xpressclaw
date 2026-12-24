@@ -2,6 +2,7 @@
 	import { onMount } from 'svelte';
 	import { settings, type SpeechSettings } from '$lib/api';
 	import { speechSettings } from '$lib/speech';
+	import DictationChoice from '$lib/components/DictationChoice.svelte';
 
 	let config = $state<SpeechSettings | null>(null);
 	let apiKey = $state('');
@@ -28,7 +29,8 @@
 		saved = false;
 		error = '';
 		try {
-			const { has_api_key, ...fields } = config;
+			// The dictation choice is saved by its own control; omitting it here preserves it.
+			const { has_api_key, dictation_source, ...fields } = config;
 			config = await settings.putSpeech({
 				...fields,
 				...(clearKey ? { api_key: '' } : apiKey.trim() ? { api_key: apiKey.trim() } : {})
@@ -49,6 +51,10 @@
 		<p class="mt-1 text-sm text-muted-foreground">Dictate messages and read Agent replies aloud using an OpenAI-compatible audio service.</p>
 	</div>
 	{#if error}<p role="alert" class="rounded-lg border border-destructive/30 bg-destructive/10 p-3 text-sm text-destructive">{error}</p>{/if}
+	<section class="rounded-lg border border-border bg-card p-5">
+		<h2 class="mb-2 text-sm font-semibold">Dictation</h2>
+		<DictationChoice onsaved={(updated) => { config = updated; }} />
+	</section>
 	{#if config}
 		<form onsubmit={save} oninput={() => saved = false} class="space-y-5 rounded-lg border border-border bg-card p-5">
 			<fieldset disabled={saving} class="space-y-5 disabled:opacity-60">
