@@ -2557,12 +2557,6 @@ fn fail_item(
         advance_workflow_attempt(db, &item.task_id, attempt_id, "failed", message);
     }
     let board = TaskBoard::new(db.clone());
-    // An answer that raced a workflow question may own a separate attempt.
-    // Let any surviving response finish; otherwise the task-wide callback is
-    // the durable fallback that releases the still-owned question execution.
-    let response_active = queue
-        .has_active_response_for_task(&item.task_id)
-        .unwrap_or(false);
     let _ = board.refresh_execution_status(&item.task_id, TaskStatus::Blocked);
     let _ = sessions.refresh_status(&item.agent_id);
     if let Some(conversation_id) = conversation_id(db, &item.task_id) {
@@ -2574,9 +2568,6 @@ fn fail_item(
             },
         );
         event_bus.send(&conversation_id, ConversationEvent::Done);
-    }
-    if !response_active {
-        advance_workflow(db, &item.task_id, "failed", message);
     }
     Ok(())
 }
@@ -7673,13 +7664,13 @@ flows:
         assert_default_source_gate_is_still_waiting(&db, &task, &instance_id);
     }
 
-    #[test]
-    fn failed_answer_queued_before_worker_callback_releases_continuation() {
-        use crate::workflows::instance::InstanceManager;
+    const WORKFLOW_QUESTION: &str = "NEEDS_USER_INPUT: Which screen should I review?";
 
-        let (db, task, instance_id) = setup_default_completion_gate_task();
-        finish_default_completion_gate_attempt(&db, &task);
-
+    fn save_workflow_question(
+        db: &Arc<Database>,
+        task: &Task,
+        before_commit: impl FnOnce(),
+    ) -> String {
         let queue = TaskQueue::new(db.clone());
         let question_item = queue.claim("atlas").unwrap().unwrap();
         let question_attempt_id = question_item.attempt_id.as_deref().unwrap();
@@ -7698,7 +7689,8 @@ flows:
             .update_status(&task.id, "in_progress", Some("atlas"))
             .unwrap();
         let conversation = TaskConversation::new(db.clone());
-        let question = "NEEDS_USER_INPUT: Which screen should I review?";
+        before_commit();
+        let question = WORKFLOW_QUESTION;
         conversation
             .complete_final_assistant_attempt(FinalAssistantAttempt {
                 task_id: &task.id,
@@ -7712,20 +7704,217 @@ flows:
             .unwrap()
             .unwrap();
 
-        // The question is already durable, so the answer adopts the workflow
-        // even before the questioning worker runs its final callback.
-        let answer_message = conversation
-            .add_message(&task.id, "user", "Review the Agent Work screen.")
-            .unwrap();
-        let answer_item = queue
-            .enqueue_continuation_for_message(
-                &task.id,
-                "atlas",
-                answer_message.id,
-                &answer_message.timestamp,
+        question_attempt_id.to_owned()
+    }
+
+    #[test]
+    fn sibling_failure_preserves_main_workflow_question_and_its_answer() {
+        use crate::tasks::threads::{CreateTaskThread, TaskThreadManager};
+        use crate::workflows::instance::InstanceManager;
+
+        for agent in ["coder", "atlas"] {
+            let (db, task, instance_id) = setup_default_completion_gate_task();
+            add_test_agent(&db, "coder");
+            finish_default_completion_gate_attempt(&db, &task);
+            let question = save_workflow_question(&db, &task, || {});
+            finalize_successful_task_attempt(&db, &task.id, "atlas", &question, WORKFLOW_QUESTION)
+                .unwrap();
+            let threads = TaskThreadManager::new(db.clone());
+            let sibling = threads
+                .create(
+                    &task.id,
+                    &CreateTaskThread {
+                        agent_id: Some(agent.into()),
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+            let queue = TaskQueue::new(db.clone());
+            queue
+                .enqueue_for_thread(&task.id, &sibling.id, agent)
+                .unwrap();
+            let turn = queue.claim(agent).unwrap().unwrap();
+            fail_item(
+                &db,
+                &turn,
+                "sibling error",
+                &Arc::new(ConversationEventBus::new()),
             )
-            .unwrap()
             .unwrap();
+
+            let instances = InstanceManager::new(db.clone());
+            let check = || {
+                instances
+                    .list_step_executions(&instance_id)
+                    .unwrap()
+                    .into_iter()
+                    .find(|step| step.step_id == "check")
+                    .unwrap()
+            };
+            assert_eq!(threads.get(&sibling.id).unwrap().status, "blocked");
+            assert_eq!(threads.get(&task.id).unwrap().status, "waiting_for_input");
+            assert_eq!(
+                instances.get_instance(&instance_id).unwrap().status,
+                "running"
+            );
+            assert_eq!(
+                check().continuation_attempt_id.as_deref(),
+                Some(question.as_str())
+            );
+            assert!(check().output.is_none());
+
+            let (_, answer) = TaskConversation::new(db.clone())
+                .add_user_message_with_attachments_and_enqueue(
+                    &task.id,
+                    Some("atlas"),
+                    "Review the settings screen.",
+                    &[],
+                )
+                .unwrap();
+            let answer = answer.unwrap();
+            assert_eq!(check().continuation_attempt_id, answer.attempt_id);
+            let claimed = queue.claim("atlas").unwrap().unwrap();
+            assert_eq!(claimed.id, answer.id);
+            finish_claimed_default_completion_gate_attempt(&db, &task, &claimed);
+            assert_eq!(check().status, "completed");
+            assert_eq!(check().output.as_deref(), Some("Initial work complete"));
+        }
+    }
+
+    #[test]
+    fn workflow_failure_fallback_waits_only_for_its_own_thread() {
+        use crate::tasks::threads::{CreateTaskThread, TaskThreadManager};
+        use crate::workflows::instance::InstanceManager;
+
+        let (db, task, instance_id) = setup_default_completion_gate_task();
+        add_test_agent(&db, "coder");
+        let branch = TaskThreadManager::new(db.clone())
+            .create(
+                &task.id,
+                &CreateTaskThread {
+                    agent_id: Some("coder".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        db.conn()
+            .execute(
+                "UPDATE workflow_step_executions SET thread_id=?1 WHERE instance_id=?2",
+                [&branch.id, &instance_id],
+            )
+            .unwrap();
+        let queue = TaskQueue::new(db.clone());
+        let instances = InstanceManager::new(db.clone());
+        let events = Arc::new(ConversationEventBus::new());
+        let main = start_default_completion_gate_attempt(&db, &task);
+        queue
+            .enqueue_for_thread(&task.id, &branch.id, "coder")
+            .unwrap();
+        let first = queue.claim("coder").unwrap().unwrap();
+        queue
+            .enqueue_for_thread(&task.id, &branch.id, "coder")
+            .unwrap();
+        fail_item(&db, &first, "superseded error", &events).unwrap();
+        assert_eq!(
+            instances.get_instance(&instance_id).unwrap().status,
+            "running"
+        );
+
+        let last = queue.claim("coder").unwrap().unwrap();
+        fail_item(&db, &last, "final error", &events).unwrap();
+        assert_eq!(
+            instances.get_instance(&instance_id).unwrap().status,
+            "failed"
+        );
+        let source = instances
+            .list_step_executions(&instance_id)
+            .unwrap()
+            .remove(0);
+        assert_eq!(source.output.as_deref(), Some("final error"));
+        assert_eq!(queue.get(main.id).unwrap().status, "running");
+    }
+
+    #[test]
+    fn sibling_failure_cannot_release_a_source_gate_on_restart() {
+        use crate::tasks::threads::TaskThreadManager;
+        use crate::workflows::engine::WorkflowEngine;
+        use crate::workflows::instance::InstanceManager;
+
+        let (db, task, instance_id) = setup_default_completion_gate_task();
+        let sibling = TaskThreadManager::new(db.clone())
+            .create(&task.id, &Default::default())
+            .unwrap();
+        let queue = TaskQueue::new(db.clone());
+        queue
+            .enqueue_for_thread(&task.id, &sibling.id, "atlas")
+            .unwrap();
+        let turn = queue.claim("atlas").unwrap().unwrap();
+        // Simulate a crash after saving the failure but before workflow delivery.
+        SessionManager::new(db.clone())
+            .transition_attempt(
+                turn.attempt_id.as_deref().unwrap(),
+                "failed",
+                "Failed",
+                None,
+                Some("sibling error"),
+            )
+            .unwrap();
+        queue.fail(turn.id, "sibling error").unwrap();
+        TaskBoard::new(db.clone())
+            .refresh_execution_status(&task.id, TaskStatus::Blocked)
+            .unwrap();
+        WorkflowEngine::new(db.clone()).recover().unwrap();
+        let instances = InstanceManager::new(db);
+        assert_eq!(
+            instances.get_instance(&instance_id).unwrap().status,
+            "running"
+        );
+        assert_eq!(
+            instances.list_step_executions(&instance_id).unwrap()[0].status,
+            "running"
+        );
+    }
+
+    #[test]
+    fn failed_answer_queued_before_worker_callback_releases_continuation() {
+        check_failed_answer(false);
+    }
+
+    #[test]
+    fn failed_answer_queued_before_question_commit_uses_same_thread_fallback() {
+        check_failed_answer(true);
+    }
+
+    fn check_failed_answer(before_commit: bool) {
+        use crate::workflows::instance::InstanceManager;
+
+        let (db, task, instance_id) = setup_default_completion_gate_task();
+        finish_default_completion_gate_attempt(&db, &task);
+
+        let queue = TaskQueue::new(db.clone());
+        let sessions = SessionManager::new(db.clone());
+        let board = TaskBoard::new(db.clone());
+        let conversation = TaskConversation::new(db.clone());
+
+        // Only an answer queued after the question commits can adopt the
+        // execution directly. An earlier answer needs the failure fallback.
+        let enqueue_answer = || {
+            conversation
+                .add_user_message_with_attachments_and_enqueue(
+                    &task.id,
+                    Some("atlas"),
+                    "Review the Agent Work screen.",
+                    &[],
+                )
+                .unwrap()
+                .1
+                .unwrap()
+        };
+        let mut early_answer = None;
+        let question_attempt_id = save_workflow_question(&db, &task, || {
+            early_answer = before_commit.then(enqueue_answer);
+        });
+        let answer_item = early_answer.unwrap_or_else(enqueue_answer);
         let answer_attempt_id = answer_item.attempt_id.as_deref().unwrap();
         let continuation = InstanceManager::new(db.clone())
             .list_step_executions(&instance_id)
@@ -7735,15 +7924,19 @@ flows:
             .unwrap();
         assert_eq!(
             continuation.continuation_attempt_id.as_deref(),
-            Some(answer_attempt_id)
+            Some(if before_commit {
+                question_attempt_id.as_str()
+            } else {
+                answer_attempt_id
+            })
         );
 
         assert!(finalize_successful_task_attempt(
             &db,
             &task.id,
             "atlas",
-            question_attempt_id,
-            question,
+            &question_attempt_id,
+            WORKFLOW_QUESTION,
         )
         .unwrap()
         .is_empty());
