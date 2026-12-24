@@ -4039,7 +4039,7 @@
 								{:else}
 									<div class="flex-1"></div>
 								{/if}
-								{#key taskId}<DictationButton bind:error={dictationError} disabled={messageSending || interrupting || !activeAgentId || composerBlockedByElicitation} ontranscript={(text) => { messageInput = messageInput.trimEnd() ? `${messageInput.trimEnd()} ${text}` : text; composerEl?.querySelector<HTMLTextAreaElement>('textarea')?.focus(); }} />{/key}
+								{#key taskId}<DictationButton bind:error={dictationError} disabled={messageSending || interrupting || !activeAgentId || composerBlockedByElicitation} live={{ get: () => messageInput, set: (value) => { messageInput = value; } }} ontranscript={(text) => { messageInput = messageInput.trimEnd() ? `${messageInput.trimEnd()} ${text}` : text; composerEl?.querySelector<HTMLTextAreaElement>('textarea')?.focus(); }} />{/key}
 								{#if runningAttempt}
 									<button
 										type="button"

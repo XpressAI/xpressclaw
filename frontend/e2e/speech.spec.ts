@@ -293,6 +293,8 @@ async function mockDeviceRecognition(page: Page, available = true) {
 					const failure = scope.deviceRecognitionError as string | undefined;
 					if (failure) { this.onerror?.({ error: failure }); this.onend?.(); return; }
 					this.onstart?.();
+					// Chrome reports words while they are still being revised.
+					this.onresult?.({ resultIndex: 0, results: [{ isFinal: false, 0: { transcript: 'spoken on' } }] });
 				});
 			}
 			stop() {
@@ -317,7 +319,9 @@ for (const path of ['/conversations/voice-chat', '/tasks/voice-task', '/', '/age
 		const draft = page.locator('textarea').first();
 		await draft.fill('Typed words');
 		await page.getByRole('button', { name: 'Dictate message' }).click();
-		await expect(page.getByRole('status').filter({ hasText: 'Recording' })).toBeVisible();
+		// Words appear in the draft as they are heard, with no status beside the microphone.
+		await expect(draft).toHaveValue('Typed words spoken on');
+		await expect(page.getByRole('status').filter({ hasText: /Recording|spoken/ })).toHaveCount(0);
 		await page.getByRole('button', { name: 'Finish dictation' }).click();
 		await expect(draft).toHaveValue('Typed words spoken on the device');
 		expect(uploads).toBe(0);
@@ -325,16 +329,18 @@ for (const path of ['/conversations/voice-chat', '/tasks/voice-task', '/', '/age
 	});
 }
 
-test('device dictation can be cancelled and reports a blocked microphone', async ({ page }) => {
+test('device dictation restores the draft when the microphone is blocked', async ({ page }) => {
 	await mockApi(page, { enabled: false });
 	await mockDeviceRecognition(page);
 	await page.goto('/conversations/voice-chat');
 	const draft = page.locator('textarea').first();
 	await draft.fill('Typed words');
 	await page.getByRole('button', { name: 'Dictate message' }).click();
-	await page.getByRole('button', { name: 'Cancel dictation' }).click();
-	await expect(page.getByRole('button', { name: 'Dictate message' })).toBeEnabled();
-	await expect(draft).toHaveValue('Typed words');
+	await expect(draft).toHaveValue('Typed words spoken on');
+	// Leaving the page mid-dictation discards the unfinished words.
+	await page.goto('/settings/speech');
+	await page.goto('/conversations/voice-chat');
+	await draft.fill('Typed words');
 	await page.evaluate(() => { (window as unknown as Record<string, unknown>).deviceRecognitionError = 'not-allowed'; });
 	await page.getByRole('button', { name: 'Dictate message' }).click();
 	await expect(page.getByRole('alert').filter({ hasText: 'Microphone access was denied' })).toBeVisible();

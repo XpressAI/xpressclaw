@@ -47,6 +47,8 @@ export interface DeviceDictation {
 
 export function startDeviceDictation(handlers: {
 	onlistening: () => void;
+	/** Everything heard so far, including words the browser may still revise. */
+	onprogress?: (text: string) => void;
 	ontranscript: (text: string) => void;
 	onerror: (message: string) => void;
 }): DeviceDictation {
@@ -55,16 +57,19 @@ export function startDeviceDictation(handlers: {
 	const recognition = new Constructor();
 	recognition.lang = navigator.language;
 	recognition.continuous = true;
-	recognition.interimResults = false;
+	recognition.interimResults = true;
 	const finalSegments: string[] = [];
 	let cancelled = false;
 	let failed = false;
 	recognition.onstart = () => { if (!cancelled) handlers.onlistening(); };
 	recognition.onresult = (event) => {
+		let interim = '';
 		for (let index = event.resultIndex; index < event.results.length; index += 1) {
 			const result = event.results[index];
 			if (result.isFinal) finalSegments.push(result[0].transcript.trim());
+			else interim += result[0].transcript;
 		}
+		if (!cancelled) handlers.onprogress?.([...finalSegments, interim.trim()].filter(Boolean).join(' '));
 	};
 	recognition.onerror = (event) => {
 		// "aborted" follows our own cancel; "no-speech" is reported by onend below.

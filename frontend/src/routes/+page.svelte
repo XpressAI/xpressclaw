@@ -655,7 +655,10 @@
 									<div class="flex-1"></div>
 								{/if}
 								{#if composerMode === 'agent' || workflowGoalInput}
-									{#key composerMode + selectedWorkflow}<DictationButton bind:error={dictationError} disabled={sending} ontranscript={(text) => {
+									{#key composerMode + selectedWorkflow}<DictationButton bind:error={dictationError} disabled={sending} live={{ get: () => message, set: (value) => {
+										if (composerMode === 'workflow' && workflowGoalInput) setWorkflowInputValue('goal', workflowGoalInput, value);
+										else message = value;
+									} }} ontranscript={(text) => {
 										const draft = message.trimEnd() ? `${message.trimEnd()} ${text}` : text;
 										if (composerMode === 'workflow' && workflowGoalInput) setWorkflowInputValue('goal', workflowGoalInput, draft);
 										else message = draft;

@@ -4,15 +4,55 @@
 	import { isTauri } from '@tauri-apps/api/core';
 	import { Mic, Square, X, LoaderCircle } from '@lucide/svelte';
 	import { dictationSource, loadSpeechSettings, speechSettings, transcribeAudio } from '$lib/speech';
+	import { startAudioLevel, type AudioLevelMeter } from '$lib/audioLevel';
 	import { deviceDictationAvailable, startDeviceDictation, type DeviceDictation } from '$lib/deviceDictation';
 
 	// source 'auto' follows the instance's saved dictation choice and falls back to
 	// whichever of the two is usable; 'device' always uses the browser.
-	let { disabled = false, error = $bindable(''), source = 'auto', ontranscript }: { disabled?: boolean; error?: string; source?: 'auto' | 'device'; ontranscript: (text: string) => void } = $props();
+	// live gives device dictation the draft it is dictating into, so the words appear
+	// in the text box as they are heard. Without it they show beside the microphone.
+	let { disabled = false, error = $bindable(''), source = 'auto', live, ontranscript }: { disabled?: boolean; error?: string; source?: 'auto' | 'device'; live?: { get: () => string; set: (value: string) => void }; ontranscript: (text: string) => void } = $props();
 	let phase = $state<'idle' | 'permission' | 'recording' | 'transcribing'>('idle');
 	let supported = $state(false);
 	let deviceAvailable = $state(false);
 	let device: DeviceDictation | undefined;
+	// Words heard so far during device dictation, shown beside the microphone.
+	let heard = $state('');
+	// True while device dictation is writing into the caller's draft.
+	let writingDraft = $state(false);
+	// The draft as it was when dictation started.
+	let draftBefore = '';
+	// Microphone loudness from 0 to 1 while listening, or null when it cannot be measured.
+	let level = $state<number | null>(null);
+	let meter: AudioLevelMeter | undefined;
+	// Device dictation records inside the browser, so the bars need their own microphone stream.
+	let meterStream: MediaStream | undefined;
+	// Relative heights of the four level bars.
+	const barWeights = [0.55, 1, 0.75, 0.45];
+
+	// The bars are decoration: any failure here leaves dictation working with the plain stop icon.
+	async function startMeter(current: number, recordingStream?: MediaStream) {
+		try {
+			const measured = recordingStream ?? await navigator.mediaDevices.getUserMedia({ audio: true });
+			if (current !== generation || (phase !== 'recording' && phase !== 'permission')) {
+				if (!recordingStream) measured.getTracks().forEach((track) => track.stop());
+				return;
+			}
+			if (!recordingStream) meterStream = measured;
+			meter = startAudioLevel(measured, (value) => { level = value; });
+		} catch {
+			level = null;
+		}
+	}
+
+	function stopMeter() {
+		meter?.stop();
+		meter = undefined;
+		meterStream?.getTracks().forEach((track) => track.stop());
+		meterStream = undefined;
+		level = null;
+	}
+	const appended = (text: string) => !text ? draftBefore : draftBefore.trimEnd() ? `${draftBefore.trimEnd()} ${text}` : text;
 	const useService = $derived(source === 'auto' && Boolean($speechSettings?.enabled) && (dictationSource($speechSettings) === 'service' || !deviceAvailable));
 	const available = $derived(useService || deviceAvailable);
 	let recorder: MediaRecorder | undefined;
@@ -32,6 +72,7 @@
 
 	function releaseMicrophone() {
 		clearTimeout(timer);
+		stopMeter();
 		stream?.getTracks().forEach((track) => track.stop());
 		stream = undefined;
 	}
@@ -44,8 +85,11 @@
 		recorder = undefined;
 		pcm?.cancel();
 		pcm = undefined;
+		if (device && writingDraft) live?.set(draftBefore);
 		device?.cancel();
 		device = undefined;
+		heard = '';
+		writingDraft = false;
 		releaseMicrophone();
 		phase = 'idle';
 	}
@@ -53,6 +97,7 @@
 	function finish() {
 		if (device) {
 			clearTimeout(timer);
+			stopMeter();
 			phase = 'transcribing';
 			device.finish();
 			return;
@@ -85,10 +130,15 @@
 	function startDevice() {
 		const current = ++generation;
 		phase = 'permission';
+		draftBefore = live?.get() ?? '';
+		writingDraft = Boolean(live);
 		const settle = (apply: () => void) => {
 			if (current !== generation) return;
 			clearTimeout(timer);
+			stopMeter();
 			device = undefined;
+			heard = '';
+			writingDraft = false;
 			phase = 'idle';
 			apply();
 		};
@@ -98,9 +148,15 @@
 					if (current !== generation) return;
 					phase = 'recording';
 					timer = setTimeout(finish, 5 * 60 * 1000);
+					void startMeter(current);
 				},
-				ontranscript: (text) => settle(() => ontranscript(text)),
-				onerror: (message) => settle(() => { error = message; }),
+				onprogress: (text) => {
+					if (current !== generation) return;
+					if (live) live.set(appended(text));
+					else heard = text;
+				},
+				ontranscript: (text) => settle(() => { if (live) live.set(appended(text)); else ontranscript(text); }),
+				onerror: (message) => settle(() => { live?.set(draftBefore); error = message; }),
 			});
 		} catch (cause) {
 			settle(() => { error = cause instanceof Error ? cause.message : 'Speech recognition is unavailable in this browser.'; });
@@ -163,6 +219,7 @@
 			}
 			phase = 'recording';
 			timer = setTimeout(finish, 5 * 60 * 1000);
+			void startMeter(current, acquired);
 		} catch (cause) {
 			if (current !== generation) return;
 			cancel();
@@ -182,8 +239,8 @@
 {#if available}
 	<div class="relative flex items-center gap-1">
 		<!-- The status sits before the button so the microphone stays beside Send while recording. -->
-		{#if phase !== 'idle'}
-			<span class="text-xs text-muted-foreground" role="status">{phase === 'recording' ? 'Recording…' : phase === 'permission' ? 'Microphone…' : 'Transcribing…'}</span>
+		{#if phase !== 'idle' && !writingDraft}
+			<span class="text-xs text-muted-foreground" role="status">{phase === 'recording' && heard ? `…${heard.slice(-48)}` : phase === 'recording' ? 'Recording…' : phase === 'permission' ? 'Microphone…' : 'Transcribing…'}</span>
 			<button type="button" onclick={cancel} aria-label="Cancel dictation" title="Cancel dictation" class="rounded p-1 text-muted-foreground hover:text-foreground"><X size={14} /></button>
 		{/if}
 		<button
@@ -194,7 +251,12 @@
 			title={phase === 'recording' ? 'Finish and transcribe (5 minute limit)' : useService ? 'Dictate a message' : 'Dictate a message with this browser\'s speech recognition'}
 			class="flex h-8 w-8 items-center justify-center rounded-md text-muted-foreground hover:bg-accent hover:text-foreground disabled:opacity-40"
 		>
-			{#if phase === 'recording'}<Square size={15} class="text-red-400" />
+			{#if phase === 'recording' && level !== null}
+				<!-- Level bars follow the voice; pressing them finishes, like the stop icon. -->
+				<span data-dictation-level class="flex h-4 items-center gap-[2px]" aria-hidden="true">
+					{#each barWeights as weight}<span class="w-[2.5px] rounded-full bg-red-400 transition-[height] duration-75" style="height: {3 + Math.round(13 * weight * level)}px"></span>{/each}
+				</span>
+			{:else if phase === 'recording'}<Square size={15} class="text-red-400 {writingDraft ? 'animate-pulse' : ''}" />
 			{:else if phase === 'permission' || phase === 'transcribing'}<LoaderCircle size={15} class="animate-spin" />
 			{:else}<Mic size={16} />{/if}
 		</button>
