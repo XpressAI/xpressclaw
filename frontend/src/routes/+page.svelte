@@ -625,7 +625,7 @@
 							<DictationError bind:message={dictationError} />
 							<ImageAttachmentPreviews attachments={imagePreviews} onremove={(index) => (imageAttachments = imageAttachments.filter((_, itemIndex) => itemIndex !== index))} />
 
-							<div class="flex min-h-10 items-center gap-2 px-3 pb-2">
+							<div data-dictation-row class="flex min-h-10 items-center gap-2 px-3 pb-2">
 								{#if composerMode === 'agent'}
 									<input bind:this={imageInput} type="file" accept={IMAGE_FILE_ACCEPT} multiple onchange={handleImageInput} class="hidden" />
 									<button type="button" onclick={() => imageInput?.click()} disabled={sending || Boolean(selectedConversation) || imageAttachments.length >= MAX_IMAGE_ATTACHMENTS} aria-label="Attach images" title={selectedConversation ? 'Attach files in the conversation before creating linked work' : 'Attach images (you can also paste)'}

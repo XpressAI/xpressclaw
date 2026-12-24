@@ -21,9 +21,6 @@
 	// The try-it box.
 	let sample = $state('');
 	let testError = $state('');
-	// Recent voice levels, oldest first, drawn as the wave. Empty when not listening.
-	let wave = $state<number[]>([]);
-	const waveBars = 90;
 	const canTry = $derived(choice === 'device' ? deviceAvailable : Boolean(config?.enabled));
 	const tryHint = $derived(canTry ? '' : choice === 'device' ? 'Not available on this device.' : apiFields ? 'Save the API details to try it.' : 'Enable the service below to try it.');
 
@@ -113,15 +110,10 @@
 
 	<div data-dictation-test class="ai-card overflow-hidden focus-within:ring-1 focus-within:ring-primary/35">
 		<textarea bind:value={sample} rows="2" aria-label="Dictation test" placeholder="Try it. Press the microphone and speak." class="block w-full resize-none bg-transparent px-3 pb-1 pt-2.5 text-sm text-foreground placeholder:text-muted-foreground focus:outline-none"></textarea>
-		<div class="flex h-10 items-center gap-3 px-3 pb-1">
-			<!-- The voice wave: the newest level enters on the right and scrolls left. -->
-			<div data-dictation-wave class="flex h-6 min-w-0 flex-1 items-center justify-end gap-[3px] overflow-hidden" aria-hidden="true">
-				{#each wave as level}<span class="w-[2px] shrink-0 rounded-full bg-muted-foreground/70" style="height: {2 + Math.round(20 * level)}px"></span>{/each}
-			</div>
-			{#if tryHint}<span class="shrink-0 text-xs text-muted-foreground">{tryHint}</span>{/if}
+		<div data-dictation-row class="flex h-10 items-center justify-end gap-3 px-3 pb-1">
+			{#if tryHint}<span class="text-xs text-muted-foreground">{tryHint}</span>{/if}
 			{#key choice}
 				<DictationButton source={choice} bind:error={testError} live={{ get: () => sample, set: (value) => { sample = value; } }}
-					onlevel={(level) => { wave = level === null ? [] : [...wave, level].slice(-waveBars); }}
 					ontranscript={(text) => { sample = sample.trimEnd() ? `${sample.trimEnd()} ${text}` : text; }} />
 			{/key}
 		</div>

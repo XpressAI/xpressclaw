@@ -4000,7 +4000,7 @@
 							></textarea>
 							{#if messageAttachmentError}<div class="px-4 pb-1 text-xs text-destructive">{messageAttachmentError}</div>{/if}
 
-							<div class="flex min-h-9 items-center gap-2 px-3 pb-2">
+							<div data-dictation-row class="flex min-h-9 items-center gap-2 px-3 pb-2">
 								<input bind:this={messageImageInput} type="file" multiple onchange={handleMessageImageInput} class="hidden" />
 								<button type="button" onclick={() => messageImageInput?.click()}
 									disabled={messageSending || interrupting || !activeAgentId || composerBlockedByElicitation || messageAttachments.length >= MAX_IMAGE_ATTACHMENTS}

@@ -193,7 +193,7 @@ for (const [path, mime, extension] of [
 		expect(idleGap).toBeGreaterThanOrEqual(0);
 		expect(idleGap).toBeLessThanOrEqual(16);
 		await microphone.click();
-		await expect(page.getByRole('status').filter({ hasText: 'Recording' })).toBeVisible();
+		await expect(page.getByRole('button', { name: 'Finish dictation' })).toBeVisible();
 		expect(await gapToSend(page.getByRole('button', { name: 'Finish dictation' }))).toBe(idleGap);
 		await page.getByRole('button', { name: 'Finish dictation' }).click();
 		await expect(draft).toHaveValue('Typed words dictated words');
@@ -320,7 +320,8 @@ for (const path of ['/conversations/voice-chat', '/']) {
 		// Words appear in the draft as they are heard, with no status beside the microphone.
 		await expect(draft).toHaveValue('Typed words spoken on');
 		await expect(page.getByRole('status').filter({ hasText: /Recording|spoken/ })).toHaveCount(0);
-		await page.getByRole('button', { name: 'Finish dictation' }).click();
+		// Enter finishes dictation without sending the message.
+		await draft.press('Enter');
 		await expect(draft).toHaveValue('Typed words spoken on the device');
 		expect(uploads).toBe(0);
 		expect(state.sent).toEqual([]);
