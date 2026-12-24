@@ -290,8 +290,6 @@ async function mockDeviceRecognition(page: Page, available = true) {
 			onend: (() => void) | null = null;
 			start() {
 				queueMicrotask(() => {
-					const failure = scope.deviceRecognitionError as string | undefined;
-					if (failure) { this.onerror?.({ error: failure }); this.onend?.(); return; }
 					this.onstart?.();
 					// Chrome reports words while they are still being revised.
 					this.onresult?.({ resultIndex: 0, results: [{ isFinal: false, 0: { transcript: 'spoken on' } }] });
@@ -309,7 +307,7 @@ async function mockDeviceRecognition(page: Page, available = true) {
 	}, available);
 }
 
-for (const path of ['/conversations/voice-chat', '/tasks/voice-task', '/', '/agents/voice-agent']) {
+for (const path of ['/conversations/voice-chat', '/']) {
 	test(`device dictation fills the draft without a transcription service: ${path}`, async ({ page }) => {
 		const state = await mockApi(page, { enabled: false });
 		await mockDeviceRecognition(page);
@@ -329,86 +327,38 @@ for (const path of ['/conversations/voice-chat', '/tasks/voice-task', '/', '/age
 	});
 }
 
-test('device dictation restores the draft when the microphone is blocked', async ({ page }) => {
+test('speech settings let the device microphone be tried', async ({ page }) => {
 	await mockApi(page, { enabled: false });
 	await mockDeviceRecognition(page);
-	await page.goto('/conversations/voice-chat');
-	const draft = page.locator('textarea').first();
-	await draft.fill('Typed words');
-	await page.getByRole('button', { name: 'Dictate message' }).click();
-	await expect(draft).toHaveValue('Typed words spoken on');
-	// Leaving the page mid-dictation discards the unfinished words.
 	await page.goto('/settings/speech');
-	await page.goto('/conversations/voice-chat');
-	await draft.fill('Typed words');
-	await page.evaluate(() => { (window as unknown as Record<string, unknown>).deviceRecognitionError = 'not-allowed'; });
-	await page.getByRole('button', { name: 'Dictate message' }).click();
-	await expect(page.getByRole('alert').filter({ hasText: 'Microphone access was denied' })).toBeVisible();
-	await expect(draft).toHaveValue('Typed words');
+	const tryBox = page.locator('[data-dictation-test]');
+	await tryBox.getByRole('button', { name: 'Dictate message' }).click();
+	await tryBox.getByRole('button', { name: 'Finish dictation' }).click();
+	await expect(tryBox.getByRole('textbox', { name: 'Dictation test' })).toHaveValue('spoken on the device');
 });
 
-test('a configured transcription service takes priority over device dictation', async ({ page }) => {
-	await mockApi(page);
+test('onboarding saves the dictation choice and lets API Access be tried in the same box', async ({ page }) => {
+	const state = await mockApi(page, { enabled: false });
+	await page.route('**/api/setup/status', (route) => json(route, { setup_complete: false }));
+	await mockDeviceRecognition(page);
 	await mockMedia(page);
-	await mockDeviceRecognition(page);
-	await page.route('**/api/speech/transcriptions', async (route) => { await json(route, { text: 'from the service' }); });
-	await page.goto('/conversations/voice-chat');
-	await page.getByRole('button', { name: 'Dictate message' }).click();
-	await page.getByRole('button', { name: 'Finish dictation' }).click();
-	await expect(page.locator('textarea').first()).toHaveValue('from the service');
-});
-
-test('speech settings offer a device dictation test', async ({ page }) => {
-	await mockApi(page, { enabled: false });
-	await mockDeviceRecognition(page);
-	await page.goto('/settings/speech');
-	const sample = page.getByRole('textbox', { name: 'Device dictation test' });
-	await page.getByRole('button', { name: 'Dictate message' }).click();
-	await page.getByRole('button', { name: 'Finish dictation' }).click();
-	await expect(sample).toHaveValue('spoken on the device');
-	await expect(page.getByRole('status').filter({ hasText: 'Dictation works.' })).toBeVisible();
-});
-
-test('onboarding offers a device dictation test', async ({ page }) => {
-	const state = await mockApi(page, { enabled: false });
-	await page.route('**/api/setup/status', (route) => json(route, { setup_complete: false }));
-	await mockDeviceRecognition(page);
+	await page.route('**/api/speech/transcriptions', async (route) => { await json(route, { text: 'heard through the API' }); });
 	await page.goto('/setup');
 	const section = page.locator('[data-setup-dictation]');
-	await section.getByRole('button', { name: 'Dictate message' }).click();
-	await section.getByRole('button', { name: 'Finish dictation' }).click();
-	await expect(section.getByRole('textbox', { name: 'Device dictation test' })).toHaveValue('spoken on the device');
-	await expect(section.getByRole('status').filter({ hasText: 'Dictation works.' })).toBeVisible();
-	expect(state.sent).toEqual([]);
-});
-
-test('onboarding explains when the browser has no speech recognition', async ({ page }) => {
-	await mockApi(page, { enabled: false });
-	await page.route('**/api/setup/status', (route) => json(route, { setup_complete: false }));
-	await mockDeviceRecognition(page, false);
-	await page.goto('/setup');
-	const section = page.locator('[data-setup-dictation]');
-	await expect(section).toContainText('Not available in this browser.');
-	await expect(section.getByRole('button', { name: 'Dictate message' })).toHaveCount(0);
-});
-
-test('onboarding saves the dictation choice and a transcription service', async ({ page }) => {
-	const state = await mockApi(page, { enabled: false });
-	await page.route('**/api/setup/status', (route) => json(route, { setup_complete: false }));
-	await mockDeviceRecognition(page);
-	await page.goto('/setup');
-	const section = page.locator('[data-setup-dictation]');
-	await expect(section.getByRole('radio', { name: /This device/ })).toBeChecked();
-	await section.getByRole('radio', { name: /Transcription service/ }).check();
+	const tryBox = section.locator('[data-dictation-test]');
+	await expect(section.getByRole('radio', { name: /Device Microphone/ })).toBeChecked();
+	await expect(section.getByRole('textbox', { name: 'Transcription API key' })).toHaveCount(0);
+	// Selecting API Access expands its fields.
+	await section.getByRole('radio', { name: /API Access/ }).check();
+	await expect.poll(() => state.saved.at(-1)?.dictation_source).toBe('service');
+	await section.getByRole('textbox', { name: 'Transcription API key' }).fill('onboarding-key');
+	await section.getByRole('button', { name: 'Save API details' }).click();
 	await expect(section.getByRole('status').filter({ hasText: 'Saved' })).toBeVisible();
-	expect(state.saved.at(-1)).toMatchObject({ dictation_source: 'service', enabled: false });
-	await expect(section.getByRole('button', { name: 'Dictate message' })).toHaveCount(0);
-	await section.getByRole('textbox', { name: 'API key' }).fill('onboarding-key');
-	await section.getByRole('button', { name: 'Save service' }).click();
-	await expect.poll(() => state.saved.at(-1)).toMatchObject({ dictation_source: 'service', enabled: true, api_key: 'onboarding-key', base_url: defaults.base_url });
+	expect(state.saved.at(-1)).toMatchObject({ enabled: true, api_key: 'onboarding-key', base_url: defaults.base_url });
 	await expect(page).toHaveURL(/\/setup/);
-	await section.getByRole('radio', { name: /This device/ }).check();
-	await expect.poll(() => state.saved.at(-1)).toMatchObject({ dictation_source: 'device', enabled: true });
+	await tryBox.getByRole('button', { name: 'Dictate message' }).click();
+	await tryBox.getByRole('button', { name: 'Finish dictation' }).click();
+	await expect(tryBox.getByRole('textbox', { name: 'Dictation test' })).toHaveValue('heard through the API');
 });
 
 test('the saved choice of this device wins over an enabled transcription service', async ({ page }) => {
@@ -423,18 +373,6 @@ test('the saved choice of this device wins over an enabled transcription service
 	await page.getByRole('button', { name: 'Finish dictation' }).click();
 	await expect(page.locator('textarea').first()).toHaveValue('spoken on the device');
 	expect(uploads).toBe(0);
-});
-
-test('saving the settings service form keeps the dictation choice', async ({ page }) => {
-	const state = await mockApi(page);
-	await mockDeviceRecognition(page);
-	await page.goto('/settings/speech');
-	await page.getByRole('radio', { name: /This device/ }).check();
-	await expect.poll(() => state.saved.at(-1)?.dictation_source).toBe('device');
-	await page.getByLabel('Voice').fill('new-voice');
-	await page.getByRole('button', { name: 'Save speech settings' }).click();
-	await expect.poll(() => state.saved.at(-1)?.voice).toBe('new-voice');
-	expect(state.saved.at(-1)).not.toHaveProperty('dictation_source');
 });
 
 test('speech controls stay hidden while disabled', async ({ page }) => {

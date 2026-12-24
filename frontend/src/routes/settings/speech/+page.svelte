@@ -53,7 +53,7 @@
 	{#if error}<p role="alert" class="rounded-lg border border-destructive/30 bg-destructive/10 p-3 text-sm text-destructive">{error}</p>{/if}
 	<section class="rounded-lg border border-border bg-card p-5">
 		<h2 class="mb-2 text-sm font-semibold">Dictation</h2>
-		<DictationChoice onsaved={(updated) => { config = updated; }} />
+		<DictationChoice apiFields={false} onsaved={(updated) => { config = updated; }} />
 	</section>
 	{#if config}
 		<form onsubmit={save} oninput={() => saved = false} class="space-y-5 rounded-lg border border-border bg-card p-5">

@@ -1531,7 +1531,7 @@
 			{#if !isAddSession}
 				<section data-setup-dictation class="rounded-xl border border-border bg-muted/20 p-4">
 					<h3 class="mb-1 text-sm font-medium text-foreground">Dictation <span class="font-normal text-muted-foreground">(optional)</span></h3>
-					<DictationChoice serviceFields />
+					<DictationChoice />
 				</section>
 			{/if}
 

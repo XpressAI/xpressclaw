@@ -30,12 +30,12 @@ export function deviceDictationAvailable(): boolean {
 }
 
 const errorMessages: Record<string, string> = {
-	'not-allowed': 'Microphone access was denied. Allow access in your browser settings to dictate.',
+	'not-allowed': 'Microphone access was denied. Allow microphone access to dictate.',
 	'audio-capture': 'No microphone was found. Select an input device in your system sound settings.',
 	'no-speech': 'No speech was detected. Please try again.',
-	'network': 'This browser could not reach its speech recognition service. Try again, or configure a transcription service in Settings → Speech.',
-	'service-not-allowed': 'Speech recognition is turned off in this browser. Configure a transcription service in Settings → Speech.',
-	'language-not-supported': 'This browser cannot recognize speech in your browser language.',
+	'network': 'Speech recognition could not be reached. Try again, or use API Access in Settings → Speech.',
+	'service-not-allowed': 'Speech recognition is turned off on this device. Use API Access in Settings → Speech.',
+	'language-not-supported': 'Speech recognition does not support your language on this device.',
 };
 
 export interface DeviceDictation {
@@ -53,7 +53,7 @@ export function startDeviceDictation(handlers: {
 	onerror: (message: string) => void;
 }): DeviceDictation {
 	const Constructor = recognitionConstructor();
-	if (!Constructor) throw new Error('Speech recognition is unavailable in this browser.');
+	if (!Constructor) throw new Error('Speech recognition is unavailable on this device.');
 	const recognition = new Constructor();
 	recognition.lang = navigator.language;
 	recognition.continuous = true;
