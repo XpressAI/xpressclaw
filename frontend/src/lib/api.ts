@@ -1125,6 +1125,8 @@ export interface Task {
 	default_thread_id?: string | null;
 	stage?: string | null;
 	threads?: TaskThread[];
+	thread_count?: number;
+	active_thread_count?: number;
 	created_at: string;
 	updated_at: string;
 	completed_at: string | null;
@@ -1199,6 +1201,21 @@ export interface TaskListOptions {
 }
 
 export type PlanningAction = { action: 'schedule'; start_after: string | null; activate?: boolean } | { action: 'backlog' | 'queue' } | { action: 'assign'; agent_id: string } | { action: 'priority'; priority: number } | { action: 'reorder'; before_id?: string; after_id?: string };
+export interface PipelineStageSpec {
+	label: string;
+	agent_id: string;
+	prompt?: string;
+	new_session?: boolean;
+}
+
+export interface RunTaskWorkflowResult {
+	instance_id: string;
+	workflow_id: string;
+	task: Task;
+	threads: TaskThread[];
+	first_thread_id: string | null;
+}
+
 export const tasks = {
 	attention: (agentId?: string) => request<{ tasks: Task[] }>(`/api/tasks/attention${agentId ? `?agent_id=${encodeURIComponent(agentId)}` : ''}`),
     planning: (options: { project_id?: string; agent_id?: string; status?: string; search?: string; limit?: number; offset?: number; sort?: 'planning' | 'newest' }) => {
@@ -1279,6 +1296,21 @@ export const tasks = {
 				{ method: 'POST', body: JSON.stringify(data) },
 			),
 	},
+	runWorkflow: (
+		taskId: string,
+		data: {
+			workflow_id?: string;
+			handoff_thread_id?: string;
+			inputs?: Record<string, unknown>;
+			pipeline_name?: string;
+			stages?: PipelineStageSpec[];
+			save_as_workflow?: boolean;
+		},
+	) =>
+		request<RunTaskWorkflowResult>(`/api/tasks/${taskId}/run-workflow`, {
+			method: 'POST',
+			body: JSON.stringify(data),
+		}),
 	messages: (id: string, afterId?: number, threadId?: string) => {
 		const params = new URLSearchParams();
 		if (afterId !== undefined) params.set('after_id', String(afterId));
@@ -2011,6 +2043,7 @@ export interface StepExecution {
 	flow_name: string;
 	step_id: string;
 	task_id: string | null;
+	thread_id?: string | null;
 	status: string;
 	input_context: string | null;
 	output: string | null;

@@ -25,6 +25,8 @@
     onreorder?: (task: Task, direction: number) => void;
   } = $props();
   const editable = $derived(!!task.planning && !task.planning.disabled_reason);
+  const threadCount = $derived(task.thread_count ?? task.threads?.length ?? 0);
+  const activeThreadCount = $derived(task.active_thread_count ?? 0);
 </script>
 
 <!-- Dragging duplicates the Actions menu and Alt+Arrow keyboard controls. -->
@@ -59,6 +61,18 @@
       onclick={() => onactions(task)}>•••</button
     >
   </div>
+  {#if task.stage || threadCount > 1}
+    <div class="thread-badges">
+      {#if task.stage}
+        <span class="stage-pill" data-card-stage>{task.stage}</span>
+      {/if}
+      {#if threadCount > 1}
+        <span class="threads-pill" data-card-threads>
+          {threadCount} threads{activeThreadCount > 0 ? ` · ${activeThreadCount} active` : ''}
+        </span>
+      {/if}
+    </div>
+  {/if}
   {#if showDescription && task.description}<p class="description">{task.description}</p>{/if}
   <div class="meta">
     <span
@@ -148,6 +162,34 @@
     font-size: 10px;
     margin-top: 9px;
     color: hsl(var(--muted-foreground));
+  }
+  .thread-badges {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 5px;
+    margin-top: 7px;
+  }
+  .stage-pill {
+    display: inline-flex;
+    align-items: center;
+    border-radius: 9999px;
+    border: 1px solid hsl(263 70% 60% / 0.35);
+    background: hsl(263 70% 60% / 0.12);
+    color: hsl(263 70% 65%);
+    padding: 1px 7px;
+    font-size: 10px;
+    font-weight: 600;
+  }
+  .threads-pill {
+    display: inline-flex;
+    align-items: center;
+    border-radius: 9999px;
+    border: 1px solid hsl(var(--border));
+    background: hsl(var(--secondary) / 0.5);
+    color: hsl(var(--muted-foreground));
+    padding: 1px 7px;
+    font-size: 10px;
+    font-weight: 500;
   }
   .status {
     font-weight: 650;
