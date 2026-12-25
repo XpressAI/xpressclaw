@@ -134,29 +134,22 @@ async function mockMedia(page: Page, mime = 'audio/webm;codecs=opus', deferredPe
 	}, { mime, deferredPermission });
 }
 
-test('speech settings retain, replace, and explicitly clear the server key', async ({ page }) => {
+test('speech settings save the API key and read aloud voice, and can remove the key', async ({ page }) => {
 	const state = await mockApi(page, { enabled: false });
 	await page.goto('/settings/speech');
 	await expect(page.getByRole('heading', { name: 'Speech', exact: true })).toBeVisible();
-	await expect(page.getByLabel('API key', { exact: true })).toHaveValue('');
-	await page.getByLabel('Enable speech').check();
-	await page.getByLabel('Voice', { exact: true }).fill('another-voice');
-	await page.getByRole('button', { name: 'Save speech settings' }).click();
-	await expect(page.getByRole('status').filter({ hasText: 'Saved' })).toBeVisible();
-	expect(state.saved[0]).toMatchObject({ enabled: true, voice: 'another-voice' });
-	expect(state.saved[0]).not.toHaveProperty('api_key');
-	await page.getByLabel('API key', { exact: true }).fill('new-private-key');
-	await page.getByRole('button', { name: 'Save speech settings' }).click();
-	await expect(page.getByLabel('API key', { exact: true })).toHaveValue('');
-	expect(state.saved[1].api_key).toBe('new-private-key');
+	await page.getByRole('radio', { name: /API Access/ }).check();
+	await page.getByRole('textbox', { name: 'Transcription API key' }).fill('new-private-key');
+	await page.getByRole('button', { name: 'Save API details' }).click();
+	await expect(page.getByRole('textbox', { name: 'Transcription API key' })).toHaveValue('');
+	expect(state.saved.at(-1)).toMatchObject({ enabled: true, api_key: 'new-private-key' });
 	expect(await page.evaluate(() => JSON.stringify({ ...localStorage, ...sessionStorage }))).not.toContain('new-private-key');
+	await page.getByLabel('Voice', { exact: true }).fill('another-voice');
+	await page.getByRole('button', { name: 'Save read aloud' }).click();
+	await expect.poll(() => state.saved.at(-1)?.voice).toBe('another-voice');
+	expect(state.saved.at(-1)).not.toHaveProperty('api_key');
 	await page.getByRole('button', { name: 'Remove saved key' }).click();
-	await page.getByRole('button', { name: 'Save speech settings' }).click();
-	await expect(page.getByText('No API key saved.')).toBeVisible();
-	expect(state.saved[2].api_key).toBe('');
-	await page.getByRole('link', { name: 'P Profile', exact: true }).click();
-	await page.getByRole('link', { name: 'S Speech', exact: true }).click();
-	await expect(page.getByLabel('Voice', { exact: true })).toHaveValue('another-voice');
+	await expect.poll(() => state.saved.at(-1)?.api_key).toBe('');
 });
 
 for (const [path, mime, extension] of [

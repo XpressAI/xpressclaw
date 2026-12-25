@@ -8,9 +8,6 @@
 	import { deviceDictationAvailable } from '$lib/deviceDictation';
 	import DictationButton from '$lib/components/DictationButton.svelte';
 
-	// apiFields puts the API's URL, key and model under its option. Settings turns it
-	// off because its service form below already has them.
-	let { apiFields = true, onsaved }: { apiFields?: boolean; onsaved?: (config: SpeechSettings) => void } = $props();
 	let config = $state<SpeechSettings | null>(null);
 	let choice = $state<DictationSource>('device');
 	let deviceAvailable = $state(true);
@@ -22,7 +19,7 @@
 	let sample = $state('');
 	let testError = $state('');
 	const canTry = $derived(choice === 'device' ? deviceAvailable : Boolean(config?.enabled));
-	const tryHint = $derived(canTry ? '' : choice === 'device' ? 'Not available on this device.' : apiFields ? 'Save the API details to try it.' : 'Enable the service below to try it.');
+	const tryHint = $derived(canTry ? '' : choice === 'device' ? 'Not available on this device.' : 'Save the API details to try it.');
 
 	onMount(async () => {
 		deviceAvailable = deviceDictationAvailable();
@@ -40,10 +37,10 @@
 		saving = true;
 		error = '';
 		try {
-			const { has_api_key, ...fields } = config;
+			// Start from the shared settings so a read-aloud change saved elsewhere is kept.
+			const { has_api_key, ...fields } = $speechSettings ?? config;
 			config = await settings.putSpeech({ ...fields, ...changes });
 			speechSettings.set(config);
-			onsaved?.(config);
 			return true;
 		} catch (cause) {
 			error = cause instanceof Error ? cause.message : 'Could not save the dictation choice.';
@@ -95,7 +92,7 @@
 				<span class="mt-0.5 block text-xs text-muted-foreground">An OpenAI-compatible transcription API. Needs an API key.</span>
 			</span>
 		</label>
-		{#if choice === 'service' && apiFields && config}
+		{#if choice === 'service' && config}
 			<div role="group" aria-label="API Access" class="mt-3 grid gap-2 pl-7 sm:grid-cols-2">
 				<input type="url" bind:value={config.base_url} onkeydown={serviceKeydown} oninput={() => serviceSaved = false} aria-label="Transcription API base URL" placeholder="https://api.openai.com/v1" class={field} />
 				<input maxlength="256" bind:value={config.stt_model} onkeydown={serviceKeydown} oninput={() => serviceSaved = false} aria-label="Transcription model" class={field} />
@@ -103,6 +100,7 @@
 				<div class="flex items-center gap-2 sm:col-span-2">
 					<button type="button" onclick={() => void saveService()} disabled={saving} class="rounded-lg border border-border px-3 py-1.5 text-xs hover:bg-accent disabled:opacity-50">{saving ? 'Saving…' : 'Save API details'}</button>
 					{#if serviceSaved}<span role="status" class="text-xs text-emerald-500">Saved</span>{/if}
+					{#if config.has_api_key}<button type="button" onclick={() => void store({ api_key: '' })} class="ml-auto text-xs text-muted-foreground hover:text-foreground hover:underline">Remove saved key</button>{/if}
 				</div>
 			</div>
 		{/if}
