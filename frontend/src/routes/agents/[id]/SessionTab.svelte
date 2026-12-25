@@ -357,7 +357,7 @@
 			<textarea bind:this={composerInput} bind:value={message} onkeydown={handleKeydown} onpaste={handlePaste} rows="4" placeholder="Send work or ask a question…" class="w-full resize-y bg-transparent px-5 pb-3 pt-5 text-sm leading-relaxed outline-none placeholder:text-muted-foreground"></textarea>
 			<DictationError bind:message={dictationError} />
 			<ImageAttachmentPreviews attachments={imagePreviews} onremove={(index) => (imageAttachments = imageAttachments.filter((_, itemIndex) => itemIndex !== index))} />
-			<div class="flex flex-col gap-3 px-4 pb-4 sm:flex-row sm:items-center sm:justify-between">
+			<div data-dictation-row class="flex flex-col gap-3 px-4 pb-4 sm:flex-row sm:items-center sm:justify-between">
 				<label class="flex cursor-pointer items-center gap-2 text-xs text-muted-foreground" title="By default, this task branches from the agent's active conversation">
 					<input type="checkbox" bind:checked={startFresh} class="h-3.5 w-3.5 rounded border-border accent-primary" />
 					Start a fresh conversation
@@ -369,7 +369,7 @@
 						<svg class="h-4 w-4" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="m21.44 11.05-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48" /></svg>
 					</button>
 					<span class="text-[11px] text-muted-foreground">⌘/Ctrl + Enter</span>
-					{#key agentId}<DictationButton bind:error={dictationError} disabled={sending} ontranscript={(text) => { message = message.trimEnd() ? `${message.trimEnd()} ${text}` : text; composerInput?.focus(); }} />{/key}
+					{#key agentId}<DictationButton bind:error={dictationError} disabled={sending} live={{ get: () => message, set: (value) => { message = value; } }} ontranscript={(text) => { message = message.trimEnd() ? `${message.trimEnd()} ${text}` : text; composerInput?.focus(); }} />{/key}
 					<button onclick={send} disabled={sending || (!message.trim() && imageAttachments.length === 0)} class="rounded-lg bg-primary px-5 py-2 text-sm font-medium text-primary-foreground disabled:opacity-40">
 						{sending ? 'Sending…' : 'Send'}
 					</button>

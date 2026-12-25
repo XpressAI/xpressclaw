@@ -1898,8 +1898,12 @@ export interface CollaborationSettings {
 	reset_confirmation: string;
 }
 
+export type DictationSource = 'device' | 'service';
+
 export interface SpeechSettings {
 	enabled: boolean;
+	/** The saved dictation choice. Servers older than the choice omit it. */
+	dictation_source?: DictationSource;
 	base_url: string;
 	has_api_key: boolean;
 	stt_model: string;

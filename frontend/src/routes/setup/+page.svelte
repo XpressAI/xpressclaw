@@ -6,6 +6,7 @@
 	import { auth, instanceSettings, projects as projectsApi, setup } from '$lib/api';
 	import { copyText, openExternal } from '$lib/utils';
 	import DirectoryPicker from '$lib/components/DirectoryPicker.svelte';
+	import DictationChoice from '$lib/components/DictationChoice.svelte';
 	import HostSshAccess from '$lib/components/HostSshAccess.svelte';
 	import type {
 		AcpAgentCatalogEntry,
@@ -1526,6 +1527,13 @@
 					</div>
 				</div>
 			</details>
+
+			{#if !isAddSession}
+				<section data-setup-dictation class="rounded-xl border border-border bg-muted/20 p-4">
+					<h3 class="mb-1 text-sm font-medium text-foreground">Dictation <span class="font-normal text-muted-foreground">(optional)</span></h3>
+					<DictationChoice />
+				</section>
+			{/if}
 
 			{#if saveError}
 				<p class="rounded-lg border border-destructive/30 bg-destructive/5 px-4 py-3 text-sm text-destructive">{saveError}</p>
