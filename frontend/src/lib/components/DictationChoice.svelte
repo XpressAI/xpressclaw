@@ -11,6 +11,9 @@
 	let config = $state<SpeechSettings | null>(null);
 	let choice = $state<DictationSource>('device');
 	let deviceAvailable = $state(true);
+	// Browsers allow the microphone only on HTTPS or localhost, so a plain HTTP address
+	// such as a Tailscale or LAN IP cannot dictate with either option.
+	let secure = $state(true);
 	let apiKey = $state('');
 	let saving = $state(false);
 	let serviceSaved = $state(false);
@@ -18,10 +21,11 @@
 	// The try-it box.
 	let sample = $state('');
 	let testError = $state('');
-	const canTry = $derived(choice === 'device' ? deviceAvailable : Boolean(config?.enabled));
-	const tryHint = $derived(canTry ? '' : choice === 'device' ? 'Not available on this device.' : 'Save the API details to try it.');
+	const canTry = $derived(secure && (choice === 'device' ? deviceAvailable : Boolean(config?.enabled)));
+	const tryHint = $derived(canTry ? '' : !secure ? 'The microphone needs HTTPS or localhost. This address is plain HTTP.' : choice === 'device' ? 'Not available on this device.' : 'Save the API details to try it.');
 
 	onMount(async () => {
+		secure = window.isSecureContext;
 		deviceAvailable = deviceDictationAvailable();
 		try {
 			config = await settings.getSpeech();
