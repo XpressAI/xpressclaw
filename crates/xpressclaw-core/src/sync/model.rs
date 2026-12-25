@@ -661,17 +661,11 @@ impl PortableSnapshot {
         // collide with another task's thread ID.
         let mut all_thread_ids: Vec<&String> = Vec::new();
         for task in &self.tasks {
-            if task.threads.is_empty() {
-                if let Some(default_tid) = task.default_thread_id.as_ref() {
-                    all_thread_ids.push(default_tid);
-                } else {
-                    all_thread_ids.push(&task.id);
-                }
-            } else {
-                for thread in &task.threads {
-                    all_thread_ids.push(&thread.id);
-                }
+            let default_id = task.default_thread_id.as_ref().unwrap_or(&task.id);
+            if !task.threads.iter().any(|thread| &thread.id == default_id) {
+                all_thread_ids.push(default_id);
             }
+            all_thread_ids.extend(task.threads.iter().map(|thread| &thread.id));
         }
         unique_ids("task thread", all_thread_ids.into_iter())?;
         let mut threads_by_task: HashMap<&str, HashSet<&str>> = HashMap::new();
@@ -680,8 +674,18 @@ impl PortableSnapshot {
             for thread in &task.threads {
                 task_threads.insert(thread.id.as_str());
                 validate_text("task thread title", &thread.title, 500, false)?;
-                validate_text("task thread kind", &thread.kind, 100, false)?;
-                validate_text("task thread status", &thread.status, 100, false)?;
+                let is_default = &thread.id == task.default_thread_id.as_ref().unwrap_or(&task.id);
+                if !crate::tasks::threads::VALID_THREAD_KINDS.contains(&thread.kind.as_str())
+                    || !crate::tasks::threads::VALID_THREAD_STATUSES
+                        .contains(&thread.status.as_str())
+                    || (thread.kind == "main") != is_default
+                    || (is_default && thread.agent_id != task.agent_id)
+                {
+                    return Err(Error::Sync(format!(
+                        "invalid task thread state or Main assignment for '{}'",
+                        thread.id
+                    )));
+                }
                 validate_optional_reference(
                     "task thread Agent",
                     &thread.id,
@@ -717,9 +721,15 @@ impl PortableSnapshot {
                         task.id, default_tid
                     )));
                 }
-            } else if task_threads.is_empty() {
+            } else {
                 task_threads.insert(task.id.as_str());
             }
+            validate_parent_cycles(
+                "task thread",
+                task.threads
+                    .iter()
+                    .map(|thread| (&thread.id, thread.fork_source_thread_id.as_ref())),
+            )?;
             threads_by_task.insert(task.id.as_str(), task_threads);
         }
         validate_parent_cycles(

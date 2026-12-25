@@ -2727,7 +2727,7 @@ async fn cmd_task_status(state: &AppState, payload: &Value) -> Result<Value, Str
         let conversation = TaskConversation::new(state.db.clone());
         let workflows = WorkflowEngine::new(state.db.clone());
         board
-            .complete_and_roll_up_with(task_id, None, |completed| {
+            .complete_manually_with(task_id, |completed| {
                 let output = conversation
                     .get_messages(&completed.id)
                     .unwrap_or_default()
@@ -2759,60 +2759,9 @@ async fn cmd_task_status(state: &AppState, payload: &Value) -> Result<Value, Str
             }
             state.elicitations.cancel_task(task_id);
 
-            let mut sessions_to_stop = std::collections::BTreeMap::<String, bool>::new();
-            for attempt in &cancelled {
-                state.elicitations.cancel_attempt(&attempt.id);
-                if let Err(error) = state.interrupt_attempt(&attempt.id).await {
-                    tracing::warn!(
-                        task_id = task_id,
-                        attempt_id = %attempt.id,
-                        error = %error,
-                        "failed to interrupt active ACP attempt during mobile task cancellation"
-                    );
-                }
-                sessions_to_stop
-                    .entry(attempt.session_id.clone())
-                    .and_modify(|has_container| {
-                        *has_container |= attempt.container_id.is_some();
-                    })
-                    .or_insert(attempt.container_id.is_some());
-            }
-
-            // Stop affected container-backed sessions before releasing running
-            // queue leases (matching routes/tasks.rs cancellation cleanup).
-            let docker = state.docker().await;
-            let mut stopped_sessions = std::collections::BTreeSet::new();
-            for (session_id, has_container) in sessions_to_stop {
-                let stopped = if !has_container {
-                    true
-                } else if let Some(docker) = docker.as_ref() {
-                    docker.stop_preserving(&session_id).await.is_ok()
-                } else {
-                    false
-                };
-                if stopped {
-                    stopped_sessions.insert(session_id);
-                }
-            }
-            for attempt in &cancelled {
-                if stopped_sessions.contains(&attempt.session_id) {
-                    let _ = sessions.clear_container(&attempt.id);
-                }
-            }
-
             state
-                .db
-                .with_conn(|conn| {
-                    for queue_id in cancelled.iter().filter_map(|attempt| attempt.queue_id) {
-                        conn.execute(
-                            "UPDATE task_queue SET status = 'failed', completed_at = CURRENT_TIMESTAMP,
-                                harness_response = 'cancelled from mobile'
-                             WHERE id = ?1 AND status = 'running'",
-                            [queue_id],
-                        )?;
-                    }
-                    Ok::<_, xpressclaw_core::error::Error>(())
-                })
+                .cleanup_cancelled_attempts(&cancelled, "cancelled from mobile")
+                .await
                 .map_err(|e| e.to_string())?;
         }
     } else {

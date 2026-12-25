@@ -1519,12 +1519,10 @@ fn import_tasks(connection: &Connection, snapshot: &PortableSnapshot) -> Result<
             )?;
         }
         for thread in &task.threads {
-            if thread.fork_source_thread_id.is_some() {
-                connection.execute(
-                    "UPDATE task_threads SET fork_source_thread_id = ?1 WHERE id = ?2 AND task_id = ?3",
-                    params![thread.fork_source_thread_id, thread.id, task.id],
-                )?;
-            }
+            connection.execute(
+                "UPDATE task_threads SET fork_source_thread_id = ?1 WHERE id = ?2 AND task_id = ?3",
+                params![thread.fork_source_thread_id, thread.id, task.id],
+            )?;
         }
     }
     for task in &snapshot.tasks {
@@ -2902,6 +2900,45 @@ mod tests {
                 .to_string()
                 .contains("dependency graph contains a cycle"));
         });
+    }
+
+    #[test]
+    fn implicit_main_cannot_collide_with_another_tasks_thread() {
+        let db = Database::open_memory().unwrap();
+        insert_project_data(&db);
+        let config = Config {
+            agents: vec![AgentConfig {
+                name: "atlas".into(),
+                backend: "codex".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let mut snapshot = export_snapshot(&db, &config, &manifest()).unwrap();
+        let mut other = snapshot.tasks[0].clone();
+        other.id = "task-two".into();
+        let thread = |id: &str| PortableTaskThread {
+            id: id.into(),
+            title: "Secondary".into(),
+            kind: "thread".into(),
+            agent_id: Some("atlas".into()),
+            status: "idle".into(),
+            fork_source_thread_id: None,
+            session_config: None,
+            session_mode: None,
+            sort_order: 1,
+            created_at: other.created_at.clone(),
+            updated_at: other.updated_at.clone(),
+            completed_at: None,
+        };
+        snapshot.tasks[0].threads.push(thread("secondary"));
+        other.threads.push(thread("task-one"));
+        snapshot.tasks.push(other);
+        assert!(snapshot.validate_for_sync("project-one").is_err());
+        snapshot.tasks[1].threads[0].id = "second-branch".into();
+        snapshot.validate_for_sync("project-one").unwrap();
+        snapshot.tasks[1].threads[0].fork_source_thread_id = Some("second-branch".into());
+        assert!(snapshot.validate_for_sync("project-one").is_err());
     }
 
     #[test]

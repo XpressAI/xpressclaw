@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use super::queue::TaskQueue;
+use super::threads::TaskThreadManager;
 use crate::db::Database;
 use crate::error::{Error, Result};
 use crate::projects::ensure_project_accepts_work;
@@ -187,6 +188,13 @@ struct TaskListFilter<'a> {
     agent_id: Option<&'a str>,
     excluded_statuses: &'a [&'a str],
     search: Option<&'a str>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CompletionSource {
+    Automatic,
+    User,
+    Ancestor,
 }
 
 /// Kanban task board with CRUD operations and status transitions.
@@ -775,6 +783,41 @@ impl TaskBoard {
         Ok(tasks)
     }
 
+    /// Worker callbacks can outlive cancellation, reassignment or another
+    /// thread's turn. Derive the visible state in a single guarded write.
+    pub fn refresh_execution_status(&self, task_id: &str, fallback: TaskStatus) -> Result<()> {
+        if matches!(fallback, TaskStatus::Completed | TaskStatus::Cancelled) {
+            return Err(Error::Task("Execution refresh cannot close a task".into()));
+        }
+        self.db
+            .with_conn(|conn| Self::refresh_execution_status_on_conn(conn, task_id, fallback))
+    }
+
+    pub(crate) fn refresh_execution_status_on_conn(
+        conn: &rusqlite::Connection,
+        task_id: &str,
+        fallback: TaskStatus,
+    ) -> Result<()> {
+        conn.execute(
+                "UPDATE tasks SET status = CASE
+                    WHEN EXISTS (SELECT 1 FROM work_attempts WHERE task_id = ?1
+                                 AND status = 'waiting_for_input') THEN 'waiting_for_input'
+                    WHEN EXISTS (SELECT 1 FROM work_attempts WHERE task_id = ?1
+                                 AND status IN ('preparing','running','review','queued')) THEN 'in_progress'
+                    WHEN EXISTS (SELECT 1 FROM task_threads WHERE task_id = ?1 AND status = 'waiting_for_input')
+                      OR EXISTS (SELECT 1 FROM task_pull_requests WHERE task_id = ?1 AND status = 'attention')
+                      THEN 'waiting_for_input'
+                    WHEN EXISTS (SELECT 1 FROM task_threads WHERE task_id = ?1 AND status = 'blocked')
+                      THEN 'blocked'
+                    WHEN EXISTS (SELECT 1 FROM task_pull_requests WHERE task_id = ?1 AND status = 'waiting')
+                      THEN 'in_progress'
+                    ELSE ?2 END, updated_at = CURRENT_TIMESTAMP
+                 WHERE id = ?1 AND status NOT IN ('completed', 'cancelled')",
+                rusqlite::params![task_id, fallback.as_str()],
+            )?;
+        Ok(())
+    }
+
     pub fn update_status(
         &self,
         task_id: &str,
@@ -1259,6 +1302,8 @@ impl TaskBoard {
                  JOIN tasks parent ON parent.id = plan.parent_task_id
                  WHERE plan.provenance = 'native_plan'
                    AND parent.status = 'in_progress'
+                   AND NOT EXISTS (SELECT 1 FROM task_threads th
+                                   WHERE th.task_id=parent.id AND th.status='waiting_for_input')
                    AND NOT EXISTS (
                        SELECT 1 FROM work_attempts active
                        WHERE active.task_id = parent.id
@@ -1303,6 +1348,14 @@ impl TaskBoard {
     /// Derive what the UI should say from actual attempts, queue entries,
     /// review gates, and durable blocking descendants.
     pub fn activity_status(&self, task: &Task) -> Result<String> {
+        // Other threads may still be working when a completed turn needs input.
+        if matches!(task.status, TaskStatus::Pending | TaskStatus::InProgress)
+            && self
+                .db
+                .with_conn(|conn| TaskThreadManager::has_pending_input(conn, &task.id, None))?
+        {
+            return Ok("waiting_for_input".into());
+        }
         if matches!(task.status, TaskStatus::Pending | TaskStatus::InProgress)
             && (task.backlog || super::planning::is_scheduled(task.start_after.as_deref()))
         {
@@ -1413,12 +1466,24 @@ impl TaskBoard {
     where
         F: FnMut(&Task) -> Result<()>,
     {
-        self.complete_and_roll_up_inner(task_id, false, agent_id, on_completed)
+        // Completion never changes assignment. Retain the argument for callers
+        // that refresh their Agent's session after completion.
+        let _ = agent_id;
+        self.complete_and_roll_up_inner(task_id, CompletionSource::Automatic, on_completed)
+    }
+
+    /// A user's decision applies to the selected task only. Ancestors must
+    /// still pass automatic completion checks, including unanswered questions.
+    pub fn complete_manually_with<F>(&self, task_id: &str, on_completed: F) -> Result<Vec<Task>>
+    where
+        F: FnMut(&Task) -> Result<()>,
+    {
+        self.complete_and_roll_up_inner(task_id, CompletionSource::User, on_completed)
     }
 
     /// Roll up automatic completion starting from the parent of an already-
     /// completed child task. Every visited task (including `first_ancestor_id`)
-    /// is evaluated with `is_ancestor = true` so multi-thread parents remain
+    /// follows the ancestor rules so multi-thread parents remain
     /// open until explicitly completed.
     pub fn complete_ancestors_with<F>(
         &self,
@@ -1428,14 +1493,13 @@ impl TaskBoard {
     where
         F: FnMut(&Task) -> Result<()>,
     {
-        self.complete_and_roll_up_inner(first_ancestor_id, true, None, on_completed)
+        self.complete_and_roll_up_inner(first_ancestor_id, CompletionSource::Ancestor, on_completed)
     }
 
     fn complete_and_roll_up_inner<F>(
         &self,
         start_id: &str,
-        start_is_ancestor: bool,
-        agent_id: Option<&str>,
+        mut source: CompletionSource,
         mut on_completed: F,
     ) -> Result<Vec<Task>>
     where
@@ -1445,8 +1509,7 @@ impl TaskBoard {
         let mut current_id = Some(start_id.to_string());
 
         while let Some(id) = current_id {
-            let is_ancestor = start_is_ancestor || id != start_id;
-            let Some(task) = self.complete_if_ready(&id, is_ancestor)? else {
+            let Some(task) = self.complete_if_ready(&id, source)? else {
                 break;
             };
             let parent_task_id = task.parent_task_id.clone();
@@ -1457,18 +1520,22 @@ impl TaskBoard {
                 break;
             }
             current_id = parent_task_id;
+            source = CompletionSource::Ancestor;
         }
-
-        // Completion does not change assignment. Keep this argument for API
-        // compatibility with callers that refresh the first task's session.
-        let _ = agent_id;
-
         Ok(completed)
+    }
+
+    /// A command step owns only its task. The workflow advances that step
+    /// from its saved command result once the task is ready to close.
+    pub(crate) fn complete_command_if_ready(&self, task_id: &str) -> Result<bool> {
+        Ok(self
+            .complete_if_ready(task_id, CompletionSource::Automatic)?
+            .is_some())
     }
 
     /// Complete one task only while every precondition and the nonterminal
     /// status still hold in the same transaction.
-    fn complete_if_ready(&self, task_id: &str, is_ancestor: bool) -> Result<Option<Task>> {
+    fn complete_if_ready(&self, task_id: &str, source: CompletionSource) -> Result<Option<Task>> {
         let now = Utc::now()
             .naive_utc()
             .format("%Y-%m-%d %H:%M:%S")
@@ -1488,7 +1555,18 @@ impl TaskBoard {
                 transaction.commit()?;
                 return Ok(None);
             }
-            if is_ancestor {
+            if source != CompletionSource::User
+                && TaskThreadManager::has_pending_input(&transaction, task_id, None)?
+            {
+                Self::refresh_execution_status_on_conn(
+                    &transaction,
+                    task_id,
+                    TaskStatus::InProgress,
+                )?;
+                transaction.commit()?;
+                return Ok(None);
+            }
+            if source == CompletionSource::Ancestor {
                 let multi_thread: bool = transaction.query_row(
                     "SELECT COUNT(*) > 1 FROM task_threads WHERE task_id = ?1",
                     [task_id],
@@ -1653,70 +1731,21 @@ impl TaskBoard {
         Ok(())
     }
 
-    /// List non-terminal local descendant subtask IDs and active (non-queued)
-    /// work attempt IDs on `task_id` and those descendants so callers can
-    /// interrupt live workers and stop containers *before* marking attempts
-    /// cancelled during a force completion (ADR-050).
-    pub fn list_active_attempts_for_force_completion(
-        &self,
-        task_id: &str,
-    ) -> Result<(Vec<String>, Vec<String>)> {
-        self.db.with_conn(|conn| {
-            let mut cstmt = conn.prepare(
-                "WITH RECURSIVE descendants(id) AS (
-                     SELECT id FROM tasks WHERE parent_task_id = ?1
-                     UNION ALL
-                     SELECT t.id FROM tasks t
-                     JOIN descendants d ON t.parent_task_id = d.id
-                 )
-                 SELECT t.id FROM tasks t
-                 JOIN descendants d ON d.id = t.id
-                 WHERE t.provenance != 'native_plan'
-                   AND t.status NOT IN ('completed', 'cancelled')
-                   AND NOT EXISTS (
-                       SELECT 1 FROM connect_work w
-                       WHERE w.kind = 'task_turn' AND w.local_id = t.id
-                   )",
-            )?;
-            let child_ids: Vec<String> = cstmt
-                .query_map([task_id], |row| row.get(0))?
-                .collect::<std::result::Result<_, _>>()?;
-            drop(cstmt);
-
-            let mut active_attempts = Vec::new();
-            let mut astmt = conn.prepare(
-                "SELECT id FROM work_attempts
-                 WHERE task_id = ?1
-                   AND status IN ('preparing', 'running', 'waiting_for_input', 'review')",
-            )?;
-            for tid in std::iter::once(task_id).chain(child_ids.iter().map(String::as_str)) {
-                let rows = astmt
-                    .query_map([tid], |row| row.get::<_, String>(0))?
-                    .collect::<std::result::Result<Vec<_>, _>>()?;
-                active_attempts.extend(rows);
-            }
-            Ok((child_ids, active_attempts))
-        })
-    }
-
-    /// Verify non-overridable completion gates before running destructive
-    /// force-completion cleanup (ADR-050).
-    pub fn ensure_force_completable(&self, task_id: &str) -> Result<()> {
-        self.db
-            .with_conn(|conn| Self::ensure_force_completable_on_conn(conn, task_id))
-    }
-
     fn ensure_force_completable_on_conn(conn: &rusqlite::Connection, task_id: &str) -> Result<()> {
-        let parent_review_required: bool = conn
+        TaskQueue::ensure_locally_scheduled(conn, task_id)?;
+        let (parent_review_required, status): (bool, String) = conn
             .query_row(
-                "SELECT parent_review_required FROM tasks WHERE id = ?1",
+                "SELECT parent_review_required, status FROM tasks WHERE id = ?1",
                 [task_id],
-                |row| row.get(0),
+                |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .optional()?
             .ok_or_else(|| Error::TaskNotFound {
                 id: task_id.to_string(),
             })?;
+        if matches!(status.as_str(), "completed" | "cancelled") {
+            return Err(Error::Task("Cannot force complete a finished task".into()));
+        }
         if parent_review_required {
             return Err(Error::Task(
                 "The parent Agent must review and accept this delegated result before completion"
@@ -1750,13 +1779,12 @@ impl TaskBoard {
     /// retire open attempts, queued turns, active PR monitors, and cancelled
     /// blocking-child gates, and mark `task_id` completed in one atomic
     /// transaction so no worker can acquire a new lease afterwards (ADR-050).
-    /// Returns `(completed_task, closed_child_ids, raced_live_attempts)` where
-    /// each live attempt tuple is `(attempt_id, session_id, queue_id, has_container)`.
-    #[allow(clippy::type_complexity)]
+    /// The caller must signal and clean up the returned attempts after commit.
     pub fn force_complete_in_transaction(
         &self,
         task_id: &str,
-    ) -> Result<(Task, Vec<String>, Vec<(String, String, Option<i64>, bool)>)> {
+    ) -> Result<(Task, Vec<String>, Vec<crate::sessions::WorkAttempt>)> {
+        let sessions = crate::sessions::SessionManager::new(self.db.clone());
         let now = Utc::now()
             .naive_utc()
             .format("%Y-%m-%d %H:%M:%S")
@@ -1788,62 +1816,29 @@ impl TaskBoard {
                 .collect::<std::result::Result<_, _>>()?;
             drop(stmt);
 
-            let mut raced_live_attempts = Vec::new();
-            let mut collect_and_cancel_attempts = |target_task_id: &str,
-                                                   reason: &str,
-                                                   queue_reason: &str|
-             -> Result<()> {
-                let mut astmt = transaction.prepare(
-                    "SELECT id, session_id, queue_id, container_id, status FROM work_attempts
-                     WHERE task_id = ?1
-                       AND status IN ('queued', 'preparing', 'running', 'waiting_for_input', 'review')",
-                )?;
-                let open_attempts: Vec<(String, String, Option<i64>, Option<String>, String)> = astmt
-                    .query_map([target_task_id], |row| {
-                        Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?))
-                    })?
-                    .collect::<std::result::Result<_, _>>()?;
-                drop(astmt);
-                for (attempt_id, session_id, queue_id, container_id, status) in open_attempts {
-                    if status != "queued" {
-                        raced_live_attempts.push((
-                            attempt_id.clone(),
-                            session_id,
-                            queue_id,
-                            container_id.is_some(),
-                        ));
-                    }
+            let mut cancelled = Vec::new();
+            let mut collect_and_cancel_attempts =
+                |target_task_id: &str, reason: &str, queue_reason: &str| -> Result<()> {
+                    cancelled.extend(sessions.retire_task_attempts(
+                        &transaction,
+                        target_task_id,
+                        Some(reason),
+                        queue_reason,
+                    )?);
                     transaction.execute(
-                        "UPDATE work_attempts
-                         SET status = 'cancelled',
-                             error_message = COALESCE(error_message, ?1),
-                             completed_at = COALESCE(completed_at, ?2)
-                         WHERE id = ?3",
-                        rusqlite::params![reason, now, attempt_id],
-                    )?;
-                }
-                transaction.execute(
-                    "UPDATE task_queue
-                     SET status = 'failed',
-                         completed_at = CURRENT_TIMESTAMP,
-                         harness_response = ?1
-                     WHERE task_id = ?2 AND status = 'queued'",
-                    rusqlite::params![queue_reason, target_task_id],
-                )?;
-                transaction.execute(
-                    "DELETE FROM task_pull_requests
+                        "DELETE FROM task_pull_requests
                      WHERE task_id = ?1 AND number = 0",
-                    [target_task_id],
-                )?;
-                transaction.execute(
-                    "UPDATE task_pull_requests
+                        [target_task_id],
+                    )?;
+                    transaction.execute(
+                        "UPDATE task_pull_requests
                      SET status = 'cancelled', next_poll_at = NULL,
                          last_checked_at = ?1, last_error = NULL
                      WHERE task_id = ?2 AND status NOT IN ('approved', 'merged', 'cancelled')",
-                    rusqlite::params![Utc::now().to_rfc3339(), target_task_id],
-                )?;
-                Ok(())
-            };
+                        rusqlite::params![Utc::now().to_rfc3339(), target_task_id],
+                    )?;
+                    Ok(())
+                };
 
             for child_id in &child_ids {
                 collect_and_cancel_attempts(
@@ -1907,7 +1902,7 @@ impl TaskBoard {
                 |row| Ok(row_to_task(row)),
             )??;
             transaction.commit()?;
-            Ok((task, child_ids, raced_live_attempts))
+            Ok((task, child_ids, cancelled))
         })
     }
 
@@ -1981,11 +1976,19 @@ impl TaskBoard {
         let candidates = self.db.with_conn(|conn| -> Result<Vec<Task>> {
             let mut statement = conn.prepare(
                 "SELECT * FROM tasks WHERE hidden=0 AND provenance!='native_plan'
-                 AND (?1 IS NULL OR agent_id=?1)
+                 AND (?1 IS NULL OR EXISTS (
+                     SELECT 1 FROM task_threads th WHERE th.task_id=tasks.id
+                       AND COALESCE(th.agent_id, tasks.agent_id)=?1
+                       AND th.status IN ('blocked','waiting_for_input')
+                 ) OR (agent_id=?1 AND NOT EXISTS (
+                     SELECT 1 FROM task_threads th WHERE th.task_id=tasks.id
+                       AND th.status IN ('blocked','waiting_for_input')
+                 )))
                  AND (status IN ('blocked','waiting_for_input')
                    OR (status IN ('pending','in_progress') AND (
                      EXISTS(SELECT 1 FROM tasks child WHERE child.parent_task_id=tasks.id
                        AND child.blocks_parent=1 AND child.status IN ('blocked','waiting_for_input','cancelled'))
+                     OR EXISTS(SELECT 1 FROM task_threads WHERE task_id=tasks.id AND status='waiting_for_input')
                      OR EXISTS(SELECT 1 FROM work_attempts WHERE task_id=tasks.id AND status='waiting_for_input'))))
                  ORDER BY updated_at DESC, created_at DESC, id DESC",
             )?;
@@ -2244,7 +2247,10 @@ impl TaskBoard {
                     rusqlite::params![tid, parent, creator],
                     |row| row.get(0),
                 )?;
-                valid.then(|| tid.to_string())
+                if !valid {
+                    return Err(Error::ProjectAccess("The originating thread is unavailable or assigned to a different Agent".into()));
+                }
+                Some(tid.to_string())
             } else {
                 None
             };
@@ -4322,6 +4328,52 @@ mod tests {
             .unwrap()
             .is_empty());
         assert_eq!(board.get(&task.id).unwrap().status, TaskStatus::Cancelled);
+    }
+
+    #[test]
+    fn child_roll_up_preserves_unanswered_thread_on_a_single_thread_parent() {
+        let (db, board) = setup();
+        let parent = board
+            .create(&CreateTask {
+                title: "Waiting parent".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        let child = board
+            .create(&CreateTask {
+                title: "Only child".into(),
+                parent_task_id: Some(parent.id.clone()),
+                ..Default::default()
+            })
+            .unwrap();
+        TaskThreadManager::new(db)
+            .update(
+                &parent.id,
+                &parent.id,
+                &super::super::threads::UpdateTaskThread {
+                    status: Some("waiting_for_input".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let completed = board.complete_and_roll_up(&child.id, None).unwrap();
+        assert_eq!(completed.len(), 1);
+        assert_eq!(
+            board.get(&parent.id).unwrap().status,
+            TaskStatus::WaitingForInput
+        );
+        assert!(board
+            .complete_ancestors_with(&parent.id, |_| Ok(()))
+            .unwrap()
+            .is_empty());
+        assert_eq!(
+            board
+                .complete_manually_with(&parent.id, |_| Ok(()))
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(board.get(&parent.id).unwrap().status, TaskStatus::Completed);
     }
 
     #[test]

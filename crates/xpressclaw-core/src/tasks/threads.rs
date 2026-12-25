@@ -22,14 +22,14 @@ pub const THREAD_KIND_THREAD: &str = "thread";
 pub const THREAD_KIND_FORK: &str = "fork";
 pub const THREAD_KIND_WORKFLOW_STEP: &str = "workflow_step";
 
-const VALID_THREAD_KINDS: &[&str] = &[
+pub(crate) const VALID_THREAD_KINDS: &[&str] = &[
     THREAD_KIND_MAIN,
     THREAD_KIND_THREAD,
     THREAD_KIND_FORK,
     THREAD_KIND_WORKFLOW_STEP,
 ];
 
-const VALID_THREAD_STATUSES: &[&str] = &[
+pub(crate) const VALID_THREAD_STATUSES: &[&str] = &[
     "idle",
     "queued",
     "in_progress",
@@ -367,7 +367,7 @@ impl TaskThreadManager {
             .map(str::trim)
             .filter(|value| !value.is_empty())
             .unwrap_or(THREAD_KIND_THREAD);
-        if !VALID_THREAD_KINDS.contains(&kind) {
+        if kind == THREAD_KIND_MAIN || !VALID_THREAD_KINDS.contains(&kind) {
             return Err(Error::Task(format!("invalid thread kind: {kind}")));
         }
 
@@ -380,7 +380,6 @@ impl TaskThreadManager {
             .or(task_agent_id);
 
         if let Some(agent_id) = agent_id.as_deref() {
-            let _ = &task_project_id;
             if kind != THREAD_KIND_WORKFLOW_STEP {
                 super::board::ensure_task_agent_project(tx, task_id, agent_id)?;
             } else {
@@ -415,6 +414,13 @@ impl TaskThreadManager {
             }
         }
 
+        if req
+            .title
+            .as_deref()
+            .is_some_and(|title| title.trim().len() > 500)
+        {
+            return Err(Error::Task("Thread title exceeds 500 bytes".into()));
+        }
         let next_order: i64 = tx.query_row(
             "SELECT COALESCE(MAX(sort_order), -1) + 1 FROM task_threads WHERE task_id = ?1",
             [task_id],
@@ -512,7 +518,9 @@ impl TaskThreadManager {
             .map(str::trim)
             .filter(|v| !v.is_empty())
         {
-            let _ = &task_project_id;
+            if let Some(project_id) = task_project_id.as_deref() {
+                ensure_project_accepts_work(&tx, project_id)?;
+            }
             super::board::ensure_task_agent_project(&tx, task_id, agent_id)?;
         }
 
@@ -527,6 +535,9 @@ impl TaskThreadManager {
             .map(str::trim)
             .filter(|value| !value.is_empty())
         {
+            if title.len() > 500 {
+                return Err(Error::Task("Thread title exceeds 500 bytes".into()));
+            }
             tx.execute(
                 "UPDATE task_threads SET title = ?1, updated_at = ?2 WHERE id = ?3",
                 rusqlite::params![title, now, resolved_id],
@@ -542,7 +553,7 @@ impl TaskThreadManager {
                      ) OR EXISTS(
                         SELECT 1 FROM work_attempts
                         WHERE task_id = ?1 AND COALESCE(thread_id, task_id) = ?2
-                          AND status IN ('queued', 'preparing', 'running', 'waiting_for_input')
+                          AND status IN ('queued', 'preparing', 'running', 'waiting_for_input', 'review')
                      )",
                     rusqlite::params![task_id, resolved_id],
                     |row| row.get(0),
@@ -622,7 +633,7 @@ impl TaskThreadManager {
                      ) OR EXISTS(
                         SELECT 1 FROM work_attempts
                         WHERE task_id = ?1 AND COALESCE(thread_id, task_id) = ?2
-                          AND status IN ('queued', 'preparing', 'running', 'waiting_for_input')
+                          AND status IN ('queued', 'preparing', 'running', 'waiting_for_input', 'review')
                      )",
                     rusqlite::params![task_id, resolved_id],
                     |row| row.get(0),
@@ -676,6 +687,13 @@ impl TaskThreadManager {
             )?;
         }
 
+        if req.status.is_some() {
+            super::board::TaskBoard::refresh_execution_status_on_conn(
+                &tx,
+                task_id,
+                super::board::TaskStatus::Pending,
+            )?;
+        }
         let updated = tx.query_row(
             "SELECT id, task_id, title, kind, agent_id, status,
                     fork_source_thread_id, workflow_step_execution_id,
@@ -687,6 +705,22 @@ impl TaskThreadManager {
         )?;
         tx.commit()?;
         Ok(updated)
+    }
+
+    /// An ACP turn can finish by asking a question. The attempt is terminal
+    /// while its thread still needs input. Check under the same writer lock
+    /// as the action that would close the conversation.
+    pub(crate) fn has_pending_input(
+        conn: &rusqlite::Connection,
+        task_id: &str,
+        except_thread: Option<&str>,
+    ) -> Result<bool> {
+        Ok(conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM task_threads
+             WHERE task_id = ?1 AND status = 'waiting_for_input' AND id IS NOT ?2)",
+            rusqlite::params![task_id, except_thread],
+            |row| row.get(0),
+        )?)
     }
 
     /// Close all non-terminal threads under `task_id` when a user marks the
@@ -732,7 +766,8 @@ impl TaskThreadManager {
             attempt_status,
             "completed" | "interrupted" | "failed" | "cancelled"
         );
-        if is_terminal {
+        if is_terminal || attempt_status == "queued" {
+            // Keep the running turn visible while its successor is queued.
             let remaining_attempt: Option<(String, String)> = conn
                 .query_row(
                     "SELECT id, status FROM work_attempts
@@ -764,40 +799,42 @@ impl TaskThreadManager {
                 conn.execute(
                     "UPDATE task_threads
                      SET status = ?1,
-                         active_attempt_id = ?2,
+                         active_attempt_id = ?2, completed_at = NULL,
                          updated_at = CURRENT_TIMESTAMP
                      WHERE id = ?3",
                     rusqlite::params![mapped, next_attempt_id, thread_id],
                 )?;
                 return Ok(());
             }
-            let remaining_queued: Option<(String, Option<String>)> = conn
-                .query_row(
-                    "SELECT status, attempt_id FROM task_queue
+            if is_terminal {
+                let remaining_queued: Option<(String, Option<String>)> = conn
+                    .query_row(
+                        "SELECT status, attempt_id FROM task_queue
                      WHERE COALESCE(thread_id, task_id) = ?1
                        AND status IN ('running', 'queued')
                        AND COALESCE(attempt_id, '') != COALESCE(?2, '')
                      ORDER BY CASE status WHEN 'running' THEN 0 ELSE 1 END, id DESC
                      LIMIT 1",
-                    rusqlite::params![thread_id, attempt_id],
-                    |row| Ok((row.get(0)?, row.get(1)?)),
-                )
-                .optional()?;
-            if let Some((queue_status, queue_attempt_id)) = remaining_queued {
-                let mapped = if queue_status == "running" {
-                    "in_progress"
-                } else {
-                    "queued"
-                };
-                conn.execute(
-                    "UPDATE task_threads
+                        rusqlite::params![thread_id, attempt_id],
+                        |row| Ok((row.get(0)?, row.get(1)?)),
+                    )
+                    .optional()?;
+                if let Some((queue_status, queue_attempt_id)) = remaining_queued {
+                    let mapped = if queue_status == "running" {
+                        "in_progress"
+                    } else {
+                        "queued"
+                    };
+                    conn.execute(
+                        "UPDATE task_threads
                      SET status = ?1,
                          active_attempt_id = ?2,
                          updated_at = CURRENT_TIMESTAMP
                      WHERE id = ?3",
-                    rusqlite::params![mapped, queue_attempt_id, thread_id],
-                )?;
-                return Ok(());
+                        rusqlite::params![mapped, queue_attempt_id, thread_id],
+                    )?;
+                    return Ok(());
+                }
             }
         }
         let active_pr_status: Option<String> = if attempt_status == "cancelled" {
@@ -807,7 +844,6 @@ impl TaskThreadManager {
                                 SELECT 1 FROM task_pull_requests pr
                                 JOIN tasks t ON t.id = pr.task_id
                                 WHERE COALESCE(pr.thread_id, t.default_thread_id, pr.task_id) = ?1
-                                  AND pr.number > 0
                                   AND pr.status = 'attention'
                             ) THEN 'waiting_for_input'
                             WHEN EXISTS(
@@ -843,6 +879,7 @@ impl TaskThreadManager {
                      ELSE ?1
                  END,
                  active_attempt_id = ?2,
+                 completed_at = CASE WHEN ?2 IS NOT NULL THEN NULL ELSE completed_at END,
                  updated_at = CURRENT_TIMESTAMP
              WHERE id = ?3",
             rusqlite::params![thread_status, active_attempt, thread_id],
@@ -990,6 +1027,131 @@ mod tests {
             .is_err());
 
         assert_eq!(threads.list(&task.id).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn retiring_the_only_waiting_thread_clears_attention_and_failed_retry_stays_atomic() {
+        let db = setup_db();
+        let board = TaskBoard::new(db.clone());
+        let task = board
+            .create(&CreateTask {
+                title: "Question".into(),
+                agent_id: Some("planner".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        let threads = TaskThreadManager::new(db.clone());
+        let branch = threads
+            .create(
+                &task.id,
+                &CreateTaskThread {
+                    agent_id: Some("coder".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let set_status = |status: &str| {
+            threads
+                .update(
+                    &task.id,
+                    &branch.id,
+                    &UpdateTaskThread {
+                        status: Some(status.into()),
+                        ..Default::default()
+                    },
+                )
+                .unwrap()
+        };
+        set_status("waiting_for_input");
+        assert_eq!(board.list_attention(Some("coder")).unwrap().len(), 1);
+        assert!(board.list_attention(Some("planner")).unwrap().is_empty());
+        set_status("cancelled");
+        assert!(board.list_attention(None).unwrap().is_empty());
+        let previous = board.get(&task.id).unwrap();
+        let queue = TaskQueue::new(db);
+        assert!(queue
+            .ensure_enqueued_for_thread(&task.id, Some(&branch.id), "coder")
+            .is_err());
+        assert_eq!(previous.revision, board.get(&task.id).unwrap().revision);
+        assert!(!queue.has_queued_for_task(&task.id).unwrap());
+    }
+
+    #[test]
+    fn thread_guidance_preserves_current_attempt_and_uses_the_matching_message() {
+        use crate::tasks::conversation::TaskConversation;
+        let db = setup_db();
+        let board = TaskBoard::new(db.clone());
+        let task = board
+            .create(&CreateTask {
+                title: "Parallel work".into(),
+                agent_id: Some("planner".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        let threads = TaskThreadManager::new(db.clone());
+        let thread = threads
+            .create(
+                &task.id,
+                &CreateTaskThread {
+                    agent_id: Some("coder".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let queue = TaskQueue::new(db.clone());
+        let chat = TaskConversation::new(db.clone());
+        queue
+            .enqueue_for_thread(&task.id, &thread.id, "coder")
+            .unwrap();
+        let active = queue.claim("coder").unwrap().unwrap();
+        let (_, next) = chat
+            .add_user_message_for_thread_with_attachments_and_enqueue(
+                &task.id,
+                Some(&thread.id),
+                Some("coder"),
+                "next",
+                &[],
+            )
+            .unwrap();
+        let current = threads.get(&thread.id).unwrap();
+        assert_eq!(current.status, "in_progress");
+        assert_eq!(current.active_attempt_id, active.attempt_id);
+        assert!(!queue.has_queued_for_thread(&task.id, None).unwrap());
+        let unrelated = chat.add_message(&task.id, "user", "planner only").unwrap();
+        assert!(queue
+            .enqueue_continuation_for_thread_message(
+                &task.id,
+                &thread.id,
+                "coder",
+                unrelated.id,
+                &unrelated.timestamp
+            )
+            .is_err());
+        let sessions = crate::sessions::SessionManager::new(db.clone());
+        sessions
+            .transition_attempt(
+                active.attempt_id.as_deref().unwrap(),
+                "interrupted",
+                "Stopped",
+                None,
+                None,
+            )
+            .unwrap();
+        queue.complete(active.id, "Stopped").unwrap();
+        assert_eq!(
+            threads.get(&thread.id).unwrap().active_attempt_id,
+            next.unwrap().attempt_id
+        );
+        sessions
+            .cancel_task_attempts(&task.id, "Cancelled")
+            .unwrap();
+        board
+            .refresh_execution_status(&task.id, crate::tasks::board::TaskStatus::Pending)
+            .unwrap();
+        assert_eq!(
+            board.get(&task.id).unwrap().status,
+            crate::tasks::board::TaskStatus::Cancelled
+        );
     }
 
     #[test]

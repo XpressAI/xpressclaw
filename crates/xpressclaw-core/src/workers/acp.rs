@@ -1026,11 +1026,8 @@ impl AcpEventRecorder {
             None,
             None,
         )?;
-        TaskBoard::new(self.db.clone()).update_status(
-            &self.task_id,
-            "waiting_for_input",
-            Some(&self.logical_session_id),
-        )?;
+        TaskBoard::new(self.db.clone())
+            .refresh_execution_status(&self.task_id, TaskStatus::InProgress)?;
         let mut payload = serde_json::to_value(request).map_err(|error| {
             Error::Backend(format!("failed to serialize ACP elicitation: {error}"))
         })?;
@@ -1083,7 +1080,8 @@ impl AcpEventRecorder {
                 None,
                 None,
             )?;
-            TaskBoard::new(self.db.clone()).update_status(&self.task_id, "in_progress", None)?;
+            TaskBoard::new(self.db.clone())
+                .refresh_execution_status(&self.task_id, TaskStatus::InProgress)?;
         }
         Ok(())
     }

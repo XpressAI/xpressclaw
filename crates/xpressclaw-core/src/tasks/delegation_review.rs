@@ -67,28 +67,18 @@ pub fn review(
         let project = agent_project(&tx, caller)?;
         require_project_task(&tx, &project, &request.parent_task_id)?;
         require_project_task(&tx, &project, child_id)?;
-        if !tx.query_row(
-            "SELECT EXISTS(
-                SELECT 1 FROM tasks parent
-                JOIN tasks child ON child.parent_task_id = parent.id
-                LEFT JOIN task_threads pth
-                  ON pth.id = json_extract(child.context, '$.parent_thread_id')
-                 AND pth.task_id = parent.id
-                 AND pth.status != 'cancelled'
-                WHERE parent.id = ?1 AND child.id = ?3
-                  AND parent.status NOT IN ('completed', 'cancelled')
-                  AND (
-                      COALESCE(pth.agent_id, parent.agent_id) = ?2
-                      OR parent.agent_id = ?2
-                  )
-            )",
-            params![request.parent_task_id, caller, child_id],
-            |row| row.get::<_, bool>(0),
-        )? {
-            return Err(Error::ProjectAccess(
-                "Only the active parent task's Agent can review this delegation".into(),
-            ));
-        }
+        let parent_thread_id: String = tx.query_row(
+            "SELECT COALESCE(pth.id, parent.default_thread_id, parent.id)
+             FROM tasks parent JOIN tasks child ON child.parent_task_id=parent.id
+             LEFT JOIN task_threads pth
+               ON pth.id=json_extract(child.context, '$.parent_thread_id')
+              AND pth.task_id=parent.id AND pth.status!='cancelled'
+             WHERE parent.id=?1 AND child.id=?3 AND parent.status NOT IN ('completed','cancelled')
+               AND COALESCE(pth.agent_id, parent.agent_id)=?2",
+            params![request.parent_task_id, caller, child_id], |row| row.get(0),
+        ).optional()?.ok_or_else(|| Error::ProjectAccess(
+            "Only the delegating thread's assigned Agent can review this result".into()
+        ))?;
         TaskQueue::ensure_locally_scheduled(&tx, child_id)?;
         TaskQueue::ensure_locally_scheduled(&tx, &request.parent_task_id)?;
         if tx.query_row("SELECT EXISTS(SELECT 1 FROM workflow_step_executions e JOIN workflow_instances i ON i.id=e.instance_id
@@ -139,6 +129,9 @@ pub fn review(
         }
         match request.decision {
             ReviewDecision::Accept => {
+                if crate::tasks::threads::TaskThreadManager::has_pending_input(&tx, child_id, None)? {
+                    return Err(Error::Task("Resolve the worker's unanswered question before accepting this result".into()));
+                }
                 if status != "completed" && !attempt.is_empty() {
                     return Err(Error::Task("Only a finished worker response can be accepted; request revisions or wait for the blocker instead".into()));
                 }
@@ -247,10 +240,10 @@ pub fn review(
         }
         tx.execute("UPDATE task_delegation_notifications SET decision=?1,review_note=?2,reviewed_at=CURRENT_TIMESTAMP WHERE id=?3",
             params![request.decision.as_str(),guidance,notification])?;
-        tx.execute("INSERT INTO session_events(session_id,task_id,source_type,source_id,event_type,summary,payload)
-            VALUES(?1,?2,'task',?3,'delegation_review',?4,?5)", params![caller,request.parent_task_id,child_id,
+        tx.execute("INSERT INTO session_events(session_id,task_id,source_type,source_id,event_type,summary,payload,thread_id)
+            VALUES(?1,?2,'task',?3,'delegation_review',?4,?5,?6)", params![caller,request.parent_task_id,child_id,
                 format!("Parent review: {}",request.decision.as_str()),
-                serde_json::json!({"task_id":child_id,"attempt_id":attempt,"decision":request.decision.as_str(),"guidance":guidance}).to_string()])?;
+                serde_json::json!({"task_id":child_id,"attempt_id":attempt,"decision":request.decision.as_str(),"guidance":guidance}).to_string(), parent_thread_id])?;
         delegation_notifications::retire_stale_in_transaction(&tx, Some(&request.parent_task_id))?;
         tx.commit()?;
         Ok::<_,Error>(output)

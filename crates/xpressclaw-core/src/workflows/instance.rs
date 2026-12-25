@@ -899,7 +899,7 @@ impl InstanceManager {
                         "continue step '{step_id}' cannot resume unassigned task '{task_id}'"
                     ))
                 })?;
-            let active_response = task_has_active_response(&transaction, task_id)?;
+            let active_response = continuation_must_wait(&transaction, task_id)?;
             let execution_id = Self::create_task_execution_in_transaction(
                 &transaction,
                 instance_id,
@@ -978,7 +978,7 @@ impl InstanceManager {
                     "continue step '{step_id}' cannot dispatch from status '{status}'"
                 )));
             }
-            if task_has_active_response(&transaction, task_id)? {
+            if continuation_must_wait(&transaction, task_id)? {
                 transaction.commit()?;
                 return Ok::<_, Error>(());
             }
@@ -1452,6 +1452,12 @@ impl InstanceManager {
             Ok(count)
         })
     }
+}
+
+// A fixed workflow prompt must not act as the user's answer to a question.
+fn continuation_must_wait(conn: &rusqlite::Connection, task_id: &str) -> Result<bool> {
+    Ok(task_has_active_response(conn, task_id)?
+        || crate::tasks::threads::TaskThreadManager::has_pending_input(conn, task_id, None)?)
 }
 
 pub(super) fn task_has_active_response(conn: &rusqlite::Connection, task_id: &str) -> Result<bool> {
@@ -2131,6 +2137,58 @@ mod tests {
 
         let not_found = mgr.find_execution_by_task("nonexistent").unwrap();
         assert!(not_found.is_none());
+    }
+
+    #[test]
+    fn continuation_waits_for_thread_input_before_publishing_its_prompt() {
+        use crate::tasks::board::{CreateTask, TaskBoard};
+        use crate::tasks::threads::{TaskThreadManager, UpdateTaskThread};
+        let (db, manager) = setup();
+        db.conn()
+            .execute(
+                "INSERT INTO agents(id,name,backend,config) VALUES('atlas','Atlas','native','{}')",
+                [],
+            )
+            .unwrap();
+        let task = TaskBoard::new(db.clone())
+            .create(&CreateTask {
+                title: "Source".into(),
+                agent_id: Some("atlas".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        let instance = manager.create_instance("wf1", None, None).unwrap();
+        let threads = TaskThreadManager::new(db.clone());
+        let branch = threads.create(&task.id, &Default::default()).unwrap();
+        let change = |status: &str| {
+            threads
+                .update(
+                    &task.id,
+                    &branch.id,
+                    &UpdateTaskThread {
+                        status: Some(status.into()),
+                        ..Default::default()
+                    },
+                )
+                .unwrap()
+        };
+        change("waiting_for_input");
+        let step = manager
+            .create_continuation_execution(&instance.id, "main", "check", None, &task.id, "Verify")
+            .unwrap();
+        assert_eq!(step.status, CONTINUATION_WAITING_STATUS);
+        let dispatch = || {
+            manager
+                .dispatch_waiting_continuation(&step.id, &task.id, "Verify")
+                .unwrap()
+        };
+        assert_eq!(dispatch().status, CONTINUATION_WAITING_STATUS);
+        let chat = TaskConversation::new(db.clone());
+        assert!(chat.get_messages(&task.id).unwrap().is_empty());
+        change("idle");
+        assert_eq!(dispatch().status, "running");
+        assert_eq!(dispatch().status, "running");
+        assert_eq!(chat.get_messages(&task.id).unwrap().len(), 1);
     }
 
     #[test]

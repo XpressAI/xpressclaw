@@ -100,6 +100,74 @@ impl TaskConversation {
         Self { db }
     }
 
+    /// Pin publication to the calling Agent's live turn before container I/O.
+    /// Older harnesses omit the thread ID, but only one turn can own the lane.
+    pub fn publication_attempt(
+        &self,
+        task_id: &str,
+        agent_id: &str,
+        thread_id: Option<&str>,
+    ) -> Result<Option<String>> {
+        self.db
+            .with_conn(|conn| Self::publication_attempt_on_conn(conn, task_id, agent_id, thread_id))
+    }
+
+    fn publication_attempt_on_conn(
+        conn: &rusqlite::Connection,
+        task_id: &str,
+        agent_id: &str,
+        thread_id: Option<&str>,
+    ) -> Result<Option<String>> {
+        Ok(conn.query_row(
+            "SELECT a.id FROM work_attempts a
+             JOIN tasks t ON t.id=a.task_id
+             JOIN task_threads th ON th.task_id=t.id AND th.id=COALESCE(a.thread_id,t.default_thread_id,t.id)
+             JOIN agents owner ON owner.id=a.session_id
+             WHERE t.id=?1 AND a.session_id=?2 AND a.status='running'
+               AND (?3 IS NULL OR th.id=?3)
+               AND COALESCE(th.agent_id,t.agent_id)=a.session_id
+               AND owner.project_id IS t.project_id
+               AND th.status NOT IN ('cancelled','completed')
+               AND t.status NOT IN ('cancelled','completed')
+               AND NOT EXISTS(SELECT 1 FROM connect_work WHERE kind='task_turn' AND local_id=t.id)",
+            rusqlite::params![task_id, agent_id, thread_id],
+            |row| row.get(0),
+        ).optional()?)
+    }
+
+    pub fn publish_attempt_files(
+        &self,
+        task_id: &str,
+        agent_id: &str,
+        attempt_id: &str,
+        content: &str,
+        attachments: &[DecodedImageAttachment],
+    ) -> Result<Option<TaskMessage>> {
+        let conn = self.db.conn();
+        let tx =
+            rusqlite::Transaction::new_unchecked(&conn, rusqlite::TransactionBehavior::Immediate)?;
+        if Self::publication_attempt_on_conn(&tx, task_id, agent_id, None)?.as_deref()
+            != Some(attempt_id)
+        {
+            return Ok(None);
+        }
+        let message = Self::insert_message_in_transaction(
+            &tx,
+            task_id,
+            "assistant",
+            content,
+            MessageExtras {
+                thread_id: None,
+                image_attachments: attachments,
+                published_files: &[],
+                attempt_id: Some(attempt_id),
+                visualizations: &[],
+            },
+        )?;
+        tx.commit()?;
+        Ok(Some(message))
+    }
+
     pub fn add_message(&self, task_id: &str, role: &str, content: &str) -> Result<TaskMessage> {
         self.add_message_with_attachments(task_id, role, content, &[])
     }
@@ -490,6 +558,23 @@ impl TaskConversation {
         &self,
         completion: FinalAssistantAttempt<'_>,
     ) -> Result<Option<TaskMessage>> {
+        let waiting = crate::workers::native::needs_user_input(completion.content);
+        self.complete_final_attempt(completion, waiting)
+    }
+
+    /// A command result is data even if its output contains a question.
+    pub(crate) fn complete_final_command_attempt(
+        &self,
+        completion: FinalAssistantAttempt<'_>,
+    ) -> Result<Option<TaskMessage>> {
+        self.complete_final_attempt(completion, false)
+    }
+
+    fn complete_final_attempt(
+        &self,
+        completion: FinalAssistantAttempt<'_>,
+        waiting: bool,
+    ) -> Result<Option<TaskMessage>> {
         let conn = self.db.conn();
         let tx =
             rusqlite::Transaction::new_unchecked(&conn, rusqlite::TransactionBehavior::Immediate)?;
@@ -576,6 +661,20 @@ impl TaskConversation {
             "completed",
             Some(completion.attempt_id),
         )?;
+        // Publish the question and its input requirement in one commit. A
+        // queued successor already owns the thread and must keep its status.
+        if waiting {
+            tx.execute(
+                "UPDATE task_threads SET status='waiting_for_input', updated_at=CURRENT_TIMESTAMP
+                 WHERE id=?1 AND task_id=?2 AND status='idle' AND active_attempt_id IS NULL",
+                rusqlite::params![resolved_thread_id, completion.task_id],
+            )?;
+            super::board::TaskBoard::refresh_execution_status_on_conn(
+                &tx,
+                completion.task_id,
+                super::board::TaskStatus::InProgress,
+            )?;
+        }
         tx.execute(
             "UPDATE logical_sessions
              SET status = CASE
@@ -1161,6 +1260,41 @@ mod tests {
         assert_eq!(messages[0].agent_id.as_deref(), Some("atlas"));
         assert_eq!(messages[1].agent_id.as_deref(), Some("atlas"));
         assert!(messages[2].agent_id.is_none());
+    }
+
+    #[test]
+    fn command_output_cannot_answer_a_sibling_or_ask_a_question() {
+        use crate::tasks::threads::{TaskThreadManager, UpdateTaskThread};
+        let db = Arc::new(Database::open_memory().unwrap());
+        let (task_id, queue_id, attempt_id) = running_attempt(&db);
+        let threads = TaskThreadManager::new(db.clone());
+        let side = threads.create(&task_id, &Default::default()).unwrap();
+        threads
+            .update(
+                &task_id,
+                &side.id,
+                &UpdateTaskThread {
+                    status: Some("waiting_for_input".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        TaskConversation::new(db.clone())
+            .complete_final_command_attempt(FinalAssistantAttempt {
+                task_id: &task_id,
+                queue_id,
+                attempt_id: &attempt_id,
+                completion_summary: "Command succeeded",
+                content: "NEEDS_USER_INPUT: test fixture",
+                visualizations: &[],
+                published_files: &[],
+            })
+            .unwrap()
+            .unwrap();
+        let board = TaskBoard::new(db);
+        assert!(!board.complete_command_if_ready(&task_id).unwrap());
+        assert_eq!(threads.get(&task_id).unwrap().status, "idle");
+        assert_eq!(threads.get(&side.id).unwrap().status, "waiting_for_input");
     }
 
     #[test]

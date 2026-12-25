@@ -228,10 +228,9 @@ impl WorkflowEngine {
                 .as_deref()
                 .ok_or_else(|| Error::Workflow("parallel branch has no task".into()))?;
             let task = TaskBoard::new(self.db.clone()).get(task_id)?;
-            if let Some(status) =
-                self.recoverable_task_status(task_id, task.status.as_str(), Some(&child.status))?
+            if let Some((status, output)) =
+                self.recoverable_task_completion(task_id, task.status.as_str(), child)?
             {
-                let output = self.completed_task_output(task_id);
                 self.on_execution_task_completed(
                     child,
                     task_id,

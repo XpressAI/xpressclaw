@@ -13,13 +13,14 @@ use crate::{
 const OUTCOMES: &str = "
  SELECT reported.* FROM (
  SELECT child.id AS child_id, child.parent_task_id AS parent_id, child.title,
-        child.agent_id, COALESCE(a.id, '') AS attempt_id,
+        COALESCE(a.session_id, child.agent_id) AS agent_id, COALESCE(a.id, '') AS attempt_id,
         json_extract(child.context, '$.parent_thread_id') AS parent_thread_id,
         child.status AS task_status, a.status AS response_status,
         CASE WHEN child.status='completed' THEN CASE WHEN a.status='completed' THEN 'completed' END
              WHEN child.status='cancelled' OR a.status='cancelled' THEN 'cancelled'
              WHEN child.status='blocked' OR a.status IN ('failed','interrupted') THEN 'blocked'
              WHEN child.status='waiting_for_input' OR a.status='waiting_for_input'
+                  OR EXISTS(SELECT 1 FROM task_threads input WHERE input.task_id=child.id AND input.status='waiting_for_input')
              THEN 'waiting_for_input'
              WHEN a.status='completed' OR child.status='completed' THEN 'completed' END AS outcome,
         CASE WHEN a.status IN ('failed','interrupted') THEN substr(a.error_message,1,1500) ELSE substr(a.result,1,1500) END AS error_message
@@ -143,6 +144,9 @@ pub(super) fn reconcile_in_transaction(tx: &Transaction<'_>) -> Result<()> {
          JOIN agents owner ON owner.id = COALESCE(pth.agent_id, parent.agent_id)
           AND owner.project_id = parent.project_id
          WHERE outcome.outcome IS NOT NULL
+           AND NOT EXISTS (SELECT 1 FROM task_threads input
+               WHERE input.id=COALESCE(pth.id,parent.default_thread_id,parent.id)
+                 AND input.task_id=parent.id AND input.status='waiting_for_input')
            AND parent.status NOT IN ('completed','cancelled') AND parent.hidden=0
            AND parent.provenance!='native_plan'
            AND NOT EXISTS (SELECT 1 FROM projects p WHERE p.id=parent.project_id
@@ -934,6 +938,59 @@ mod tests {
     }
 
     #[test]
+    fn retry_on_a_sibling_does_not_adopt_an_automatic_delegation_response() {
+        let (db, board, queue, parent, child) = setup();
+        let sibling = crate::tasks::threads::TaskThreadManager::new(db.clone())
+            .create(&parent.id, &Default::default())
+            .unwrap();
+        let work = queue
+            .enqueue_for_thread(&parent.id, &sibling.id, "parent")
+            .unwrap();
+        fail(&db, &board, &queue, &child);
+        reconcile(&db);
+        assert_eq!(count(&db, "task_delegation_automatic_responses"), 1);
+        queue
+            .ensure_enqueued_for_thread(&parent.id, Some(&sibling.id), "parent")
+            .unwrap();
+        board.update_status(&child.id, "completed", None).unwrap();
+        reconcile(&db);
+        assert_eq!(queue.pending_count("parent").unwrap(), 1);
+        assert_eq!(queue.get(work.id).unwrap().status, "queued");
+    }
+
+    #[test]
+    fn child_notifications_cannot_answer_a_parked_parent_question() {
+        use crate::tasks::threads::{TaskThreadManager, UpdateTaskThread};
+        let (db, board, queue, parent, child) = setup();
+        let threads = TaskThreadManager::new(db.clone());
+        threads
+            .update(
+                &parent.id,
+                &parent.id,
+                &UpdateTaskThread {
+                    status: Some("waiting_for_input".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        fail(&db, &board, &queue, &child);
+        reconcile(&db);
+        assert_eq!(count(&db, "task_delegation_notifications"), 0);
+        assert_eq!(threads.get(&parent.id).unwrap().status, "waiting_for_input");
+        TaskConversation::new(db.clone())
+            .add_user_message_with_attachments_and_enqueue(
+                &parent.id,
+                Some("parent"),
+                "Proceed",
+                &[],
+            )
+            .unwrap();
+        reconcile(&db);
+        assert_eq!(count(&db, "task_delegation_notifications"), 1);
+        assert_eq!(queue.pending_count("parent").unwrap(), 1);
+    }
+
+    #[test]
     fn stale_notification_only_response_retires_after_restart() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("state.db");
@@ -1148,6 +1205,7 @@ mod tests {
         let child = &children[0];
         let child_item = queue.claim("worker").unwrap().unwrap();
         let child_attempt = child_item.attempt_id.clone().unwrap();
+        assert!(board.get(&child.id).unwrap().parent_review_required);
         SessionManager::new(db.clone())
             .transition_attempt(
                 &child_attempt,
@@ -1198,6 +1256,11 @@ mod tests {
         )
         .unwrap();
         assert_eq!(accepted.status, crate::tasks::board::TaskStatus::Completed);
+        let event_thread: String = db.conn().query_row(
+            "SELECT thread_id FROM session_events WHERE task_id=?1 AND event_type='delegation_review'",
+            [&parent.id], |row| row.get(0),
+        ).unwrap();
+        assert_eq!(event_thread, coder_thread.id);
         reconcile(&db);
         assert_eq!(count(&db, "task_delegation_notifications"), 1);
     }
