@@ -40,6 +40,7 @@ use crate::error::{Error, Result};
 use crate::sessions::{NewEvent, SessionManager};
 use crate::tasks::board::{ReportedSubtask, TaskBoard, TaskStatus};
 use crate::tasks::conversation::PromptImageAttachment;
+use crate::workers::antigravity;
 
 const MAX_TRANSCRIPT_UPDATES: usize = 500;
 
@@ -806,7 +807,13 @@ impl AcpEventRecorder {
                     let message_id = chunk.message_id.map(|id| id.to_string());
                     let starts_new_message = {
                         let state = self.state.lock().unwrap();
-                        if !state.capture_prompt_output {
+                        if !state.capture_prompt_output
+                            || (self.runner == "antigravity"
+                                && state
+                                    .prompt_session_id
+                                    .as_deref()
+                                    .is_some_and(|id| id != notification.session_id.0.as_ref()))
+                        {
                             return Ok(());
                         }
                         message_id.is_some()
@@ -1251,7 +1258,7 @@ impl AcpEventRecorder {
         Ok(())
     }
 
-    fn finish(&self) -> Result<(String, String)> {
+    fn finish(&self, stop_reason: &str, interrupted: bool) -> Result<(String, String)> {
         self.flush_thought()?;
         let state = self.state.lock().unwrap();
         let current_message = state.assistant_text.trim();
@@ -1260,6 +1267,32 @@ impl AcpEventRecorder {
         } else {
             current_message.to_string()
         };
+        // A usage update can flush the last message before the prompt response.
+        // Only classify the assembled reply after the harness ends the turn.
+        if self.runner == "antigravity"
+            && !interrupted
+            && stop_reason == "end_turn"
+            && antigravity::is_terminal_error(&summary)
+        {
+            // Conversations resume a single saved ID directly, bypassing task
+            // session selection. Detach only the session that rejected media.
+            if summary == antigravity::INVALID_MEDIA {
+                if let (Some(conversation), Some(native)) =
+                    (&self.conversation_id, state.prompt_session_id.clone())
+                {
+                    drop(state);
+                    self.db.with_conn(|conn| {
+                        conn.execute(
+                            "UPDATE conversation_agent_sessions SET native_session_id = NULL,
+                                 updated_at = CURRENT_TIMESTAMP
+                             WHERE conversation_id = ?1 AND agent_id = ?2 AND native_session_id = ?3",
+                            rusqlite::params![conversation, self.logical_session_id, native],
+                        )
+                    })?;
+                }
+            }
+            return Err(antigravity::failure(&summary));
+        }
         let diagnostic =
             serde_json::to_string_pretty(&state.transcript).unwrap_or_else(|_| "[]".to_string());
         Ok((summary, truncate_bytes(&diagnostic, MAX_DIAGNOSTIC_BYTES)))
@@ -1779,7 +1812,7 @@ async fn serve_process(
                 match result {
                     Ok((session_id, stop_reason, interrupted)) => {
                         authentication.lock().unwrap().status = AcpAuthenticationStatus::Authenticated;
-                        let result = recorder.finish().map(|(summary, transcript)| {
+                        let result = recorder.finish(&stop_reason, interrupted).map(|(summary, transcript)| {
                             let summary = if summary.is_empty() {
                                 format!("ACP turn finished ({stop_reason})")
                             } else {
@@ -2103,7 +2136,7 @@ async fn run_connected_turn(
     turn_controls: &Arc<AcpTurnControlBroker>,
     session_start: AcpSessionStart,
     cwd: std::path::PathBuf,
-    prompt: String,
+    mut prompt: String,
     options: AcpTurnOptions,
     shutdown: &mut watch::Receiver<bool>,
     retry_capacity: Option<&RetryCapacity>,
@@ -2613,6 +2646,9 @@ async fn run_connected_turn(
 
     recorder.reset_prompt_output();
     let mut prompt_blocks = Vec::with_capacity(1 + image_attachments.len());
+    if recorder.runner == "antigravity" {
+        antigravity::prepare_prompt(&mut prompt);
+    }
     if !prompt.trim().is_empty() {
         prompt_blocks.push(ContentBlock::Text(TextContent::new(prompt)));
     }
@@ -3001,6 +3037,7 @@ mod tests {
     use tokio_stream::wrappers::ReceiverStream;
 
     use crate::docker::manager::ContainerInfo;
+    use crate::workers::antigravity::INVALID_MEDIA as MEDIA_WARNING;
 
     #[test]
     fn claude_permission_progress_does_not_mask_runner_failures() {
@@ -3197,6 +3234,88 @@ mod tests {
         }
     }
 
+    #[test]
+    fn antigravity_checks_only_the_active_sessions_final_uninterrupted_reply() {
+        let (mut recorder, _) = test_recorder(Arc::new(Database::open_memory().unwrap()));
+        recorder.runner = "antigravity".into();
+        recorder.persist_native_session("active").unwrap();
+        let chunk = |session: &str, id: &str, text: &str| {
+            recorder
+                .record_notification(SessionNotification::new(
+                    session.to_string(),
+                    SessionUpdate::AgentMessageChunk(
+                        ContentChunk::new(ContentBlock::Text(TextContent::new(text.to_string())))
+                            .message_id(id),
+                    ),
+                ))
+                .unwrap();
+        };
+        recorder
+            .record_notification(SessionNotification::new(
+                "active",
+                SessionUpdate::ToolCall(
+                    ToolCall::new("read", "Read document").status(ToolCallStatus::Completed),
+                ),
+            ))
+            .unwrap();
+        let (first, last) = MEDIA_WARNING.split_at(12);
+        chunk("active", "step-16", first);
+        chunk("active", "step-16", last);
+        assert!(recorder.finish("end_turn", false).is_err());
+        assert!(recorder.finish("end_turn", true).is_ok());
+        assert!(recorder.finish("cancelled", false).is_ok());
+        chunk("active", "step-17", "Recovered");
+        chunk("other", "step-18", MEDIA_WARNING);
+        assert_eq!(recorder.finish("end_turn", false).unwrap().0, "Recovered");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn antigravity_error_followed_by_usage_and_end_turn_fails_in_both_lanes() {
+        for conversation in [false, true] {
+            let warning = SessionUpdate::AgentMessageChunk(
+                ContentChunk::new(ContentBlock::Text(TextContent::new(format!(
+                    "\n{MEDIA_WARNING}\n"
+                ))))
+                .message_id("step-16"),
+            );
+            let (result, prompts) = oauth_retry_scenario_in_lane(
+                "antigravity",
+                "",
+                0,
+                Some(warning),
+                RetryTestAction::None,
+                conversation,
+            )
+            .await;
+            assert_eq!(prompts.len(), 1);
+            let error = result.unwrap_err().to_string();
+            assert!(error.contains(MEDIA_WARNING), "{error}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn antigravity_warnings_in_normal_replies_and_other_harnesses_are_preserved() {
+        for (runner, text) in [
+            ("codex", MEDIA_WARNING.to_string()),
+            (
+                "antigravity",
+                format!("The previous error was {MEDIA_WARNING}"),
+            ),
+            (
+                "antigravity",
+                format!("{MEDIA_WARNING}\nI extracted the text instead."),
+            ),
+            ("antigravity", "⚠ Use the existing output directory.".into()),
+        ] {
+            let reply = SessionUpdate::AgentMessageChunk(ContentChunk::new(ContentBlock::Text(
+                TextContent::new(text.clone()),
+            )));
+            let (result, _) =
+                oauth_retry_scenario(runner, "", 0, Some(reply), RetryTestAction::None).await;
+            assert_eq!(result.unwrap().summary, text);
+        }
+    }
+
     #[tokio::test(start_paused = true)]
     async fn temporary_model_capacity_errors_retry_across_harnesses() {
         for runner in ["codex", "claude", "opencode"] {
@@ -3256,7 +3375,7 @@ mod tests {
         recorder.flush_prompt_output().unwrap();
         recorder.resolve_prompt_output(false).unwrap();
         assert_eq!(
-            recorder.finish().unwrap().0,
+            recorder.finish("end_turn", false).unwrap().0,
             notice,
             "successful quotes and unrelated errors preserve the text"
         );
@@ -3648,7 +3767,7 @@ mod tests {
                 "explanation"
             );
             assert_eq!(
-                recorder.finish().unwrap().0,
+                recorder.finish("end_turn", false).unwrap().0,
                 messages.last().unwrap().summary
             );
             assert!(recorder.has_prompt_activity());
@@ -3787,6 +3906,14 @@ mod tests {
                 .enqueue_for_message(&conversation.id, message.id, "user", "local", "Do the work")
                 .unwrap();
             let turn = queue.claim_next().unwrap().unwrap();
+            db.with_conn(|conn| {
+                conn.execute(
+                    "UPDATE conversation_agent_sessions SET native_session_id = 'oauth-session'
+                     WHERE agent_id = 'session-1' AND conversation_id = ?1",
+                    [&conversation.id],
+                )
+            })
+            .unwrap();
             recorder = AcpEventRecorder::for_conversation(
                 db.clone(),
                 conversation.id,
@@ -3957,9 +4084,17 @@ mod tests {
         process.shutdown();
         delayed_action.await.unwrap();
         if let Some(conversation_id) = conversation_id {
-            let turns = crate::conversations::runtime::ConversationTurnQueue::new(db.clone())
-                .list_for_conversation(&conversation_id, 100)
-                .unwrap();
+            let queue = crate::conversations::runtime::ConversationTurnQueue::new(db.clone());
+            let session = queue.session(&conversation_id, "session-1").unwrap();
+            let rejected = runner == "antigravity"
+                && result
+                    .as_ref()
+                    .is_err_and(|e| e.to_string().contains(MEDIA_WARNING));
+            assert_eq!(
+                session.native_session_id.as_deref(),
+                (!rejected).then_some("oauth-session")
+            );
+            let turns = queue.list_for_conversation(&conversation_id, 100).unwrap();
             assert_eq!(turns.len(), 1);
             assert_eq!(turns[0].status, "running");
             assert!(turns[0].error_message.is_none());
@@ -6432,7 +6567,10 @@ mod tests {
             ))
             .unwrap();
 
-        assert_eq!(recorder.finish().unwrap().0, "Implemented the change.");
+        assert_eq!(
+            recorder.finish("end_turn", false).unwrap().0,
+            "Implemented the change."
+        );
     }
 
     #[test]
@@ -6470,7 +6608,10 @@ mod tests {
             ))
             .unwrap();
 
-        assert_eq!(recorder.finish().unwrap().0, "The project is ready.");
+        assert_eq!(
+            recorder.finish("end_turn", false).unwrap().0,
+            "The project is ready."
+        );
         let events = SessionManager::new(db)
             .list_events("session-1", None, 50)
             .unwrap();
@@ -6506,7 +6647,7 @@ mod tests {
                 .unwrap();
         }
 
-        assert_eq!(recorder.finish().unwrap().0, "Finished.");
+        assert_eq!(recorder.finish("end_turn", false).unwrap().0, "Finished.");
         let events = SessionManager::new(db)
             .list_events("session-1", None, 50)
             .unwrap();

@@ -65,11 +65,11 @@ use crate::workers::acp::{
     AcpElicitationBroker, AcpEventRecorder, AcpProcess, AcpSessionStart, AcpTurnControlBroker,
     AcpTurnOptions, AcpTurnResult, AcpTurnRuntime, DispatchPermit, RetryCapacity,
 };
-use crate::workers::github;
 use crate::workers::presentations::{
     configure_codex_presentations, PRESENTATION_CAPABILITY, PRESENTATION_CAPABILITY_LABEL,
     PRESENTATION_RUNTIME_VERSION, PRESENTATION_RUNTIME_VERSION_LABEL,
 };
+use crate::workers::{antigravity, github};
 
 const BUILT_IN_RUNNER_PROTOCOL: &str = "acp-xpressclaw-v2";
 const PI_MCP_BRIDGE_LABEL: &str = "pi-config-v1";
@@ -2925,6 +2925,18 @@ fn build_prompt(db: &Arc<Database>, item: &QueueItem, attempt_id: &str) -> Resul
 /// dependency or the project's active branch. Agents without `session/fork`
 /// support fall back to resuming the selected source inside `run_turn`.
 fn session_start(db: &Arc<Database>, item: &QueueItem, runner: &str) -> Result<AcpSessionStart> {
+    let start = preferred_session_start(db, item, runner)?;
+    if runner == "antigravity" {
+        return antigravity::task_session(db, &item.agent_id, start);
+    }
+    Ok(start)
+}
+
+fn preferred_session_start(
+    db: &Arc<Database>,
+    item: &QueueItem,
+    runner: &str,
+) -> Result<AcpSessionStart> {
     let board = TaskBoard::new(db.clone());
     let task = board.get(&item.task_id)?;
     let thread_id = item
@@ -9814,6 +9826,83 @@ flows:
         assert_eq!(
             session_start(&db, &item, "codex").unwrap(),
             AcpSessionStart::Fork("local-session".into())
+        );
+    }
+
+    #[test]
+    fn antigravity_media_failure_blocks_work_and_avoids_inheriting_the_rejected_session() {
+        let db = Arc::new(Database::open_memory().unwrap());
+        add_test_agent(&db, "atlas");
+        let board = TaskBoard::new(db.clone());
+        let queue = TaskQueue::new(db.clone());
+        let sessions = SessionManager::new(db.clone());
+        let task = board
+            .create(&crate::tasks::board::CreateTask {
+                title: "Read a document".into(),
+                agent_id: Some("atlas".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        let first = queue.enqueue(&task.id, "atlas").unwrap();
+        let first_id = first.attempt_id.as_deref().unwrap();
+        db.with_conn(|conn| {
+            conn.execute(
+                "UPDATE work_attempts SET runner='antigravity', native_session_id='shared',
+                 status='completed', result='Ready' WHERE id=?1",
+                [first_id],
+            )
+        })
+        .unwrap();
+        queue.complete(first.id, "Ready").unwrap();
+        let item = queue.enqueue(&task.id, "atlas").unwrap();
+        assert_eq!(
+            session_start(&db, &item, "antigravity").unwrap(),
+            AcpSessionStart::Resume("shared".into())
+        );
+        assert_eq!(queue.claim("atlas").unwrap().unwrap().id, item.id);
+        let attempt_id = item.attempt_id.as_deref().unwrap();
+        db.with_conn(|conn| {
+            conn.execute(
+                "UPDATE work_attempts SET runner='antigravity', native_session_id='shared'
+                 WHERE id=?1",
+                [attempt_id],
+            )
+        })
+        .unwrap();
+        let error = antigravity::failure(antigravity::INVALID_MEDIA).to_string();
+        fail_item(&db, &item, &error, &Arc::new(ConversationEventBus::new())).unwrap();
+        assert_eq!(queue.get(item.id).unwrap().status, "failed");
+        let attempt = sessions.get_attempt(attempt_id).unwrap();
+        assert_eq!(attempt.status, "failed");
+        assert_eq!(attempt.error_message.as_deref(), Some(error.as_str()));
+        assert_eq!(board.get(&task.id).unwrap().status, TaskStatus::Blocked);
+        let retry = queue.ensure_enqueued(&task.id, "atlas").unwrap().unwrap();
+        assert_eq!(
+            session_start(&db, &retry, "antigravity").unwrap(),
+            AcpSessionStart::New
+        );
+        assert_eq!(
+            antigravity::task_session(&db, "atlas", AcpSessionStart::Fork("shared".into()))
+                .unwrap(),
+            AcpSessionStart::New
+        );
+        assert_eq!(
+            antigravity::task_session(&db, "atlas", AcpSessionStart::Fork("other".into())).unwrap(),
+            AcpSessionStart::Fork("other".into())
+        );
+
+        // Older builds persisted this exact warning as a successful result.
+        db.with_conn(|conn| {
+            conn.execute(
+                "UPDATE work_attempts SET status='completed', error_message=NULL, result=?1
+                 WHERE id=?2",
+                rusqlite::params![antigravity::INVALID_MEDIA, attempt_id],
+            )
+        })
+        .unwrap();
+        assert_eq!(
+            session_start(&db, &retry, "antigravity").unwrap(),
+            AcpSessionStart::New
         );
     }
 
