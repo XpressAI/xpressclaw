@@ -1474,6 +1474,105 @@ impl SessionManager {
         Ok((!attempt_is_terminal).then_some(attempt))
     }
 
+    /// Cancel a single active attempt owned by a `workflow_step` Thread inside
+    /// an attached root task, without cancelling the parent task or sibling
+    /// threads. Returns the pre-cancel attempt when it was non-terminal so the
+    /// server boundary can stop any live container before releasing its lease.
+    pub(crate) fn cancel_workflow_thread_attempt_in_transaction(
+        &self,
+        transaction: &rusqlite::Transaction<'_>,
+        attempt_id: &str,
+        thread_id: &str,
+        restore_task_status: &str,
+        summary: &str,
+    ) -> Result<Option<WorkAttempt>> {
+        let Some(attempt) = transaction
+            .query_row(
+                "SELECT id, session_id, task_id, queue_id, kind, runner, status, prompt,
+                        native_session_id, container_id, result, error_message,
+                        created_at, started_at, completed_at, context_used, context_size,
+                        trigger_message_id, response_queued_at, response_started_at, error_dismissed_at
+                 FROM work_attempts
+                 WHERE id = ?1 AND COALESCE(thread_id, task_id) = ?2",
+                rusqlite::params![attempt_id, thread_id],
+                row_to_attempt,
+            )
+            .optional()?
+        else {
+            return Ok(None);
+        };
+        let attempt_is_terminal = matches!(
+            attempt.status.as_str(),
+            "completed" | "failed" | "cancelled" | "interrupted"
+        );
+        let task_id = attempt.task_id.as_deref().ok_or_else(|| {
+            Error::Task(format!("workflow thread attempt {attempt_id} has no task"))
+        })?;
+
+        if !attempt_is_terminal {
+            transaction.execute(
+                "UPDATE work_attempts
+                 SET status = 'cancelled', completed_at = CURRENT_TIMESTAMP,
+                     error_message = NULL
+                 WHERE id = ?1",
+                [attempt_id],
+            )?;
+            if let Some(queue_id) = attempt.queue_id {
+                // Retain running queue rows as the container cleanup lease until
+                // the server stops the live runner; retire queued rows immediately.
+                transaction.execute(
+                    "UPDATE task_queue
+                     SET status = 'failed', completed_at = CURRENT_TIMESTAMP,
+                         harness_response = 'workflow cancelled by user'
+                     WHERE id = ?1 AND status = 'queued'",
+                    [queue_id],
+                )?;
+            }
+        }
+
+        let replacement_attempt_id = transaction
+            .query_row(
+                "SELECT id FROM work_attempts
+                 WHERE task_id = ?1
+                   AND status IN ('queued', 'preparing', 'running',
+                                  'waiting_for_input', 'review')
+                 ORDER BY rowid DESC LIMIT 1",
+                [task_id],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()?;
+        let current_task_status: String =
+            transaction.query_row("SELECT status FROM tasks WHERE id = ?1", [task_id], |row| {
+                row.get(0)
+            })?;
+        let next_task_status = if matches!(current_task_status.as_str(), "completed" | "cancelled")
+            || replacement_attempt_id.is_some()
+        {
+            current_task_status
+        } else {
+            restore_task_status.to_string()
+        };
+        transaction.execute(
+            "UPDATE tasks
+             SET status = ?1, active_attempt_id = ?2,
+                 completed_at = CASE
+                     WHEN ?1 = 'completed' THEN COALESCE(completed_at, CURRENT_TIMESTAMP)
+                     ELSE NULL END,
+                 updated_at = CURRENT_TIMESTAMP
+             WHERE id = ?3",
+            rusqlite::params![next_task_status, replacement_attempt_id, task_id],
+        )?;
+
+        let session_status = self.derive_status_with_conn(transaction, &attempt.session_id)?;
+        transaction.execute(
+            "UPDATE logical_sessions
+             SET status = ?1, latest_summary = ?2, updated_at = CURRENT_TIMESTAMP
+             WHERE id = ?3",
+            rusqlite::params![session_status, summary, &attempt.session_id],
+        )?;
+        Ok((!attempt_is_terminal).then_some(attempt))
+    }
+
     /// Remove a fixed prompt that belongs to a workflow continuation only
     /// when no response ever began consuming it. This is shared by
     /// workflow-only and whole-task cancellation so either path closes the

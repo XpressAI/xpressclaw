@@ -313,7 +313,37 @@ impl TaskQueue {
             )
             .optional()?
             .flatten();
-        if let (Some(tp), Some(ap)) = (task_project_id.as_deref(), agent_project.as_deref()) {
+        let thread_meta: Option<(String, String, Option<String>, Option<String>)> = transaction
+            .query_row(
+                "SELECT kind, status, agent_id, context FROM task_threads
+                 WHERE id = ?1 AND task_id = ?2",
+                rusqlite::params![thread_id, task_id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+            .optional()?;
+        let is_workflow_step_thread = thread_meta.as_ref().is_some_and(|(kind, _, _, _)| {
+            kind == crate::tasks::threads::THREAD_KIND_WORKFLOW_STEP
+        });
+        if is_workflow_step_thread {
+            let workflow_project_id: Option<String> = thread_meta
+                .as_ref()
+                .and_then(|(_, _, _, raw)| raw.as_deref())
+                .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok())
+                .and_then(|v| {
+                    v.get("project_id")
+                        .and_then(serde_json::Value::as_str)
+                        .map(str::to_string)
+                });
+            if let (Some(wp), Some(ap)) = (workflow_project_id.as_deref(), agent_project.as_deref())
+            {
+                if wp != ap {
+                    return Err(Error::Task(format!(
+                        "Agent '{agent_id}' belongs to a different Project than workflow thread '{thread_id}'"
+                    )));
+                }
+            }
+        } else if let (Some(tp), Some(ap)) = (task_project_id.as_deref(), agent_project.as_deref())
+        {
             if tp != ap {
                 return Err(Error::Task(format!(
                     "Agent '{agent_id}' belongs to a different Project than task '{task_id}'"
@@ -322,14 +352,7 @@ impl TaskQueue {
         }
         let is_default_thread = default_thread_id.as_deref().unwrap_or(task_id) == thread_id;
         if !is_default_thread {
-            if let Some((thread_status, thread_agent)) = transaction
-                .query_row(
-                    "SELECT status, agent_id FROM task_threads WHERE id = ?1 AND task_id = ?2",
-                    rusqlite::params![thread_id, task_id],
-                    |row| Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?)),
-                )
-                .optional()?
-            {
+            if let Some((_, thread_status, thread_agent, _)) = thread_meta {
                 if thread_status == "cancelled" {
                     return Err(Error::Task(format!(
                         "thread '{thread_id}' is cancelled and cannot enqueue work"
@@ -790,9 +813,9 @@ impl TaskQueue {
     }
 
     /// A user response to a question asked by a same-task workflow
-    /// continuation remains part of that continuation. Move the durable
-    /// ownership marker from the completed question turn to the newly queued
-    /// answer turn before reopening the task.
+    /// continuation or stage thread remains part of that execution. Move the
+    /// durable ownership marker from the completed question turn to the newly
+    /// queued answer turn on the same thread before reopening the task.
     fn adopt_waiting_workflow_continuation_in_transaction(
         transaction: &rusqlite::Transaction<'_>,
         task_id: &str,
@@ -815,7 +838,7 @@ impl TaskQueue {
                    AND COALESCE(execution.thread_id, task.default_thread_id, task.id) = ?2
                    AND execution.status = 'running'
                    AND instance.status = 'running'
-                   AND (?3 OR thread.status = 'waiting_for_input' OR task.status = 'waiting_for_input')
+                   AND (?3 OR thread.status = 'waiting_for_input' OR execution.thread_id IS NOT NULL OR task.status = 'waiting_for_input')
                    AND attempt.status = 'completed'
                  ORDER BY execution.started_at ASC, execution.rowid ASC
                  LIMIT 1",

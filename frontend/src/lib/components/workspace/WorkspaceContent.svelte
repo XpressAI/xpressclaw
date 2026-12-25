@@ -32,7 +32,15 @@
 	import { onMount, untrack } from 'svelte';
 	import { projectSection, type WorkspaceTab } from '$lib/workspace';
 
-	let { tab, compact = false }: { tab: WorkspaceTab; compact?: boolean } = $props();
+	let {
+		tab,
+		compact = false,
+		onRouteChange,
+	}: {
+		tab: WorkspaceTab;
+		compact?: boolean;
+		onRouteChange?: (nextRoute: string) => void;
+	} = $props();
 	let group = $derived(viewGroup(tab.kind));
 	const initialGroup = untrack(() => group);
 	let initialLoad: Promise<AnyLazyComponent> | null = views.has(initialGroup)
@@ -103,7 +111,7 @@
 	{:else if tab.kind === 'tasks'}
 		<ActiveView route={tab.path} />
 	{:else if tab.kind === 'task' && tab.resourceId}
-		<ActiveView taskId={tab.resourceId} {compact} />
+		<ActiveView taskId={tab.resourceId} route={tab.path} {compact} {onRouteChange} />
 	{:else if tab.kind === 'workflow' && tab.resourceId}
 		<ActiveView workflowId={tab.resourceId} />
 	{:else if group === 'settings'}

@@ -821,13 +821,17 @@ flows:
                     "project_context":"Use the project convention from note 42"
                 }),
             );
-            let rubric_task = TaskBoard::new(db.clone())
-                .get(execution("rubric").task_id.as_deref().unwrap())
+            let rubric_exec = execution("rubric");
+            let rubric_msgs = TaskConversation::new(db.clone())
+                .get_messages_after_for_thread(
+                    rubric_exec.task_id.as_deref().unwrap(),
+                    rubric_exec.thread_id.as_deref(),
+                    Some(0),
+                )
                 .unwrap();
-            assert!(rubric_task
-                .description
-                .unwrap()
-                .contains("Correctness, then maintenance"));
+            assert!(rubric_msgs
+                .iter()
+                .any(|m| m.content.contains("Correctness, then maintenance")));
             complete(
                 "rubric",
                 json!({
@@ -896,10 +900,17 @@ flows:
             } else {
                 assert!(!all_steps().iter().any(|step| step.step_id == "remember"));
             }
-            let delivery = TaskBoard::new(db.clone())
-                .get(execution("deliver").task_id.as_deref().unwrap())
-                .unwrap();
-            let prompt = delivery.description.unwrap();
+            let deliver_exec = execution("deliver");
+            let prompt = TaskConversation::new(db.clone())
+                .get_messages_after_for_thread(
+                    deliver_exec.task_id.as_deref().unwrap(),
+                    deliver_exec.thread_id.as_deref(),
+                    Some(0),
+                )
+                .unwrap()
+                .first()
+                .map(|m| m.content.clone())
+                .unwrap_or_default();
             assert!(!prompt.contains("@remember.note_id"));
             assert!(prompt.contains("Applied the chosen implementation"));
             assert_eq!(prompt.contains("verified-decision"), remember);
@@ -1050,11 +1061,16 @@ flows:
                 continue;
             }
             let adopted = execution("adopt");
-            let prompt = TaskBoard::new(db.clone())
-                .get(adopted.task_id.as_deref().unwrap())
+            let prompt = TaskConversation::new(db.clone())
+                .get_messages_after_for_thread(
+                    adopted.task_id.as_deref().unwrap(),
+                    adopted.thread_id.as_deref(),
+                    Some(0),
+                )
                 .unwrap()
-                .description
-                .unwrap();
+                .first()
+                .map(|m| m.content.clone())
+                .unwrap_or_default();
             if expected_flow == "adopt_refined" {
                 assert!(prompt.contains("Improved patch"));
             } else {

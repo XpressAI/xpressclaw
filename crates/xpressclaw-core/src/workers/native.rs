@@ -2482,7 +2482,12 @@ pub(super) fn finalize_successful_task_attempt(
     {
         board.refresh_execution_status(task_id, TaskStatus::InProgress)?;
         Ok(Vec::new())
-    } else if multi_thread_task {
+    } else if board.has_active_thread_workflow(task_id)? {
+        // Tasks with an active/waiting thread-mode workflow remain open until
+        // the workflow finishes or the user explicitly completes them (ADR-050).
+        board.refresh_execution_status(task_id, TaskStatus::InProgress)?;
+        Ok(Vec::new())
+    } else if multi_thread_task && !board.is_completed_workflow_root(task_id)? {
         // Multi-thread tasks normally remain open until the user or an attached
         // workflow completes the overall work item (ADR-050). However, if the
         // task had monitored pull requests and every one is now approved/merged
@@ -2500,10 +2505,14 @@ pub(super) fn finalize_successful_task_attempt(
             Ok(Vec::new())
         }
     } else if board.subtasks_complete(task_id)? {
-        board.complete_and_roll_up_with(task_id, Some(agent_id), |completed| {
-            advance_workflow(db, &completed.id, "completed", output);
-            Ok(())
-        })
+        board.complete_and_roll_up_with(
+            task_id,
+            (!multi_thread_task).then_some(agent_id),
+            |completed| {
+                advance_workflow(db, &completed.id, "completed", output);
+                Ok(())
+            },
+        )
     } else {
         board.refresh_execution_status(task_id, TaskStatus::InProgress)?;
         Ok(Vec::new())

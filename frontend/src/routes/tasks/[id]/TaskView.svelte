@@ -4,16 +4,17 @@
 	import DictationButton from '$lib/components/DictationButton.svelte';
 	import ReadAloud from '$lib/components/ReadAloud.svelte';
 	import { onMount, onDestroy } from 'svelte';
-	import { Check, GitFork, PanelRightClose, PanelRightOpen, Play, Settings, Square, X } from '@lucide/svelte';
+	import yaml from 'js-yaml';
+	import { Check, GitFork, Layers, PanelRightClose, PanelRightOpen, Play, Plus, Settings, Square, Trash2, X } from '@lucide/svelte';
 	import ContextMenu from '$lib/components/ContextMenu.svelte';
 	import TaskPlanningActions from '$lib/components/planning/TaskActions.svelte';
 	import { dateLabel, planningViewport } from '$lib/taskPlanning';
 	import { MIN_DETAILS_WIDTH } from '$lib/workspaceLayout';
 	import { goto } from '$app/navigation';
-	import { tasks, agents, sessions, workspaces, ApiError } from '$lib/api';
+	import { tasks, agents, sessions, workspaces, workflows as workflowsApi, ApiError } from '$lib/api';
 	import { isTransientRefreshError, subscribeLiveUpdates, subscribeLiveUpdatesVisibility, usePaneActive, useReportPaneRetainState, type UiDomain } from '$lib/liveUpdates';
 	import { selectChoices, isModelOption, isReasoningOption, isAdditionalModelOption, reconcileConfig, duplicatesReasoningMode } from '$lib/acpConfig';
-	import type { TaskControlSnapshot, AcpCommand, AcpConfigOption, AcpModeState, DelegatedWork, QueueWait, Task, TaskMessage, Agent, WorkAttempt, SessionEvent, ImageAttachmentUpload, GitChange, TaskDirectory, TaskDirectoryFile, WorkspaceGitStatus, MessageVisualization } from '$lib/api';
+	import type { TaskControlSnapshot, AcpCommand, AcpConfigOption, AcpModeState, DelegatedWork, QueueWait, Task, TaskThread, TaskMessage, Agent, WorkAttempt, SessionEvent, ImageAttachmentUpload, GitChange, TaskDirectory, TaskDirectoryFile, WorkspaceGitStatus, MessageVisualization, Workflow } from '$lib/api';
 	import { timeAgo, openExternal } from '$lib/utils';
 	import { serverTimestampMs } from '$lib/serverTime';
 	import { renderContent } from '$lib/formatMessage';
@@ -32,7 +33,17 @@
 	import { containerFileUrl, WORKSPACE_OPEN_SPLIT_EVENT, type WorkspaceOpenSplitDetail } from '$lib/workspace';
 
 	let dictationError = $state('');
-	let { taskId, compact = false }: { taskId: string; compact?: boolean } = $props();
+	let {
+		taskId,
+		compact = false,
+		route,
+		onRouteChange,
+	}: {
+		taskId: string;
+		compact?: boolean;
+		route?: string;
+		onRouteChange?: (nextRoute: string) => void;
+	} = $props();
 	let planningTask = $state<Task | null>(null);
 	let planningError = $state('');
 	let planningLoading = $state(false);
@@ -45,12 +56,39 @@
 	let forkDialog = $state<HTMLDialogElement>();
 	let forkPromptEl = $state<HTMLTextAreaElement>();
 	let forkDialogOpen = $state(false);
+	let forkDestination = $state<'thread' | 'task'>('thread');
 	let forkTitle = $state('');
 	let forkPrompt = $state('');
 	let forkSaving = $state(false);
 	let forkError = $state('');
+	let threads = $state<TaskThread[]>([]);
+	let activeThreadId = $state<string | null>(null);
+	let threadSwitchVersion = 0;
+	let switchingThread = $state(false);
+	let newThreadDialog = $state<HTMLDialogElement>();
+	let newThreadPromptEl = $state<HTMLTextAreaElement>();
+	let newThreadDialogOpen = $state(false);
+	let newThreadTitle = $state('');
+	let newThreadAgentId = $state('');
+	let newThreadHandoff = $state(false);
+	let newThreadPrompt = $state('');
+	let newThreadSaving = $state(false);
+	let newThreadError = $state('');
+	let pipelineDialog = $state<HTMLDialogElement>();
+	let pipelineDialogOpen = $state(false);
+	let pipelineMode = $state<'stages' | 'workflow'>('stages');
+	let pipelineName = $state('');
+	let pipelineStages = $state<Array<{ label: string; agent_id: string; prompt: string }>>([]);
+	let pipelineSaveWorkflow = $state(false);
+	let pipelineHandoff = $state(true);
+	let pipelineWorkflowId = $state('');
+	let availableWorkflows = $state<Workflow[]>([]);
+	let workflowsLoading = $state(false);
+	let pipelineSaving = $state(false);
+	let pipelineError = $state('');
 	let statusUpdating = $state(false);
 	let actionError = $state('');
+	let forceCompleteOffer = $state<string | null>(null);
 	let signInAgentId = $state<string | null>(null);
 	let authenticatedAttemptId = $state<string | null>(null);
 	async function openPlanning() {
@@ -79,7 +117,11 @@
 			throw error;
 		}
 	}
-	const messageDraftScope = () => `task.${taskId}`;
+	const messageDraftScope = () => {
+		const tid = scopedThreadId();
+		return tid ? `task.${taskId}.thread.${tid}` : `task.${taskId}`;
+	};
+	let loadedDraftScope = $state<string | null>(null);
 
 	interface ElicitationOption {
 		const?: unknown;
@@ -275,7 +317,7 @@
 	let hasEarlierActivity = $state(false);
 	let loadingEarlierActivity = $state(false);
 	let userLoadedEarlierActivity = false;
-	let initialLoad = true;
+	let initialLoad = $state(true);
 	let followLatest = $state(true);
 	let showJumpToLatest = $state(false);
 	let lastTranscriptScrollTop = 0;
@@ -287,7 +329,10 @@
 	let disposed = false;
 
 	$effect(() => {
-		if (messageDraftReady) saveComposerDraft(messageDraftScope(), messageInput);
+		const scope = messageDraftScope();
+		if (messageDraftReady && loadedDraftScope === scope) {
+			saveComposerDraft(scope, messageInput);
+		}
 	});
 
 	$effect(() => {
@@ -394,7 +439,8 @@
 			)
 		);
 
-		if (task && taskPrompt && !hasEarlierMessages && !promptAlreadyPersisted) {
+		const isDefaultThread = !activeThreadId || !task || activeThreadId === (task.default_thread_id ?? task.id);
+		if (task && isDefaultThread && taskPrompt && !hasEarlierMessages && !promptAlreadyPersisted) {
 			items.push({
 				kind: 'message',
 				key: `task-prompt:${task.id}`,
@@ -476,12 +522,48 @@
 		|| latestErrorAttempt.error_message?.startsWith('backend error: ACP turn failed: Authentication required')
 	)));
 	$effect(() => subscribeTaskErrorDismissal(taskId, (attemptIds) => dismissedAttemptIds = attemptIds));
+	let defaultThreadId = $derived(task?.default_thread_id ?? task?.id ?? null);
+	let activeThread = $derived(
+		threads.find((thread) => thread.id === activeThreadId)
+		?? threads.find((thread) => thread.id === defaultThreadId)
+		?? threads[0]
+		?? null
+	);
+	let activeAgentId = $derived(activeThread?.agent_id ?? task?.agent_id ?? null);
+	function scopedThreadId(): string | undefined {
+		const selected = activeThreadId ?? activeThread?.id ?? null;
+		const fallbackDefault = defaultThreadId ?? taskId;
+		if (!selected || selected === fallbackDefault) return undefined;
+		return selected;
+	}
+	function activityThreadId(): string {
+		return activeThreadId ?? activeThread?.id ?? defaultThreadId ?? taskId;
+	}
+	let activeThreadForkSource = $derived.by(() => {
+		const sourceId = activeThread?.fork_source_thread_id?.trim() ?? '';
+		if (!sourceId) return null;
+		const source = threads.find((thread) => thread.id === sourceId);
+		return { id: sourceId, title: source?.title ?? sourceId };
+	});
+	let activeThreadHandoffSource = $derived.by(() => {
+		const ctx = activeThread?.context;
+		if (!ctx || typeof ctx !== 'object') return null;
+		const record = ctx as Record<string, unknown>;
+		const sourceId = typeof record.handoff_from_thread_id === 'string' ? record.handoff_from_thread_id.trim() : '';
+		if (!sourceId) return null;
+		const titleFromCtx = typeof record.handoff_from_thread_title === 'string' ? record.handoff_from_thread_title.trim() : '';
+		const source = threads.find((thread) => thread.id === sourceId);
+		return { id: sourceId, title: source?.title ?? (titleFromCtx || sourceId) };
+	});
+	let activeThreadHasAssistantReply = $derived(
+		messages.some((message) => message.role === 'assistant' && message.content.trim().length > 0)
+	);
 	let platformManaged = $derived(task?.provenance === 'xpress_ai_connect');
 	const FORKABLE_ATTEMPT_STATUSES = new Set(['completed', 'interrupted', 'running', 'waiting_for_input', 'review']);
 	let canForkSession = $derived(Boolean(
-		task && !platformManaged && task.agent_id
+		task && !platformManaged && activeAgentId
 		&& attempts.some((attempt) =>
-			attempt.session_id === task?.agent_id
+			attempt.session_id === activeAgentId
 			&& Boolean(attempt.native_session_id?.trim())
 			&& FORKABLE_ATTEMPT_STATUSES.has(attempt.status)
 		)
@@ -510,7 +592,7 @@
 		return agent?.title || agent?.name || item.agent_id || 'an assigned Agent';
 	}
 	let messagePlaceholder = $derived(
-		!task?.agent_id
+		!activeAgentId
 			? 'Assign an agent to chat about this task'
 			: composerBlockedByElicitation
 				? pendingElicitation?.kind === 'tool_install'
@@ -518,11 +600,13 @@
 					: 'Answer the agent’s question above...'
 			: pendingElicitation?.kind === 'unsupported'
 				? 'Reply to continue with different guidance...'
-			: task.status === 'waiting_for_input'
+			: (activeThread?.status ?? task?.status) === 'waiting_for_input'
 				? 'Reply to the worker...'
-				: ['completed', 'blocked', 'cancelled'].includes(task.status)
+				: ['completed', 'blocked', 'cancelled'].includes(activeThread?.status ?? task?.status ?? '')
 					? 'Ask a follow-up or request a correction...'
-					: 'Send additional context...'
+					: activeThread && activeThread.id !== defaultThreadId
+						? `Message ${activeThread.title} (${sessionLabel(activeAgentId)})...`
+						: 'Send additional context...'
 	);
 	let slashCommandQuery = $derived((() => {
 		if (!messageInput.startsWith('/')) return null;
@@ -675,7 +759,7 @@
 	}
 
 	function applySnapshot(snapshot: TaskControlSnapshot) {
-		if (snapshot.context && snapshot.context.agent_id !== task?.agent_id) return;
+		if (snapshot.context && snapshot.context.agent_id !== activeAgentId) return;
 		controlSnapshot = snapshot;
 		const options = validConfigOptions(snapshot.config_options);
 		const mode = legacyModeOption(snapshot.modes);
@@ -696,7 +780,7 @@
 	}
 
 	async function refreshModelMenu(showErrors = false, rethrowTransient = false) {
-		if (!task?.agent_id || disposed) return;
+		if (!activeAgentId || disposed) return;
 		if (configUpdating) {
 			configRefreshPendingAfterUpdate = true;
 			return;
@@ -708,7 +792,7 @@
 			} catch {
 				// Run a fresh config snapshot below regardless of the prior caller's outcome.
 			}
-			if (!task?.agent_id || configUpdating || disposed) {
+			if (!activeAgentId || configUpdating || disposed) {
 				if (configUpdating) configRefreshPendingAfterUpdate = true;
 				return;
 			}
@@ -722,17 +806,19 @@
 	}
 
 	async function runRefreshModelMenuOnce(showErrors: boolean, rethrowTransient: boolean) {
-		if (!task?.agent_id) return;
+		const agentId = activeAgentId;
+		if (!task || !agentId) return;
 		const version = configRequestVersion;
 		configRefreshVersion = version;
 		const id = task.id;
+		const threadParam = scopedThreadId();
 		try {
-			const controls = await tasks.config(id);
-			if (version === configRequestVersion && task?.id === id) {
+			const controls = await tasks.config(id, threadParam);
+			if (version === configRequestVersion && task?.id === id && scopedThreadId() === threadParam) {
 				applySnapshot(controls);
 			}
 		} catch (e) {
-			if (showErrors && version === configRequestVersion && task?.id === id) {
+			if (showErrors && version === configRequestVersion && task?.id === id && scopedThreadId() === threadParam) {
 				configNotice = e instanceof Error ? e.message : String(e);
 			}
 			if (rethrowTransient && isTransientRefreshError(e)) {
@@ -746,23 +832,24 @@
 	async function setConfigOption(option: AcpConfigOption | null, value: string | boolean) {
 		if (!task || configUpdating || !controlSnapshot?.context) return;
 		const id = task.id;
+		const threadParam = scopedThreadId();
 		const version = ++configRequestVersion;
 		configNotice = '';
 		configUpdating = true;
 		let conflict = false;
 		let failure = '';
 		try {
-			const controls = await tasks.setConfig(id, option?.id ?? null, value, controlSnapshot.context, controlSnapshot.revision);
-			if (version !== configRequestVersion || task?.id !== id) return;
+			const controls = await tasks.setConfig(id, option?.id ?? null, value, controlSnapshot.context, controlSnapshot.revision, threadParam);
+			if (version !== configRequestVersion || task?.id !== id || scopedThreadId() !== threadParam) return;
 			applySnapshot(controls);
 		} catch (e) {
-			if (version !== configRequestVersion || task?.id !== id) return;
+			if (version !== configRequestVersion || task?.id !== id || scopedThreadId() !== threadParam) return;
 			conflict = e instanceof ApiError && e.status === 409;
 			failure = e instanceof Error ? e.message : String(e);
 		} finally {
 			if (version === configRequestVersion) configUpdating = false;
 		}
-		if (version !== configRequestVersion || task?.id !== id) return;
+		if (version !== configRequestVersion || task?.id !== id || scopedThreadId() !== threadParam) return;
 		const pendingRefresh = configRefreshPendingAfterUpdate;
 		configRefreshPendingAfterUpdate = false;
 		if (conflict || pendingRefresh) await refreshModelMenu();
@@ -1109,6 +1196,17 @@
 		}
 	});
 	$effect(() => {
+		if (newThreadDialogOpen && newThreadDialog && !newThreadDialog.open) {
+			newThreadDialog.showModal();
+			newThreadPromptEl?.focus();
+		}
+	});
+	$effect(() => {
+		if (pipelineDialogOpen && pipelineDialog && !pipelineDialog.open) {
+			pipelineDialog.showModal();
+		}
+	});
+	$effect(() => {
 		if (detailsSheetOpen && detailsDialog && !detailsDialog.open) detailsDialog.showModal();
 	});
 
@@ -1122,6 +1220,7 @@
 		return Boolean(
 			task && (
 				['in_progress', 'pending', 'waiting_for_input'].includes(task.status)
+				|| threads.some((thread) => ['queued', 'in_progress', 'waiting_for_input'].includes(thread.status))
 				|| delegatedWork.some((item) => !['completed', 'cancelled'].includes(item.status))
 			)
 		);
@@ -1229,13 +1328,52 @@
 		);
 	}
 
+	let lastObservedRoute: string | undefined = undefined;
+
+	function requestedThreadFromRoute(id: string): string | null {
+		if (route !== undefined) {
+			const queryIndex = route.indexOf('?');
+			if (queryIndex !== -1) {
+				const param = new URLSearchParams(route.slice(queryIndex + 1)).get('thread')?.trim();
+				if (param) return param;
+			}
+			return null;
+		}
+		if (typeof window !== 'undefined' && window.location.pathname === `/tasks/${id}`) {
+			return new URLSearchParams(window.location.search).get('thread')?.trim() || null;
+		}
+		return null;
+	}
+
+	$effect(() => {
+		const currentRoute = route;
+		const currentTask = task;
+		if (currentRoute === undefined || !currentTask || initialLoad) return;
+		if (currentRoute === lastObservedRoute) return;
+		lastObservedRoute = currentRoute;
+		const defaultId = currentTask.default_thread_id ?? currentTask.id;
+		const requested = requestedThreadFromRoute(currentTask.id);
+		const targetThreadId = requested ?? defaultId;
+		const currentActive = activeThreadId ?? defaultId;
+		if (targetThreadId === currentActive) return;
+		if (threads.some((thread) => thread.id === targetThreadId)) {
+			void selectThread(targetThreadId);
+		} else {
+			void load(requested);
+		}
+	});
+
 	onMount(() => {
 		try { detailsCollapsed = localStorage.getItem(detailsPreferenceKey) === 'true'; } catch { /* Use the default when storage is unavailable. */ }
 		document.addEventListener('pointerdown', handleComposerPointerDown);
 		taskViewResizeObserver = new ResizeObserver(updateDetailsSidebarVisibility);
 		if (taskViewEl) taskViewResizeObserver.observe(taskViewEl);
 		updateDetailsSidebarVisibility();
-		messageInput = loadComposerDraft(messageDraftScope());
+		const urlThread = requestedThreadFromRoute(taskId);
+		if (urlThread) activeThreadId = urlThread;
+		const initialDraftScope = messageDraftScope();
+		messageInput = loadComposerDraft(initialDraftScope);
+		loadedDraftScope = initialDraftScope;
 		messageDraftReady = true;
 
 		const initialLoadPromise = load().finally(() => {
@@ -1316,48 +1454,157 @@
 		document.removeEventListener('pointerdown', handleComposerPointerDown);
 	});
 
-	async function load() {
+	function syncThreadUrl(nextThreadId: string | null) {
+		if (!task) return;
+		const defaultId = task.default_thread_id ?? task.id;
+		const baseRoute = `/tasks/${task.id}`;
+		const nextRoute = nextThreadId && nextThreadId !== defaultId
+			? `${baseRoute}?thread=${encodeURIComponent(nextThreadId)}`
+			: baseRoute;
+		if (onRouteChange) {
+			if (route !== nextRoute) onRouteChange(nextRoute);
+			return;
+		}
+		if (typeof window === 'undefined') return;
+		if (window.location.pathname !== baseRoute) return;
+		const url = new URL(window.location.href);
+		if (nextThreadId && nextThreadId !== defaultId) {
+			url.searchParams.set('thread', nextThreadId);
+		} else {
+			url.searchParams.delete('thread');
+		}
+		const target = `${url.pathname}${url.search}${url.hash}`;
+		const current = `${window.location.pathname}${window.location.search}${window.location.hash}`;
+		if (target !== current) {
+			void goto(target, { replaceState: true, keepFocus: true, noScroll: true });
+		}
+	}
+
+	async function loadThreadData(
+		id: string,
+		threadParam: string | undefined,
+		activityThreadParam: string,
+		agentId: string | null,
+		switchVersion: number,
+	) {
+		const [loadedMessagesPage, activity] = await Promise.all([
+			tasks.messagesPage(id, { limit: MESSAGE_PAGE_SIZE, thread_id: threadParam }),
+			tasks.activity(id, { thread_id: activityThreadParam }),
+		]);
+		if (disposed || taskId !== id || switchVersion !== threadSwitchVersion) return;
+		messages = loadedMessagesPage.messages;
+		hasEarlierMessages = loadedMessagesPage.has_more_before;
+		totalMessageCount = Math.max(loadedMessagesPage.total, loadedMessagesPage.messages.length);
+		userLoadedEarlierMessages = false;
+		applyAttempts(activity.attempts);
+		delegatedWork = activity.delegated_work ?? [];
+		queueWait = activity.queue_wait ?? null;
+		activityEvents = activity.events;
+		hasEarlierActivity = activity.has_more_before;
+		prevMessageCount = messages.length;
+		lastActivityEventId = activityEvents.at(-1)?.id ?? 0;
+		oldestContiguousActivityId = activityEvents.at(0)?.id ?? null;
+		resetHarnessControls(agentId);
+		void refreshModelMenu(true);
+		if (agentId) {
+			void refreshWorkspaceGit(agentId);
+			const events = await sessions.events(agentId, {
+				eventType: 'available_commands',
+				limit: 1,
+			}).catch(() => []);
+			if (disposed || task?.id !== id || switchVersion !== threadSwitchVersion) return;
+			sessionEvents = events;
+			lastCommandsEventId = events.at(-1)?.id ?? 0;
+			refreshHarnessControls(sessionEvents, agentId);
+		} else {
+			sessionEvents = []; configOptions = []; availableCommands = []; workspaceGit = null;
+		}
+		scrollToBottom(true);
+	}
+
+	async function selectThread(threadId: string) {
+		if (!task) return;
+		const target = threads.find((thread) => thread.id === threadId);
+		if (!target) return;
+		if (activeThreadId === threadId && (messages.length > 0 || switchingThread)) return;
+		const prevScope = loadedDraftScope ?? messageDraftScope();
+		saveComposerDraft(prevScope, messageInput);
+		activeThreadId = threadId;
+		syncThreadUrl(threadId);
+		const nextScope = messageDraftScope();
+		messageInput = loadComposerDraft(nextScope);
+		loadedDraftScope = nextScope;
+		messageAttachments = [];
+		messageAttachmentError = '';
+		const switchVersion = ++threadSwitchVersion;
+		switchingThread = true;
+		messages = [];
+		activityEvents = [];
+		attempts = [];
+		hasEarlierMessages = false;
+		hasEarlierActivity = false;
+		lastActivityEventId = 0;
+		oldestContiguousActivityId = null;
+		userLoadedEarlierMessages = false;
+		userLoadedEarlierActivity = false;
+		followLatest = true;
+		showJumpToLatest = false;
+		const id = task.id;
+		const defaultId = task.default_thread_id ?? task.id;
+		const threadParam = threadId !== defaultId ? threadId : undefined;
+		try {
+			await loadThreadData(id, threadParam, threadId, target.agent_id ?? task.agent_id, switchVersion);
+		} catch (e) {
+			if (!disposed && switchVersion === threadSwitchVersion) {
+				error = String(e);
+			}
+		} finally {
+			if (switchVersion === threadSwitchVersion) switchingThread = false;
+		}
+	}
+
+	async function load(preferredThreadId?: string | null) {
 		try {
 			const id = taskId;
-			const [loadedTask, loadedAgents, loadedMessagesPage, activity, subResult] = await Promise.all([
+			lastObservedRoute = route;
+			const requestedThreadFromUrl = preferredThreadId !== undefined
+				? preferredThreadId
+				: requestedThreadFromRoute(id);
+			const desiredThreadId = preferredThreadId !== undefined
+				? preferredThreadId
+				: (activeThreadId ?? requestedThreadFromUrl);
+			const switchVersion = ++threadSwitchVersion;
+			const [loadedTask, loadedAgents, subResult] = await Promise.all([
 				tasks.get(id),
 				agents.list().catch(() => []),
-				tasks.messagesPage(id, { limit: MESSAGE_PAGE_SIZE }),
-				tasks.activity(id),
 				tasks.subtasks(id).catch(() => ({ tasks: [] as Task[] })),
 			]);
-			if (disposed || taskId !== id) return;
+			if (disposed || taskId !== id || switchVersion !== threadSwitchVersion) return;
 			task = loadedTask;
-			resetHarnessControls(loadedTask.agent_id);
-			void refreshModelMenu(true);
-			agentList = loadedAgents;
-			messages = loadedMessagesPage.messages;
-			hasEarlierMessages = loadedMessagesPage.has_more_before;
-			totalMessageCount = Math.max(loadedMessagesPage.total, loadedMessagesPage.messages.length);
-			userLoadedEarlierMessages = false;
-			applyAttempts(activity.attempts);
-			delegatedWork = activity.delegated_work ?? [];
-			queueWait = activity.queue_wait ?? null;
-			activityEvents = activity.events;
-			hasEarlierActivity = activity.has_more_before;
-			subtaskList = subResult.tasks;
-			prevMessageCount = messages.length;
-			lastActivityEventId = activityEvents.at(-1)?.id ?? 0;
-			oldestContiguousActivityId = activityEvents.at(0)?.id ?? null;
-			if (!isTaskOrDelegatesActive()) lastTerminalCheckAt = Date.now();
-			if (loadedTask.agent_id) {
-				void refreshWorkspaceGit(loadedTask.agent_id);
-				const events = await sessions.events(loadedTask.agent_id, {
-					eventType: 'available_commands',
-					limit: 1,
-				}).catch(() => []);
-				if (task?.id !== id || task.agent_id !== loadedTask.agent_id) return;
-				sessionEvents = events;
-				lastCommandsEventId = events.at(-1)?.id ?? 0;
-				refreshHarnessControls(sessionEvents, loadedTask.agent_id);
-			} else {
-				sessionEvents = []; configOptions = []; availableCommands = []; workspaceGit = null;
+			const loadedThreads = Array.isArray(loadedTask.threads) ? loadedTask.threads : [];
+			threads = loadedThreads;
+			const fallbackThreadId = loadedTask.default_thread_id ?? loadedThreads[0]?.id ?? loadedTask.id;
+			const resolvedThreadId = desiredThreadId && loadedThreads.some((thread) => thread.id === desiredThreadId)
+				? desiredThreadId
+				: fallbackThreadId;
+			activeThreadId = resolvedThreadId;
+			if (requestedThreadFromUrl && resolvedThreadId !== requestedThreadFromUrl) {
+				syncThreadUrl(resolvedThreadId);
 			}
+			const resolvedDraftScope = messageDraftScope();
+			if (resolvedDraftScope !== loadedDraftScope) {
+				messageInput = loadComposerDraft(resolvedDraftScope);
+				loadedDraftScope = resolvedDraftScope;
+			}
+			agentList = loadedAgents;
+			subtaskList = subResult.tasks;
+			const resolvedParam = resolvedThreadId && resolvedThreadId !== (loadedTask.default_thread_id ?? loadedTask.id)
+				? resolvedThreadId
+				: undefined;
+			const resolvedAgentId = (loadedThreads.find((thread) => thread.id === resolvedThreadId)?.agent_id) ?? loadedTask.agent_id;
+			await loadThreadData(id, resolvedParam, resolvedThreadId, resolvedAgentId, switchVersion);
+			if (disposed || taskId !== id || switchVersion !== threadSwitchVersion) return;
+			if (!isTaskOrDelegatesActive()) lastTerminalCheckAt = Date.now();
 			if (
 				(loadedTask.depends_on?.length ?? 0) > 0
 				|| (loadedTask.dependents?.length ?? 0) > 0
@@ -1457,7 +1704,7 @@
 			// command. Deliver that refresh even if it falls inside the cooldown.
 			trailingGitRefresh ??= setTimeout(() => {
 				trailingGitRefresh = undefined;
-				if (!disposed && task?.id === id && task.agent_id === agentId) void refreshWorkspaceGit(agentId);
+				if (!disposed && task?.id === id && activeAgentId === agentId) void refreshWorkspaceGit(agentId);
 			}, delay);
 			return;
 		}
@@ -1473,13 +1720,13 @@
 		const timeout = setTimeout(() => controller.abort(), 10_000);
 		try {
 			const git = await workspaces.taskChanges(agentId, id, controller.signal);
-			if (!disposed && workspaceGitRequest === controller && task?.id === id && task.agent_id === agentId) {
+			if (!disposed && workspaceGitRequest === controller && task?.id === id && activeAgentId === agentId) {
 				workspaceGit = 'directories' in git ? null : git;
 				taskDirectories = 'directories' in git ? git.directories : null;
 				workspaceGitError = '';
 			}
 		} catch (err) {
-			if (!disposed && workspaceGitRequest === controller && task?.id === id && task.agent_id === agentId) {
+			if (!disposed && workspaceGitRequest === controller && task?.id === id && activeAgentId === agentId) {
 				workspaceGitError = controller.signal.aborted ? 'Git status timed out.' : (err instanceof Error ? err.message : String(err));
 			}
 		}
@@ -1550,6 +1797,9 @@
 	async function runPollOnce(rethrowTransient: boolean, changedDomains?: ReadonlySet<UiDomain>) {
 		try {
 			const id = taskId;
+			const switchVersion = threadSwitchVersion;
+			const threadParam = scopedThreadId();
+			const activityThread = activityThreadId();
 			clearTerminalRecheckTimer();
 			terminalRecheckPending = false;
 			const wasActiveBeforePoll = isTaskOrDelegatesActive();
@@ -1557,11 +1807,11 @@
 			const afterMessageId = incrementalMessagePivot(messages);
 			const fetchPollMessages = () =>
 				afterMessageId !== undefined
-					? tasks.messages(id, afterMessageId).then((items) => ({
+					? tasks.messages(id, afterMessageId, threadParam).then((items) => ({
 						messages: items,
 						page: null as Awaited<ReturnType<typeof tasks.messagesPage>> | null,
 					}))
-					: tasks.messagesPage(id, { limit: MESSAGE_PAGE_SIZE }).then((page) => ({
+					: tasks.messagesPage(id, { limit: MESSAGE_PAGE_SIZE, thread_id: threadParam }).then((page) => ({
 						messages: page.messages,
 						page,
 					}));
@@ -1580,7 +1830,7 @@
 			// always fetch activity so cross-browser notice dismissals appear immediately.
 			if (canDeferTerminalChecks() && !initialLoad && changedDomains !== undefined) {
 				newTask = await tasks.get(id);
-				if (disposed || taskId !== id) return;
+				if (disposed || taskId !== id || switchVersion !== threadSwitchVersion) return;
 				if (sameSnapshot(task, newTask)) {
 					error = null;
 					lastTerminalCheckAt = Date.now();
@@ -1588,7 +1838,7 @@
 				}
 				[messagePollResult, newActivity, subResult] = await Promise.all([
 					fetchPollMessages(),
-					tasks.activity(id, { after: lastActivityEventId || undefined }),
+					tasks.activity(id, { after: lastActivityEventId || undefined, thread_id: activityThread }),
 					tasks.subtasks(id).catch((err) => {
 						if (isTransientRefreshError(err)) throw err;
 						console.warn(`Failed to load subtasks for task ${id}:`, err);
@@ -1599,7 +1849,7 @@
 				[newTask, messagePollResult, newActivity, subResult] = await Promise.all([
 					tasks.get(id),
 					fetchPollMessages(),
-					tasks.activity(id, { after: lastActivityEventId || undefined }),
+					tasks.activity(id, { after: lastActivityEventId || undefined, thread_id: activityThread }),
 					tasks.subtasks(id).catch((err) => {
 						if (isTransientRefreshError(err)) throw err;
 						console.warn(`Failed to load subtasks for task ${id}:`, err);
@@ -1607,12 +1857,16 @@
 					}),
 				]);
 			}
-			if (disposed || taskId !== id) return;
+			if (disposed || taskId !== id || switchVersion !== threadSwitchVersion) return;
 			// Update task status/details in-place only when changed to avoid cascading $derived recomputations.
 			if (!sameSnapshot(task, newTask)) task = newTask;
+			if (Array.isArray(newTask.threads) && !sameSnapshot(threads, newTask.threads)) {
+				threads = newTask.threads;
+			}
 			error = null;
 			if (!hadActivityCursor) hasEarlierActivity = newActivity.has_more_before;
-			resetHarnessControls(newTask.agent_id);
+			const pollAgentId = (threads.find((thread) => thread.id === activeThreadId)?.agent_id) ?? newTask.agent_id;
+			resetHarnessControls(pollAgentId);
 			applyAttempts(newActivity.attempts);
 			const nextDelegated = newActivity.delegated_work ?? [];
 			if (!sameSnapshot(delegatedWork, nextDelegated)) delegatedWork = nextDelegated;
@@ -1657,10 +1911,10 @@
 						}
 						if (event.id > cursor) cursor = event.id;
 					}
-					if (!activityPage.has_more_after || !cursor || disposed || taskId !== id) break;
-					activityPage = await tasks.activity(id, { after: cursor });
+					if (!activityPage.has_more_after || !cursor || disposed || taskId !== id || switchVersion !== threadSwitchVersion) break;
+					activityPage = await tasks.activity(id, { after: cursor, thread_id: activityThread });
 				}
-				if (disposed || taskId !== id) return;
+				if (disposed || taskId !== id || switchVersion !== threadSwitchVersion) return;
 				if (appended.length > 0) {
 					let nextEvents = [...activityEvents, ...appended];
 					if (oldestContiguousActivityId === null && nextEvents.length > 0) {
@@ -1681,11 +1935,11 @@
 			}
 			const activeAfterPoll = isTaskOrDelegatesActive();
 			if (!activeAfterPoll) lastTerminalCheckAt = Date.now();
-			if (newTask.agent_id) {
+			if (pollAgentId) {
 				const justFinished = wasActiveBeforePoll && !activeAfterPoll;
 				const activeOrJustFinished = wasActiveBeforePoll || activeAfterPoll;
 				if (activeOrJustFinished || (!workspaceGit && !taskDirectories)) {
-					void refreshWorkspaceGit(newTask.agent_id, justFinished);
+					void refreshWorkspaceGit(pollAgentId, justFinished);
 				}
 				const shouldRefreshCommands =
 					lastCommandsEventId === 0
@@ -1693,20 +1947,20 @@
 					|| changedDomains.has('sessions')
 					|| changedDomains.has('agents');
 				if (shouldRefreshCommands && (activeOrJustFinished || lastCommandsEventId === 0)) {
-					const latestCommandEvents = await sessions.events(newTask.agent_id, {
+					const latestCommandEvents = await sessions.events(pollAgentId, {
 						eventType: 'available_commands',
 						limit: 1,
 					}).catch((err) => {
 						if (isTransientRefreshError(err)) throw err;
-						console.warn(`Failed to load available commands for agent ${newTask.agent_id}:`, err);
+						console.warn(`Failed to load available commands for agent ${pollAgentId}:`, err);
 						return [];
 					});
-					if (disposed || task?.id !== id || task.agent_id !== newTask.agent_id) return;
+					if (disposed || task?.id !== id || activeAgentId !== pollAgentId || switchVersion !== threadSwitchVersion) return;
 					const newestCommandId = latestCommandEvents.at(-1)?.id ?? 0;
 					if (latestCommandEvents.length > 0 && newestCommandId !== lastCommandsEventId) {
 						sessionEvents = latestCommandEvents;
 						lastCommandsEventId = newestCommandId;
-						refreshHarnessControls(sessionEvents, newTask.agent_id);
+						refreshHarnessControls(sessionEvents, pollAgentId);
 					}
 				}
 			}
@@ -1724,14 +1978,17 @@
 		userLoadedEarlierMessages = true;
 		loadingEarlierMessages = true;
 		const id = taskId;
+		const switchVersion = threadSwitchVersion;
+		const threadParam = scopedThreadId();
 		const previousHeight = messagesEl?.scrollHeight ?? 0;
 		const previousTop = messagesEl?.scrollTop ?? 0;
 		try {
 			const older = await tasks.messagesPage(id, {
 				before_id: oldestId,
 				limit: MESSAGE_PAGE_SIZE,
+				thread_id: threadParam,
 			});
-			if (disposed || taskId !== id) return;
+			if (disposed || taskId !== id || switchVersion !== threadSwitchVersion) return;
 			const known = new Set(messages.map((message) => message.id));
 			const added = older.messages.filter((message) => !known.has(message.id));
 			if (added.length > 0) {
@@ -1757,10 +2014,13 @@
 		if (!oldestId || loadingEarlierActivity || !hasEarlierActivity) return;
 		userLoadedEarlierActivity = true;
 		loadingEarlierActivity = true;
+		const switchVersion = threadSwitchVersion;
+		const activityThread = activityThreadId();
 		const previousHeight = messagesEl?.scrollHeight ?? 0;
 		const previousTop = messagesEl?.scrollTop ?? 0;
 		try {
-			const older = await tasks.activity(taskId, { before: oldestId });
+			const older = await tasks.activity(taskId, { before: oldestId, thread_id: activityThread });
+			if (disposed || switchVersion !== threadSwitchVersion) return;
 			const known = new Set(activityEvents.map((event) => event.id));
 			const added = older.events.filter((event) => !known.has(event.id));
 			if (added.length > 0) {
@@ -1832,6 +2092,9 @@
 		if ((!messageInput.trim() && messageAttachments.length === 0) || !task || platformManaged || configUpdating || composerBlockedByElicitation) return;
 		const content = messageInput.trim();
 		const attachments = messageAttachments;
+		const sentDraftScope = loadedDraftScope ?? messageDraftScope();
+		const sentSwitchVersion = threadSwitchVersion;
+		const sentThreadParam = scopedThreadId();
 		messageAttachmentError = '';
 		modelMenuOpen = false;
 		slashMenuDismissed = false;
@@ -1840,18 +2103,24 @@
 		showJumpToLatest = false;
 		try {
 			await tasks.addMessage(task.id, 'user', content, {
+				threadId: sentThreadParam,
 				attachments,
 				delivery: immediate ? 'immediate' : 'after_tool',
 			});
-			// A queued message has not applied its configuration yet. Keep staged
-			// values through pre-configuration snapshots until the agent confirms.
-			messageInput = '';
-			messageAttachments = [];
-			clearComposerDraft(messageDraftScope());
-			await poll();
-			scrollToBottom(true);
+			// Always clear the draft belonging to the thread that was sent, and
+			// only reset live composer state if the user did not switch threads
+			// while the POST was in flight.
+			clearComposerDraft(sentDraftScope);
+			if (sentSwitchVersion === threadSwitchVersion) {
+				messageInput = '';
+				messageAttachments = [];
+				await poll();
+				scrollToBottom(true);
+			}
 		} catch (e) {
-			messageAttachmentError = e instanceof Error ? e.message : String(e);
+			if (sentSwitchVersion === threadSwitchVersion) {
+				messageAttachmentError = e instanceof Error ? e.message : String(e);
+			}
 		} finally {
 			messageSending = false;
 		}
@@ -1864,6 +2133,7 @@
 		followLatest = true;
 		showJumpToLatest = false;
 		await tasks.addMessage(task.id, 'user', prompt, {
+			threadId: scopedThreadId(),
 			delivery: 'after_tool',
 		});
 		await poll();
@@ -1871,14 +2141,14 @@
 	}
 
 	async function interruptAgent() {
-		if (!task?.agent_id || platformManaged || !runningAttempt || interrupting || messageSending) return;
+		if (!activeAgentId || platformManaged || !runningAttempt || interrupting || messageSending) return;
 		if (!composerBlockedByElicitation && (messageInput.trim() || messageAttachments.length > 0)) {
 			await sendTaskMessage(true);
 			return;
 		}
 		interrupting = true;
 		try {
-			await sessions.interruptAttempt(task.agent_id, runningAttempt.id);
+			await sessions.interruptAttempt(activeAgentId, runningAttempt.id);
 			await poll();
 		} catch (e) {
 			messageAttachmentError = e instanceof Error ? e.message : String(e);
@@ -1949,15 +2219,27 @@
 		modelMenuOpen = false;
 	}
 
-	async function updateStatus(status: string) {
+	async function updateStatus(status: string, force = false, threadId?: string) {
 		if (!task || platformManaged || statusUpdating) return;
 		statusUpdating = true;
 		actionError = '';
+		forceCompleteOffer = null;
 		try {
-			task = await tasks.updateStatus(task.id, status);
+			const options = force || threadId ? { ...(force ? { force: true } : {}), ...(threadId ? { threadId } : {}) } : undefined;
+			task = await tasks.updateStatus(task.id, status, options);
 			await load();
 		} catch (e) {
-			actionError = e instanceof Error ? e.message : String(e);
+			const msg = e instanceof Error ? e.message : String(e);
+			actionError = msg;
+			if (
+				status === 'completed'
+				&& !force
+				&& !task.parent_review_required
+				&& e instanceof ApiError
+				&& (e.status === 409 || e.status === 400)
+			) {
+				forceCompleteOffer = msg;
+			}
 		} finally {
 			statusUpdating = false;
 		}
@@ -1966,7 +2248,11 @@
 	function openForkDialog() {
 		if (!task || !canForkSession) return;
 		forkError = '';
-		forkTitle = task.title.startsWith('Fork: ') ? task.title : `Fork: ${task.title}`;
+		forkDestination = 'thread';
+		const sourceLabel = activeThread && activeThread.id !== defaultThreadId
+			? activeThread.title
+			: task.title;
+		forkTitle = sourceLabel.startsWith('Fork: ') ? sourceLabel : `Fork: ${sourceLabel}`;
 		forkPrompt = '';
 		forkDialogOpen = true;
 	}
@@ -1981,24 +2267,313 @@
 		forkSaving = true;
 		forkError = '';
 		try {
-			const forked = await tasks.fork(task.id, {
-				title: forkTitle.trim() || undefined,
-				prompt,
-			});
-			forkDialog?.close();
-			const targetPath = `/tasks/${forked.id}`;
-			if (taskViewEl?.closest('[data-canvas-node]')) {
-				taskViewEl.dispatchEvent(new CustomEvent<WorkspaceOpenSplitDetail>(WORKSPACE_OPEN_SPLIT_EVENT, {
-					bubbles: true,
-					detail: { path: targetPath },
-				}));
+			if (forkDestination === 'thread') {
+				const sourceThreadId = activeThread?.id ?? defaultThreadId ?? task.id;
+				const created = await tasks.threads.fork(task.id, sourceThreadId, {
+					title: forkTitle.trim() || undefined,
+					prompt,
+				});
+				if (!threads.some((t) => t.id === created.thread.id)) {
+					threads = [...threads, created.thread];
+				}
+				forkDialog?.close();
+				await selectThread(created.thread.id);
 			} else {
-				await goto(targetPath);
+				const threadParam = scopedThreadId();
+				const forked = await tasks.fork(task.id, {
+					title: forkTitle.trim() || undefined,
+					prompt,
+					...(threadParam ? { thread_id: threadParam } : {}),
+				});
+				forkDialog?.close();
+				const targetPath = `/tasks/${forked.id}`;
+				if (taskViewEl?.closest('[data-canvas-node]')) {
+					taskViewEl.dispatchEvent(new CustomEvent<WorkspaceOpenSplitDetail>(WORKSPACE_OPEN_SPLIT_EVENT, {
+						bubbles: true,
+						detail: { path: targetPath },
+					}));
+				} else {
+					await goto(targetPath);
+				}
 			}
 		} catch (e) {
 			forkError = e instanceof Error ? e.message : String(e);
 		} finally {
 			forkSaving = false;
+		}
+	}
+
+	function openNewThreadDialog() {
+		if (!task || platformManaged) return;
+		newThreadError = '';
+		newThreadTitle = '';
+		newThreadAgentId = activeAgentId ?? agentList[0]?.id ?? '';
+		newThreadHandoff = activeThreadHasAssistantReply;
+		newThreadPrompt = '';
+		newThreadDialogOpen = true;
+	}
+
+	async function submitNewThread() {
+		if (!task || platformManaged || newThreadSaving) return;
+		const prompt = newThreadPrompt.trim();
+		const handoffThreadId = newThreadHandoff && activeThread ? activeThread.id : undefined;
+		if (!prompt && !handoffThreadId) {
+			newThreadError = 'Enter a prompt or enable context handoff from the current thread.';
+			return;
+		}
+		newThreadSaving = true;
+		newThreadError = '';
+		try {
+			const created = await tasks.threads.create(task.id, {
+				title: newThreadTitle.trim() || undefined,
+				agent_id: newThreadAgentId || undefined,
+				handoff_from_thread_id: handoffThreadId,
+				prompt: prompt || undefined,
+			});
+			if (!threads.some((t) => t.id === created.thread.id)) {
+				threads = [...threads, created.thread];
+			}
+			newThreadDialog?.close();
+			await selectThread(created.thread.id);
+		} catch (e) {
+			newThreadError = e instanceof Error ? e.message : String(e);
+		} finally {
+			newThreadSaving = false;
+		}
+	}
+
+	function handleNewThreadPromptKeydown(event: KeyboardEvent) {
+		if ((event.metaKey || event.ctrlKey) && event.key === 'Enter') {
+			event.preventDefault();
+			void submitNewThread();
+		}
+	}
+
+	function defaultStageAgent(index: number): string {
+		if (agentList.length === 0) return activeAgentId ?? '';
+		return agentList[index % agentList.length]?.id ?? activeAgentId ?? '';
+	}
+
+	function applyPipelinePreset(preset: 'full' | 'build_review') {
+		if (preset === 'full') {
+			pipelineName = 'Plan → Implement → QA → Review';
+			pipelineStages = [
+				{ label: 'Planner', agent_id: defaultStageAgent(0), prompt: 'Create a concrete implementation plan with acceptance criteria.' },
+				{ label: 'Implementer', agent_id: defaultStageAgent(1), prompt: 'Implement the plan cleanly and run relevant checks.' },
+				{ label: 'QA', agent_id: defaultStageAgent(2), prompt: 'Verify edge cases, run tests, and report any regressions.' },
+				{ label: 'Reviewer', agent_id: defaultStageAgent(3), prompt: 'Review the changes for correctness, clarity, and maintainability.' },
+			];
+		} else {
+			pipelineName = 'Implement → Review';
+			pipelineStages = [
+				{ label: 'Implementer', agent_id: defaultStageAgent(0), prompt: 'Implement the requested changes and validate them.' },
+				{ label: 'Reviewer', agent_id: defaultStageAgent(1), prompt: 'Perform a thorough code review of the implementation.' },
+			];
+		}
+	}
+
+	interface SavedWorkflowInputSpec {
+		type?: 'string' | 'number' | 'boolean' | 'json' | 'agent';
+		required?: boolean;
+		default?: unknown;
+		description?: string;
+	}
+
+	let pipelineWorkflowInputs = $state<Record<string, string>>({});
+
+	function parseSavedWorkflowInputs(yamlContent: string | undefined): Array<[string, SavedWorkflowInputSpec]> {
+		if (!yamlContent) return [];
+		try {
+			const parsed = yaml.load(yamlContent) as { inputs?: Record<string, SavedWorkflowInputSpec> } | null;
+			if (!parsed?.inputs || typeof parsed.inputs !== 'object') return [];
+			return Object.entries(parsed.inputs);
+		} catch {
+			return [];
+		}
+	}
+
+	let selectedPipelineWorkflow = $derived(availableWorkflows.find((wf) => wf.id === pipelineWorkflowId) ?? null);
+	let selectedPipelineWorkflowInputs = $derived(parseSavedWorkflowInputs(selectedPipelineWorkflow?.yaml_content));
+
+	function formatSavedWorkflowDefault(value: unknown, type: SavedWorkflowInputSpec['type']): string {
+		if (value === undefined || value === null) return '';
+		if (type === 'json') {
+			try {
+				return JSON.stringify(value, null, 2);
+			} catch {
+				return '';
+			}
+		}
+		return String(value);
+	}
+
+	function seedSavedWorkflowInputs(workflowId: string) {
+		const wf = availableWorkflows.find((item) => item.id === workflowId);
+		const entries = parseSavedWorkflowInputs(wf?.yaml_content);
+		const seeded: Record<string, string> = {};
+		let agentIdx = 0;
+		for (const [name, spec] of entries) {
+			if (name === 'task_title' && (spec.type ?? 'string') === 'string' && task) {
+				seeded[name] = task.title;
+			} else if (name === 'task_description' && (spec.type ?? 'string') === 'string' && task) {
+				seeded[name] = task.description?.trim() || '';
+			} else if (spec.default !== undefined && spec.default !== null) {
+				seeded[name] = formatSavedWorkflowDefault(spec.default, spec.type);
+			} else if (spec.type === 'agent') {
+				seeded[name] = defaultStageAgent(agentIdx++);
+			} else if (name === 'goal' && (spec.type ?? 'string') === 'string' && task) {
+				seeded[name] = task.description?.trim() || task.title;
+			} else if (spec.type === 'boolean') {
+				seeded[name] = '';
+			} else {
+				seeded[name] = '';
+			}
+		}
+		pipelineWorkflowInputs = seeded;
+	}
+
+	function savedWorkflowInputLabel(name: string): string {
+		const label = name.replaceAll('_', ' ');
+		return `${label.slice(0, 1).toUpperCase()}${label.slice(1)}`;
+	}
+
+	function collectSavedWorkflowInputs(): Record<string, unknown> | null {
+		const values: Record<string, unknown> = {};
+		for (const [name, spec] of selectedPipelineWorkflowInputs) {
+			const value = pipelineWorkflowInputs[name] ?? '';
+			const raw = value.trim();
+			if (!raw) {
+				if (spec.required && spec.default === undefined) {
+					pipelineError = `${savedWorkflowInputLabel(name)} is required.`;
+					return null;
+				}
+				continue;
+			}
+			if (spec.type === 'number') {
+				const num = Number(raw);
+				if (!Number.isFinite(num)) {
+					pipelineError = `${savedWorkflowInputLabel(name)} must be a valid number.`;
+					return null;
+				}
+				values[name] = num;
+			} else if (spec.type === 'boolean') {
+				if (raw !== 'true' && raw !== 'false') {
+					pipelineError = `${savedWorkflowInputLabel(name)} must be Yes or No.`;
+					return null;
+				}
+				values[name] = raw === 'true';
+			} else if (spec.type === 'json') {
+				try {
+					values[name] = JSON.parse(value);
+				} catch {
+					pipelineError = `${savedWorkflowInputLabel(name)} must be valid JSON.`;
+					return null;
+				}
+			} else {
+				values[name] = value;
+			}
+		}
+		return values;
+	}
+
+	async function openPipelineDialog() {
+		if (!task || platformManaged) return;
+		pipelineError = '';
+		pipelineMode = 'stages';
+		pipelineSaveWorkflow = false;
+		pipelineHandoff = true;
+		if (pipelineStages.length === 0) {
+			applyPipelinePreset('full');
+		}
+		pipelineDialogOpen = true;
+		workflowsLoading = true;
+		try {
+			const all = await workflowsApi.list();
+			const projectId = task.project_id ?? null;
+			availableWorkflows = all.filter((wf) => !wf.project_id || wf.project_id === projectId);
+			if (!pipelineWorkflowId && availableWorkflows.length > 0) {
+				pipelineWorkflowId = availableWorkflows[0].id;
+			}
+			if (pipelineWorkflowId) {
+				seedSavedWorkflowInputs(pipelineWorkflowId);
+			}
+		} catch {
+			availableWorkflows = [];
+		} finally {
+			workflowsLoading = false;
+		}
+	}
+
+	function addPipelineStage() {
+		pipelineStages = [
+			...pipelineStages,
+			{ label: `Stage ${pipelineStages.length + 1}`, agent_id: defaultStageAgent(pipelineStages.length), prompt: '' },
+		];
+	}
+
+	function removePipelineStage(index: number) {
+		pipelineStages = pipelineStages.filter((_, idx) => idx !== index);
+	}
+
+	async function submitPipeline() {
+		if (!task || platformManaged || pipelineSaving) return;
+		pipelineError = '';
+		const handoffThreadId = pipelineHandoff && activeThread ? activeThread.id : undefined;
+		let collectedWorkflowInputs: Record<string, unknown> | undefined;
+		if (pipelineMode === 'workflow') {
+			if (!pipelineWorkflowId) {
+				pipelineError = 'Select a saved workflow to run.';
+				return;
+			}
+			const parsed = collectSavedWorkflowInputs();
+			if (!parsed) return;
+			if (Object.keys(parsed).length > 0) {
+				collectedWorkflowInputs = parsed;
+			}
+		} else {
+			if (pipelineStages.length === 0) {
+				pipelineError = 'Add at least one stage to the pipeline.';
+				return;
+			}
+			for (const stage of pipelineStages) {
+				if (!stage.label.trim() || !stage.agent_id.trim()) {
+					pipelineError = 'Each stage needs both a name and an agent.';
+					return;
+				}
+			}
+		}
+		pipelineSaving = true;
+		try {
+			const result = await tasks.runWorkflow(
+				task.id,
+				pipelineMode === 'workflow'
+					? {
+						workflow_id: pipelineWorkflowId,
+						handoff_thread_id: handoffThreadId,
+						...(collectedWorkflowInputs ? { inputs: collectedWorkflowInputs } : {}),
+					}
+					: {
+						pipeline_name: pipelineName.trim() || undefined,
+						handoff_thread_id: handoffThreadId,
+						stages: pipelineStages.map((s) => ({
+							label: s.label.trim(),
+							agent_id: s.agent_id.trim(),
+							prompt: s.prompt.trim(),
+							new_session: true,
+						})),
+						save_as_workflow: pipelineSaveWorkflow,
+					},
+			);
+			task = result.task;
+			threads = result.threads;
+			pipelineDialog?.close();
+			if (result.first_thread_id) {
+				await selectThread(result.first_thread_id);
+			}
+		} catch (e) {
+			pipelineError = e instanceof Error ? e.message : String(e);
+		} finally {
+			pipelineSaving = false;
 		}
 	}
 
@@ -2165,6 +2740,10 @@
 	}
 
 	function startsFreshConversation(): boolean {
+		const threadCtx = activeThread?.context;
+		if (threadCtx && typeof threadCtx === 'object' && (threadCtx as Record<string, unknown>).session_mode === 'new') {
+			return true;
+		}
 		if (!task?.context || typeof task.context !== 'object') return false;
 		return (task.context as Record<string, unknown>).session_mode === 'new';
 	}
@@ -2174,7 +2753,7 @@
 {#if signInAgentId}
 	<AgentSignIn agentId={signInAgentId} onclose={() => signInAgentId = null}
 		onauthenticated={() => authenticatedAttemptId = latestErrorAttempt?.id ?? null}
-		onretry={platformManaged ? undefined : async () => { await updateStatus('in_progress'); if (actionError) throw new Error(actionError); }} />
+		onretry={platformManaged ? undefined : async () => { await updateStatus('in_progress', false, scopedThreadId()); if (actionError) throw new Error(actionError); }} />
 {/if}
 
 {#snippet taskDetails(current: Task)}
@@ -2229,28 +2808,29 @@
 					</div>
 				{/if}
 
-				{#if current.agent_id && (taskDirectories || workspaceGit || workspaceGitError)}
+				{#if activeAgentId && (taskDirectories || workspaceGit || workspaceGitError)}
+					{@const changedFilesAgentId = activeAgentId}
 					<div class="space-y-2" data-task-changed-files>
 						<div class="flex items-center justify-between gap-2">
 							<h3 class="text-xs font-medium uppercase tracking-wide text-muted-foreground">Changed files</h3>
-							{#if !taskDirectories}<a href={workspaceFileUrl(current.agent_id)} class="text-[11px] text-muted-foreground hover:text-foreground">Open files</a>{/if}
+							{#if !taskDirectories}<a href={workspaceFileUrl(changedFilesAgentId)} class="text-[11px] text-muted-foreground hover:text-foreground">Open files</a>{/if}
 						</div>
 						{#if workspaceGitError}
 							<p class="text-xs text-muted-foreground" role="status">Could not refresh changed files. {workspaceGitError}
-								<button class="underline" onclick={() => current.agent_id && refreshWorkspaceGit(current.agent_id, true)}>Retry</button>
+								<button class="underline" onclick={() => refreshWorkspaceGit(changedFilesAgentId, true)}>Retry</button>
 							</p>
 						{/if}
 						{#if taskDirectories}
 							{#each taskDirectories as directory (directory.id)}
 								<div class="space-y-1">
-									<a class="block truncate text-xs font-medium underline" title={directory.path} href={directoryUrl(current.agent_id, directory)}>{directory.path}</a>
+									<a class="block truncate text-xs font-medium underline" title={directory.path} href={directoryUrl(changedFilesAgentId, directory)}>{directory.path}</a>
 									{#if directory.notice}<p class="text-xs text-muted-foreground" role="status">{directory.notice}</p>{/if}
 									{#if directory.files.length === 0 && !directory.notice}<p class="text-xs text-muted-foreground">No changes recorded</p>{/if}
 									{#snippet entry(file: TaskDirectoryFile)}
 										{#if file.status === 'D' && !file.has_version}
 											<span class="block truncate px-1.5 text-xs text-muted-foreground" title={file.path}>D {file.path}</span>
 										{:else}
-											<a href={directoryUrl(current.agent_id ?? '', directory, file)} onclick={openChangedFile} title={file.path}
+											<a href={directoryUrl(changedFilesAgentId, directory, file)} onclick={openChangedFile} title={file.path}
 												class="flex items-center gap-2 rounded px-1.5 py-1 text-xs hover:bg-accent">
 												<span class="font-mono text-[10px] text-amber-500">{file.status}</span><span class="truncate">{file.path}</span>
 											</a>
@@ -2268,7 +2848,7 @@
 							<div class="space-y-0.5">
 								{#each workspaceGit.files.slice(0, 12) as change (change.path)}
 									<a
-										href={workspaceFileUrl(current.agent_id, change.path)}
+										href={workspaceFileUrl(changedFilesAgentId, change.path)}
 										onclick={openChangedFile}
 										title={change.path}
 										class="flex items-center gap-2 rounded px-1.5 py-1 text-xs text-muted-foreground hover:bg-accent hover:text-foreground"
@@ -2278,7 +2858,7 @@
 									</a>
 								{/each}
 								{#if workspaceGit.files.length > 12}
-									<a href={workspaceFileUrl(current.agent_id)} class="block px-1.5 pt-1 text-[11px] text-muted-foreground hover:text-foreground">
+									<a href={workspaceFileUrl(changedFilesAgentId)} class="block px-1.5 pt-1 text-[11px] text-muted-foreground hover:text-foreground">
 										+{workspaceGit.files.length - 12} more
 									</a>
 								{/if}
@@ -2397,7 +2977,7 @@
 		{#if error}
 			<div role="alert" class="flex items-start gap-3 rounded-lg border border-destructive/50 bg-destructive/10 p-3 text-sm text-destructive">
 				<span class="min-w-0 flex-1 whitespace-pre-wrap">{error}</span>
-				{#if !task}
+				{#if !task || initialLoad}
 					<button
 						type="button"
 						onclick={retryTaskLoad}
@@ -2437,6 +3017,12 @@
 								 'bg-muted-foreground'}"></span>
 							<span class="{statusColor(taskActivityStatus)}">{statusLabel(taskActivityStatus)}</span>
 						</span>
+						{#if task.stage}
+							<span data-task-stage class="inline-flex items-center gap-1 rounded-full border border-violet-500/30 bg-violet-500/10 px-2 py-0.5 text-[11px] font-medium text-violet-400">
+								<Layers size={11} aria-hidden="true" />
+								<span>{task.stage}</span>
+							</span>
+						{/if}
 						{#if task.agent_id}
 							<span class="text-muted-foreground">{sessionLabel(task.agent_id)}</span>
 						{/if}
@@ -2446,7 +3032,7 @@
 				</div>
 				<div class="flex shrink-0 items-center gap-1" data-task-header-actions>
 					{#if !platformManaged}
-						<button type="button" class="task-action" data-fork-session aria-label="Fork session" title={canForkSession ? 'Fork session into a new task' : 'Available once this task has a saved agent session'} aria-busy={forkSaving || undefined} disabled={!canForkSession || forkSaving} onclick={openForkDialog}>
+						<button type="button" class="task-action" data-fork-session aria-label="Fork session" title={canForkSession ? 'Fork session into a new thread or task' : 'Available once this thread has a saved agent session'} aria-busy={forkSaving || undefined} disabled={!canForkSession || forkSaving} onclick={openForkDialog}>
 							<GitFork size={17} aria-hidden="true" />
 						</button>
 						<button bind:this={settingsButton} type="button" class="task-action" aria-label="Task settings" title="Edit task and schedule" aria-haspopup="menu" aria-expanded={!!settingsMenu} disabled={planningLoading || statusUpdating} onclick={openSettings}>
@@ -2468,7 +3054,81 @@
 				</div>
 			</div>
 		{/if}
-		{#if planningError || actionError}<p role="alert" class="mt-2 text-sm text-destructive">{planningError || actionError}</p>{/if}
+		{#if !error && task}
+			<div class="mt-2.5 flex items-center gap-1.5 overflow-x-auto pb-0.5 scrollbar-hide" data-task-threads-bar role="tablist" aria-label="Task threads">
+				{#each (threads.length > 0 ? threads : [{ id: task.default_thread_id ?? task.id, task_id: task.id, title: 'Main', kind: 'main', agent_id: task.agent_id, status: task.status, fork_source_thread_id: null, workflow_step_execution_id: null, session_config: null, context: null, active_attempt_id: null, sort_order: 0, created_at: task.created_at, updated_at: task.updated_at, completed_at: task.completed_at }]) as thread (thread.id)}
+					{@const selected = (activeThread?.id ?? task.default_thread_id ?? task.id) === thread.id}
+					<button
+						type="button"
+						role="tab"
+						aria-selected={selected}
+						data-task-thread-tab={thread.id}
+						data-thread-kind={thread.kind}
+						onclick={() => void selectThread(thread.id)}
+						class="inline-flex shrink-0 items-center gap-1.5 rounded-full border px-2.5 py-1 text-xs transition-colors {selected
+							? 'border-primary/50 bg-primary/10 font-medium text-foreground'
+							: 'border-border/70 bg-secondary/30 text-muted-foreground hover:border-border hover:bg-accent hover:text-foreground'}"
+					>
+						<span class="h-1.5 w-1.5 shrink-0 rounded-full {thread.status === 'in_progress' || thread.status === 'queued'
+							? 'animate-pulse bg-blue-400'
+							: thread.status === 'waiting_for_input'
+								? 'bg-orange-400'
+								: thread.status === 'blocked'
+									? 'bg-red-400'
+									: thread.status === 'completed'
+										? 'bg-emerald-400'
+										: 'bg-muted-foreground/60'}"></span>
+						{#if thread.kind === 'fork'}
+							<GitFork size={11} class="shrink-0 opacity-75" aria-hidden="true" />
+						{:else if thread.kind === 'workflow_step'}
+							<Layers size={11} class="shrink-0 text-violet-400" aria-hidden="true" />
+						{/if}
+						<span class="max-w-44 truncate">{thread.title}</span>
+						{#if thread.agent_id && (threads.length > 1 || thread.agent_id !== task.agent_id)}
+							<span class="rounded bg-background/60 px-1.5 py-0.2 text-[10px] text-muted-foreground">{sessionLabel(thread.agent_id)}</span>
+						{/if}
+					</button>
+				{/each}
+				{#if !platformManaged}
+					<button
+						type="button"
+						data-new-thread-button
+						onclick={openNewThreadDialog}
+						title="Start a new thread in this task"
+						class="inline-flex shrink-0 items-center gap-1 rounded-full border border-dashed border-border/80 px-2.5 py-1 text-xs text-muted-foreground transition-colors hover:border-primary/50 hover:bg-accent hover:text-foreground"
+					>
+						<Plus size={12} aria-hidden="true" />
+						<span>New thread</span>
+					</button>
+					<button
+						type="button"
+						data-run-pipeline-button
+						onclick={() => void openPipelineDialog()}
+						title="Run a multi-stage pipeline or saved workflow inside this task"
+						class="inline-flex shrink-0 items-center gap-1 rounded-full border border-dashed border-violet-500/40 px-2.5 py-1 text-xs text-violet-400 transition-colors hover:border-violet-400 hover:bg-violet-500/10"
+					>
+						<Layers size={12} aria-hidden="true" />
+						<span>Run pipeline</span>
+					</button>
+				{/if}
+			</div>
+		{/if}
+		{#if planningError || actionError}
+			<div role="alert" class="mt-2 flex flex-wrap items-center gap-2 text-sm text-destructive">
+				<span>{planningError || actionError}</span>
+				{#if forceCompleteOffer && task && !platformManaged}
+					<button
+						type="button"
+						data-force-complete-task
+						disabled={statusUpdating}
+						onclick={() => void updateStatus('completed', true)}
+						class="rounded-md border border-destructive/40 bg-destructive/10 px-2.5 py-1 text-xs font-medium text-destructive hover:bg-destructive/20 disabled:opacity-50"
+					>
+						{statusUpdating ? 'Completing…' : 'Force complete (close subtasks & open threads)'}
+					</button>
+				{/if}
+			</div>
+		{/if}
 	</div>
 
 	{#if forkDialogOpen && task}
@@ -2478,11 +3138,25 @@
 				<button type="button" class="task-action" aria-label="Close fork session dialog" title="Close fork session dialog" disabled={forkSaving} onclick={() => forkDialog?.close()}><X size={18} aria-hidden="true" /></button>
 			</header>
 			<form class="task-sheet-content" onsubmit={(event) => { event.preventDefault(); void submitFork(); }}>
-				<p class="mb-3 text-xs text-muted-foreground">Create a new independent task branched from this task's latest saved agent session.</p>
+				<p class="mb-3 text-xs text-muted-foreground">
+					{forkDestination === 'thread'
+						? 'Branch from this thread’s latest saved agent session as a new thread inside this task.'
+						: 'Create a new independent task branched from this thread’s latest saved agent session.'}
+				</p>
 				{#if forkError}<p role="alert" class="mb-3 text-sm text-destructive">{forkError}</p>{/if}
 				<fieldset disabled={forkSaving} class="min-w-0 space-y-3">
+					<div class="flex gap-2" role="radiogroup" aria-label="Fork destination">
+						<label class="flex flex-1 cursor-pointer items-center gap-2 rounded-md border px-2.5 py-2 text-xs transition-colors {forkDestination === 'thread' ? 'border-primary bg-primary/10 text-foreground' : 'border-border text-muted-foreground hover:bg-accent'}">
+							<input type="radio" name="fork-destination" value="thread" bind:group={forkDestination} class="accent-primary" />
+							<span>New thread in this task</span>
+						</label>
+						<label class="flex flex-1 cursor-pointer items-center gap-2 rounded-md border px-2.5 py-2 text-xs transition-colors {forkDestination === 'task' ? 'border-primary bg-primary/10 text-foreground' : 'border-border text-muted-foreground hover:bg-accent'}">
+							<input type="radio" name="fork-destination" value="task" bind:group={forkDestination} class="accent-primary" />
+							<span>Separate task</span>
+						</label>
+					</div>
 					<label class="block text-xs text-muted-foreground" for={viewId + '-fork-title'}>Title</label>
-					<input id={viewId + '-fork-title'} type="text" bind:value={forkTitle} placeholder="Forked task title..."
+					<input id={viewId + '-fork-title'} type="text" bind:value={forkTitle} placeholder={forkDestination === 'thread' ? 'Forked thread title...' : 'Forked task title...'}
 						class="w-full rounded-md border border-input bg-background px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-ring" />
 					<label class="block text-xs text-muted-foreground" for={viewId + '-fork-prompt'}>Prompt</label>
 					<textarea bind:this={forkPromptEl} id={viewId + '-fork-prompt'} bind:value={forkPrompt} onkeydown={handleForkPromptKeydown} placeholder="What should the forked session explore next?" rows="4" required
@@ -2490,9 +3164,241 @@
 					<div class="flex gap-2">
 						<button type="submit"
 							class="rounded-md bg-primary px-3 py-1.5 text-xs font-medium text-primary-foreground hover:bg-primary/90">
-							{forkSaving ? 'Forking…' : 'Fork session'}
+							{forkSaving ? 'Forking…' : forkDestination === 'thread' ? 'Fork thread' : 'Fork session'}
 						</button>
 						<button type="button" onclick={() => forkDialog?.close()}
+							class="rounded-md border border-border px-3 py-1.5 text-xs font-medium hover:bg-accent">
+							Cancel
+						</button>
+					</div>
+				</fieldset>
+			</form>
+		</dialog>
+	{/if}
+
+	{#if newThreadDialogOpen && task}
+		<dialog bind:this={newThreadDialog} use:planningViewport class="task-sheet" data-new-thread-dialog aria-label="New thread" onclose={() => newThreadDialogOpen = false} oncancel={(event) => { if (newThreadSaving) event.preventDefault(); }}>
+			<header class="task-sheet-header">
+				<h2>New thread</h2>
+				<button type="button" class="task-action" aria-label="Close new thread dialog" title="Close new thread dialog" disabled={newThreadSaving} onclick={() => newThreadDialog?.close()}><X size={18} aria-hidden="true" /></button>
+			</header>
+			<form class="task-sheet-content" onsubmit={(event) => { event.preventDefault(); void submitNewThread(); }}>
+				<p class="mb-3 text-xs text-muted-foreground">Start a focused conversation in this task with any agent—for example planning, implementation, QA, or review.</p>
+				{#if newThreadError}<p role="alert" class="mb-3 text-sm text-destructive">{newThreadError}</p>{/if}
+				<fieldset disabled={newThreadSaving} class="min-w-0 space-y-3">
+					<div class="flex flex-col gap-3 sm:flex-row">
+						<div class="flex-1">
+							<label class="mb-1 block text-xs text-muted-foreground" for={viewId + '-new-thread-title'}>Title</label>
+							<input id={viewId + '-new-thread-title'} type="text" bind:value={newThreadTitle} placeholder="e.g. Implementer, QA, Review..."
+								class="w-full rounded-md border border-input bg-background px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-ring" />
+						</div>
+						<div class="sm:w-48">
+							<label class="mb-1 block text-xs text-muted-foreground" for={viewId + '-new-thread-agent'}>Agent</label>
+							<select id={viewId + '-new-thread-agent'} bind:value={newThreadAgentId}
+								class="w-full rounded-md border border-input bg-background px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-ring">
+								<option value="">Task default</option>
+								{#each agentList as agent}
+									<option value={agent.id}>{agent.title || agent.name}</option>
+								{/each}
+							</select>
+						</div>
+					</div>
+					{#if activeThread}
+						<label class="flex cursor-pointer items-center gap-2 text-xs text-muted-foreground">
+							<input type="checkbox" bind:checked={newThreadHandoff} class="accent-primary" />
+							<span>Hand off latest context from <strong class="font-medium text-foreground">{activeThread.title}</strong></span>
+						</label>
+					{/if}
+					<label class="block text-xs text-muted-foreground" for={viewId + '-new-thread-prompt'}>Prompt</label>
+					<textarea bind:this={newThreadPromptEl} id={viewId + '-new-thread-prompt'} bind:value={newThreadPrompt} onkeydown={handleNewThreadPromptKeydown} placeholder="Instructions for this thread..." rows="4" required={!newThreadHandoff}
+						class="w-full rounded-md border border-input bg-background px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-ring resize-y"></textarea>
+					<div class="flex gap-2">
+						<button type="submit"
+							class="rounded-md bg-primary px-3 py-1.5 text-xs font-medium text-primary-foreground hover:bg-primary/90">
+							{newThreadSaving ? 'Starting…' : 'Start thread'}
+						</button>
+						<button type="button" onclick={() => newThreadDialog?.close()}
+							class="rounded-md border border-border px-3 py-1.5 text-xs font-medium hover:bg-accent">
+							Cancel
+						</button>
+					</div>
+				</fieldset>
+			</form>
+		</dialog>
+	{/if}
+
+	{#if pipelineDialogOpen && task}
+		<dialog bind:this={pipelineDialog} use:planningViewport class="task-sheet" data-run-pipeline-dialog aria-label="Run pipeline" onclose={() => pipelineDialogOpen = false} oncancel={(event) => { if (pipelineSaving) event.preventDefault(); }}>
+			<header class="task-sheet-header">
+				<h2>Run pipeline on this task</h2>
+				<button type="button" class="task-action" aria-label="Close pipeline dialog" title="Close pipeline dialog" disabled={pipelineSaving} onclick={() => pipelineDialog?.close()}><X size={18} aria-hidden="true" /></button>
+			</header>
+			<form class="task-sheet-content" onsubmit={(event) => { event.preventDefault(); void submitPipeline(); }}>
+				<p class="mb-3 text-xs text-muted-foreground">Each stage runs as a dedicated thread inside this task and hands its output to the next stage.</p>
+				{#if pipelineError}<p role="alert" class="mb-3 text-sm text-destructive">{pipelineError}</p>{/if}
+				<fieldset disabled={pipelineSaving} class="min-w-0 space-y-3">
+					<div class="flex gap-2" role="radiogroup" aria-label="Pipeline source">
+						<label class="flex flex-1 cursor-pointer items-center gap-2 rounded-md border px-2.5 py-2 text-xs transition-colors {pipelineMode === 'stages' ? 'border-primary bg-primary/10 text-foreground' : 'border-border text-muted-foreground hover:bg-accent'}">
+							<input type="radio" name="pipeline-mode" value="stages" bind:group={pipelineMode} class="accent-primary" />
+							<span>Stage pipeline</span>
+						</label>
+						<label class="flex flex-1 cursor-pointer items-center gap-2 rounded-md border px-2.5 py-2 text-xs transition-colors {pipelineMode === 'workflow' ? 'border-primary bg-primary/10 text-foreground' : 'border-border text-muted-foreground hover:bg-accent'}">
+							<input type="radio" name="pipeline-mode" value="workflow" bind:group={pipelineMode} class="accent-primary" />
+							<span>Saved workflow</span>
+						</label>
+					</div>
+
+					{#if pipelineMode === 'stages'}
+						<div class="flex flex-wrap items-center gap-1.5">
+							<span class="text-[11px] text-muted-foreground">Presets:</span>
+							<button type="button" onclick={() => applyPipelinePreset('full')} class="rounded-full border border-border px-2 py-0.5 text-[11px] text-muted-foreground hover:bg-accent hover:text-foreground">Plan → Implement → QA → Review</button>
+							<button type="button" onclick={() => applyPipelinePreset('build_review')} class="rounded-full border border-border px-2 py-0.5 text-[11px] text-muted-foreground hover:bg-accent hover:text-foreground">Implement → Review</button>
+						</div>
+						<div>
+							<label class="mb-1 block text-xs text-muted-foreground" for={viewId + '-pipeline-name'}>Pipeline name</label>
+							<input id={viewId + '-pipeline-name'} type="text" bind:value={pipelineName} placeholder="e.g. Plan → Implement → QA → Review"
+								class="w-full rounded-md border border-input bg-background px-3 py-1.5 text-sm focus:outline-none focus:ring-2 focus:ring-ring" />
+						</div>
+						<div class="space-y-2" data-pipeline-stages>
+							{#each pipelineStages as stage, idx}
+								<div class="rounded-lg border border-border/70 bg-secondary/20 p-2.5 space-y-2" data-pipeline-stage-row={idx}>
+									<div class="flex items-center gap-2">
+										<span class="text-[11px] font-mono text-muted-foreground">{idx + 1}.</span>
+										<input type="text" aria-label={`Stage ${idx + 1} label`} bind:value={stage.label} placeholder="Stage name"
+											class="min-w-0 flex-1 rounded border border-input bg-background px-2 py-1 text-xs focus:outline-none focus:ring-1 focus:ring-ring" />
+										<select aria-label={`Stage ${idx + 1} agent`} bind:value={stage.agent_id}
+											class="w-40 rounded border border-input bg-background px-2 py-1 text-xs focus:outline-none focus:ring-1 focus:ring-ring">
+											<option value="">Select agent</option>
+											{#each agentList as agent}
+												<option value={agent.id}>{agent.title || agent.name}</option>
+											{/each}
+										</select>
+										{#if pipelineStages.length > 1}
+											<button type="button" aria-label={`Remove stage ${idx + 1}`} onclick={() => removePipelineStage(idx)} class="rounded p-1 text-muted-foreground hover:bg-accent hover:text-destructive">
+												<Trash2 size={13} aria-hidden="true" />
+											</button>
+										{/if}
+									</div>
+									<input type="text" aria-label={`Stage ${idx + 1} prompt`} bind:value={stage.prompt} placeholder="Instructions for this stage..."
+										class="w-full rounded border border-input bg-background px-2 py-1 text-xs focus:outline-none focus:ring-1 focus:ring-ring" />
+								</div>
+							{/each}
+							<button type="button" onclick={addPipelineStage} class="inline-flex items-center gap-1 rounded-md border border-dashed border-border px-2.5 py-1 text-xs text-muted-foreground hover:bg-accent hover:text-foreground">
+								<Plus size={12} aria-hidden="true" />
+								<span>Add stage</span>
+							</button>
+						</div>
+						<label class="flex cursor-pointer items-center gap-2 text-xs text-muted-foreground">
+							<input type="checkbox" bind:checked={pipelineSaveWorkflow} class="accent-primary" />
+							<span>Save as reusable workflow</span>
+						</label>
+					{:else}
+						<div>
+							<label class="mb-1 block text-xs text-muted-foreground" for={viewId + '-saved-workflow'}>Workflow</label>
+							{#if workflowsLoading}
+								<div class="text-xs text-muted-foreground">Loading workflows…</div>
+							{:else if availableWorkflows.length === 0}
+								<div class="text-xs text-muted-foreground">No saved workflows available for this project. Switch to Stage pipeline to build one inline.</div>
+							{:else}
+								<select id={viewId + '-saved-workflow'} bind:value={pipelineWorkflowId}
+									onchange={() => seedSavedWorkflowInputs(pipelineWorkflowId)}
+									class="w-full rounded-md border border-input bg-background px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-ring">
+									{#each availableWorkflows as wf}
+										<option value={wf.id}>{wf.name}</option>
+									{/each}
+								</select>
+							{/if}
+						</div>
+						{#if selectedPipelineWorkflowInputs.length > 0}
+							<div class="space-y-2.5 rounded-lg border border-border/70 bg-secondary/20 p-3" data-saved-workflow-inputs>
+								<div class="text-[11px] font-medium uppercase tracking-wide text-muted-foreground">Workflow inputs</div>
+								{#each selectedPipelineWorkflowInputs as [name, spec] (name)}
+									<div>
+										<label class="mb-1 block text-xs text-muted-foreground" for={`${viewId}-wf-input-${name}`}>
+											{savedWorkflowInputLabel(name)}{#if spec.required && spec.default === undefined}<span class="text-destructive"> *</span>{/if}
+										</label>
+										{#if spec.type === 'agent'}
+											<select
+												id={`${viewId}-wf-input-${name}`}
+												aria-label={`Workflow input ${name}`}
+												value={pipelineWorkflowInputs[name] ?? ''}
+												onchange={(event) => { pipelineWorkflowInputs = { ...pipelineWorkflowInputs, [name]: event.currentTarget.value }; }}
+												required={Boolean(spec.required && spec.default === undefined)}
+												class="w-full rounded-md border border-input bg-background px-2.5 py-1.5 text-xs focus:outline-none focus:ring-1 focus:ring-ring"
+											>
+												<option value="">Select agent</option>
+												{#each agentList as agent}
+													<option value={agent.id}>{agent.title || agent.name}</option>
+												{/each}
+											</select>
+										{:else if spec.type === 'boolean'}
+											<select
+												id={`${viewId}-wf-input-${name}`}
+												aria-label={`Workflow input ${name}`}
+												value={pipelineWorkflowInputs[name] ?? ''}
+												onchange={(event) => { pipelineWorkflowInputs = { ...pipelineWorkflowInputs, [name]: event.currentTarget.value }; }}
+												required={Boolean(spec.required && spec.default === undefined)}
+												class="w-full rounded-md border border-input bg-background px-2.5 py-1.5 text-xs focus:outline-none focus:ring-1 focus:ring-ring"
+											>
+												<option value="">{spec.default !== undefined ? `Default (${String(spec.default)})` : 'Select value'}</option>
+												<option value="true">Yes</option>
+												<option value="false">No</option>
+											</select>
+										{:else if spec.type === 'number'}
+											<input
+												id={`${viewId}-wf-input-${name}`}
+												type="number"
+												step="any"
+												aria-label={`Workflow input ${name}`}
+												value={pipelineWorkflowInputs[name] ?? ''}
+												oninput={(event) => { pipelineWorkflowInputs = { ...pipelineWorkflowInputs, [name]: event.currentTarget.value }; }}
+												required={Boolean(spec.required && spec.default === undefined)}
+												placeholder={spec.description || ''}
+												class="w-full rounded-md border border-input bg-background px-2.5 py-1.5 text-xs focus:outline-none focus:ring-1 focus:ring-ring"
+											/>
+										{:else if spec.type === 'json'}
+											<textarea
+												id={`${viewId}-wf-input-${name}`}
+												rows="3"
+												aria-label={`Workflow input ${name}`}
+												value={pipelineWorkflowInputs[name] ?? ''}
+												oninput={(event) => { pipelineWorkflowInputs = { ...pipelineWorkflowInputs, [name]: event.currentTarget.value }; }}
+												required={Boolean(spec.required && spec.default === undefined)}
+												placeholder={spec.description || '{}'}
+												class="w-full rounded-md border border-input bg-background px-2.5 py-1.5 font-mono text-xs focus:outline-none focus:ring-1 focus:ring-ring resize-y"
+											></textarea>
+										{:else}
+											<input
+												id={`${viewId}-wf-input-${name}`}
+												type="text"
+												aria-label={`Workflow input ${name}`}
+												value={pipelineWorkflowInputs[name] ?? ''}
+												oninput={(event) => { pipelineWorkflowInputs = { ...pipelineWorkflowInputs, [name]: event.currentTarget.value }; }}
+												required={Boolean(spec.required && spec.default === undefined)}
+												placeholder={spec.description || ''}
+												class="w-full rounded-md border border-input bg-background px-2.5 py-1.5 text-xs focus:outline-none focus:ring-1 focus:ring-ring"
+											/>
+										{/if}
+										{#if spec.description}<p class="mt-0.5 text-[11px] text-muted-foreground">{spec.description}</p>{/if}
+									</div>
+								{/each}
+							</div>
+						{/if}
+					{/if}
+
+					{#if activeThread}
+						<label class="flex cursor-pointer items-center gap-2 text-xs text-muted-foreground">
+							<input type="checkbox" bind:checked={pipelineHandoff} class="accent-primary" />
+							<span>Seed first stage with context from <strong class="font-medium text-foreground">{activeThread.title}</strong></span>
+						</label>
+					{/if}
+
+					<div class="flex gap-2">
+						<button type="submit"
+							class="rounded-md bg-primary px-3 py-1.5 text-xs font-medium text-primary-foreground hover:bg-primary/90">
+							{pipelineSaving ? 'Starting…' : 'Start pipeline'}
+						</button>
+						<button type="button" onclick={() => pipelineDialog?.close()}
 							class="rounded-md border border-border px-3 py-1.5 text-xs font-medium hover:bg-accent">
 							Cancel
 						</button>
@@ -2600,7 +3506,9 @@
 						</div>
 					{/if}
 					<div class="flex flex-wrap items-center gap-2 text-[11px] text-muted-foreground">
-						<span class="rounded-full border border-border bg-secondary/40 px-2 py-1">{forkSourceTask ? 'Forked Agent session' : startsFreshConversation() ? 'Fresh Agent session' : 'Continues Agent session'}</span>
+						<span class="rounded-full border border-border bg-secondary/40 px-2 py-1">{activeThreadForkSource ? 'Forked thread' : forkSourceTask ? 'Forked Agent session' : startsFreshConversation() ? 'Fresh Agent session' : 'Continues Agent session'}</span>
+						{#if activeThreadForkSource}<button type="button" data-fork-source-thread-link onclick={() => void selectThread(activeThreadForkSource.id)} class="rounded-full border border-primary/30 bg-primary/5 px-2 py-1 text-primary hover:bg-primary/10">Forked from {activeThreadForkSource.title}</button>{/if}
+						{#if activeThreadHandoffSource}<button type="button" data-handoff-source-thread-link onclick={() => void selectThread(activeThreadHandoffSource.id)} class="rounded-full border border-primary/30 bg-primary/5 px-2 py-1 text-primary hover:bg-primary/10">Handed off from {activeThreadHandoffSource.title}</button>{/if}
 						{#if forkSourceTask}<a href="/tasks/{forkSourceTask.id}" data-fork-source-link class="rounded-full border border-primary/30 bg-primary/5 px-2 py-1 text-primary hover:bg-primary/10">Forked from {forkSourceTask.title}</a>{/if}
 						{#if task.conversation_id}<a href="/conversations/{task.conversation_id}" class="rounded-full border border-primary/30 bg-primary/5 px-2 py-1 text-primary hover:bg-primary/10">Linked conversation</a>{/if}
 						{#if task.depends_on && task.depends_on.length > 0}<span>Continues its dependency</span>{/if}
@@ -2664,11 +3572,11 @@
 												<summary class="min-h-8 cursor-pointer content-center font-medium text-destructive">{authenticationRequired ? (authenticatedAttemptId === item.attempt.id ? 'Signed in' : 'Sign-in required') : 'Turn failed'}</summary>
 												<p class="max-h-40 overflow-auto whitespace-pre-wrap px-2 py-1 text-muted-foreground [overflow-wrap:anywhere]">{item.attempt.error_message}</p>
 											</details>
-											{#if authenticationRequired && task.agent_id}
+											{#if authenticationRequired && activeAgentId}
 												{#if authenticatedAttemptId === item.attempt.id}
-													{#if !platformManaged}<button type="button" onclick={() => updateStatus('in_progress')} disabled={statusUpdating} class="min-h-8 px-2 text-primary underline">Retry task</button>{/if}
+													{#if !platformManaged}<button type="button" onclick={() => updateStatus('in_progress', false, scopedThreadId())} disabled={statusUpdating} class="min-h-8 px-2 text-primary underline">Retry task</button>{/if}
 												{:else}
-													<button type="button" onclick={() => signInAgentId = task?.agent_id ?? null} class="min-h-8 px-2 text-primary underline">Sign in</button>
+													<button type="button" onclick={() => signInAgentId = activeAgentId} class="min-h-8 px-2 text-primary underline">Sign in</button>
 												{/if}
 											{/if}
 											<button type="button" onclick={dismissAttemptError} disabled={dismissingAttemptError} aria-label="Dismiss attempt error" class="flex h-8 w-8 shrink-0 items-center justify-center rounded text-muted-foreground hover:bg-accent"><X size={14} /></button>
@@ -2989,9 +3897,9 @@
 				{:else}
 					<!-- Message input -->
 					<div class="shrink-0 border-t border-border bg-background px-3 pb-4 pt-3 sm:px-6 sm:pb-5 sm:pt-4">
-						{#if task.status === 'waiting_for_input'}
+						{#if (activeThread?.status ?? task.status) === 'waiting_for_input'}
 							<div class="text-xs text-orange-400 mb-2">The agent needs additional input</div>
-						{:else if !task.agent_id}
+						{:else if !activeAgentId}
 							<div class="text-xs text-muted-foreground mb-2">Assign an agent before sending a message</div>
 						{/if}
 						<div bind:this={composerEl} class="ai-card relative transition-all focus-within:ring-1 focus-within:ring-primary/35">
@@ -3015,7 +3923,7 @@
 								</div>
 							{/if}
 
-							{#if modelMenuOpen && task.agent_id}
+							{#if modelMenuOpen && activeAgentId}
 								<div class="ai-raised absolute bottom-full left-0 right-0 z-30 mb-2 max-h-[65vh] overflow-y-auto p-2 sm:right-auto sm:w-80" data-model-picker aria-busy={configUpdating}>
 									{#if configUpdating}<div class="px-2 py-1 text-xs text-muted-foreground" role="status">Updating model settings…</div>{/if}
 									{#if configNotice}<div class="px-2 py-1 text-xs text-muted-foreground" role="status">{configNotice}</div>{/if}
@@ -3088,20 +3996,20 @@
 								placeholder={messagePlaceholder}
 								rows={2}
 								class="max-h-32 w-full resize-none rounded-xl bg-transparent px-4 pb-1 pt-3 text-sm text-foreground placeholder:text-muted-foreground focus:outline-none"
-								disabled={messageSending || interrupting || !task.agent_id || composerBlockedByElicitation}
+								disabled={messageSending || interrupting || !activeAgentId || composerBlockedByElicitation}
 							></textarea>
 							{#if messageAttachmentError}<div class="px-4 pb-1 text-xs text-destructive">{messageAttachmentError}</div>{/if}
 
 							<div class="flex min-h-9 items-center gap-2 px-3 pb-2">
 								<input bind:this={messageImageInput} type="file" multiple onchange={handleMessageImageInput} class="hidden" />
 								<button type="button" onclick={() => messageImageInput?.click()}
-									disabled={messageSending || interrupting || !task.agent_id || composerBlockedByElicitation || messageAttachments.length >= MAX_IMAGE_ATTACHMENTS}
+									disabled={messageSending || interrupting || !activeAgentId || composerBlockedByElicitation || messageAttachments.length >= MAX_IMAGE_ATTACHMENTS}
 									aria-label="Attach files" title="Attach files (you can also paste images)"
 									class="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg text-muted-foreground transition-colors hover:bg-accent hover:text-foreground disabled:opacity-30">
 									<svg class="h-4 w-4" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="m21.44 11.05-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48" /></svg>
 								</button>
-								{#key taskId}<DictationButton bind:error={dictationError} disabled={messageSending || interrupting || !task.agent_id || composerBlockedByElicitation} ontranscript={(text) => { messageInput = messageInput.trimEnd() ? `${messageInput.trimEnd()} ${text}` : text; composerEl?.querySelector<HTMLTextAreaElement>('textarea')?.focus(); }} />{/key}
-								{#if task.agent_id}
+								{#key taskId}<DictationButton bind:error={dictationError} disabled={messageSending || interrupting || !activeAgentId || composerBlockedByElicitation} ontranscript={(text) => { messageInput = messageInput.trimEnd() ? `${messageInput.trimEnd()} ${text}` : text; composerEl?.querySelector<HTMLTextAreaElement>('textarea')?.focus(); }} />{/key}
+								{#if activeAgentId}
 									<div class="flex min-w-0 flex-1 items-center gap-3 overflow-x-auto scrollbar-hide">
 										{#each otherConfigOptions as option}
 											{#if option.type === 'boolean'}
@@ -3121,7 +4029,7 @@
 											{/if}
 										{/each}
 
-										{#if task.agent_id}
+										{#if activeAgentId}
 											<button type="button" onclick={toggleModelMenu} aria-expanded={modelMenuOpen} title="Model and reasoning effort"
 												class="flex shrink-0 items-center gap-1 py-1 text-xs text-muted-foreground transition-colors hover:text-foreground">
 												<span>{modelOption ? selectedChoiceName(modelOption) : 'Model settings'}{Object.keys(controlSnapshot?.pending ?? {}).length ? ' (pending)' : ''}</span>
@@ -3151,7 +4059,7 @@
 								<button
 									onclick={() => sendTaskMessage()}
 									aria-label="Send message"
-									disabled={(!messageInput.trim() && messageAttachments.length === 0) || messageSending || interrupting || configUpdating || !task.agent_id || composerBlockedByElicitation}
+									disabled={(!messageInput.trim() && messageAttachments.length === 0) || messageSending || interrupting || configUpdating || !activeAgentId || composerBlockedByElicitation}
 								class="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-primary text-primary-foreground transition-[background-color,transform] hover:bg-primary/90 enabled:active:scale-95 disabled:cursor-not-allowed disabled:opacity-30"
 							>
 								<svg class="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><path stroke-linecap="round" stroke-linejoin="round" d="M12 19V5M5 12l7-7 7 7" /></svg>

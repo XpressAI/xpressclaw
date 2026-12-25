@@ -267,13 +267,33 @@ impl TaskConversation {
         let conn = self.db.conn();
         let tx =
             rusqlite::Transaction::new_unchecked(&conn, rusqlite::TransactionBehavior::Immediate)?;
-        TaskQueue::ensure_locally_scheduled(&tx, task_id)?;
+        let result = Self::add_user_message_for_thread_with_attachments_and_enqueue_in_transaction(
+            &tx,
+            task_id,
+            thread_id,
+            agent_id,
+            content,
+            attachments,
+        )?;
+        tx.commit()?;
+        Ok(result)
+    }
+
+    pub(crate) fn add_user_message_for_thread_with_attachments_and_enqueue_in_transaction(
+        tx: &rusqlite::Transaction<'_>,
+        task_id: &str,
+        thread_id: Option<&str>,
+        agent_id: Option<&str>,
+        content: &str,
+        attachments: &[DecodedImageAttachment],
+    ) -> Result<(TaskMessage, Option<QueueItem>)> {
+        TaskQueue::ensure_locally_scheduled(tx, task_id)?;
         let resolved_thread_id =
             crate::tasks::threads::TaskThreadManager::resolve_thread_id_in_transaction(
-                &tx, task_id, thread_id,
+                tx, task_id, thread_id,
             )?;
         let message = Self::insert_message_in_transaction(
-            &tx,
+            tx,
             task_id,
             "user",
             content,
@@ -288,7 +308,7 @@ impl TaskConversation {
         let continuation = agent_id
             .map(|agent_id| {
                 TaskQueue::enqueue_continuation_for_thread_message_in_transaction(
-                    &tx,
+                    tx,
                     task_id,
                     &resolved_thread_id,
                     agent_id,
@@ -298,7 +318,6 @@ impl TaskConversation {
             })
             .transpose()?
             .flatten();
-        tx.commit()?;
         Ok((message, continuation))
     }
 

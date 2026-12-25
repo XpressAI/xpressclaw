@@ -6,6 +6,18 @@ use crate::error::{Error, Result};
 
 use super::context;
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkflowTaskMode {
+    /// Default (ADR-050): run sequential `step` nodes as `workflow_step`
+    /// Threads inside a single shared Task, updating `tasks.stage` on each
+    /// step so sharing one Task link shows the full pipeline history.
+    #[default]
+    Threads,
+    /// Legacy mode: create an independent standalone Task per step.
+    SeparateTasks,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WorkflowDefinition {
     pub name: String,
@@ -13,6 +25,8 @@ pub struct WorkflowDefinition {
     pub description: Option<String>,
     #[serde(default = "default_version")]
     pub version: u32,
+    #[serde(default)]
+    pub task_mode: WorkflowTaskMode,
     #[serde(default)]
     pub trigger: Option<WorkflowTrigger>,
     /// Optional recurring schedule. Manual runs are always available; this
@@ -139,6 +153,10 @@ pub struct Step {
     /// take precedence so dependent steps can deliberately continue context.
     #[serde(default)]
     pub new_session: bool,
+    /// Opt this individual step out of single-task Thread mode so it creates a
+    /// standalone Task instead of a `workflow_step` Thread inside the shared Task.
+    #[serde(default)]
+    pub separate_task: bool,
     #[serde(default)]
     pub procedure: Option<String>,
     #[serde(default)]
@@ -184,6 +202,20 @@ fn default_step_type() -> String {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PipelineStageSpec {
+    pub label: String,
+    pub agent_id: String,
+    #[serde(default)]
+    pub prompt: String,
+    #[serde(default = "default_pipeline_new_session")]
+    pub new_session: bool,
+}
+
+fn default_pipeline_new_session() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct OutputSchema {
     #[serde(rename = "type", default)]
     pub output_type: Option<String>,
@@ -221,6 +253,153 @@ impl WorkflowDefinition {
     pub fn to_yaml(&self) -> Result<String> {
         serde_yaml::to_string(self)
             .map_err(|e| Error::Workflow(format!("YAML serialize error: {e}")))
+    }
+
+    /// Build a lightweight multi-stage sequential pipeline definition that runs
+    /// each stage as a `workflow_step` Thread inside a single Task (ADR-050).
+    pub fn from_pipeline_stages(
+        name: &str,
+        description: Option<String>,
+        stages: &[PipelineStageSpec],
+    ) -> Result<Self> {
+        if stages.is_empty() {
+            return Err(Error::Workflow(
+                "pipeline requires at least one stage".into(),
+            ));
+        }
+        let mut steps = Vec::with_capacity(stages.len());
+        let mut used_ids = HashSet::new();
+        let mut prev_id: Option<String> = None;
+        for (index, stage) in stages.iter().enumerate() {
+            let label = stage.label.trim();
+            if label.is_empty() {
+                return Err(Error::Workflow(format!(
+                    "stage {} requires a non-empty label",
+                    index + 1
+                )));
+            }
+            let agent = stage.agent_id.trim();
+            if agent.is_empty() {
+                return Err(Error::Workflow(format!(
+                    "stage '{label}' requires an agent_id"
+                )));
+            }
+            let base_id: String = label
+                .to_lowercase()
+                .chars()
+                .map(|ch| if ch.is_ascii_alphanumeric() { ch } else { '_' })
+                .collect::<String>()
+                .trim_matches('_')
+                .to_string();
+            let mut step_id = if base_id.is_empty() {
+                format!("stage_{}", index + 1)
+            } else {
+                base_id
+            };
+            while !used_ids.insert(step_id.clone()) {
+                step_id = format!("{step_id}_{}", index + 1);
+            }
+
+            let user_prompt = stage.prompt.trim();
+            let prompt = if let Some(prev) = prev_id.as_deref() {
+                if user_prompt.is_empty() {
+                    format!(
+                        "Continue the task from the previous stage.\n\nPrevious stage output:\n{{{{{prev}.output}}}}"
+                    )
+                } else {
+                    format!("{user_prompt}\n\nPrevious stage output:\n{{{{{prev}.output}}}}")
+                }
+            } else {
+                let mut parts = Vec::new();
+                if !user_prompt.is_empty() {
+                    parts.push(user_prompt.to_string());
+                } else {
+                    parts.push(format!("Execute the {label} stage for this task."));
+                }
+                parts.push(
+                    "Task context: {{task_title}}\n{{task_description}}\n{{handoff_summary}}"
+                        .to_string(),
+                );
+                parts.join("\n\n")
+            };
+
+            steps.push(Step {
+                id: step_id.clone(),
+                step_type: "step".to_string(),
+                label: Some(label.to_string()),
+                agent: Some(agent.to_string()),
+                prompt: Some(prompt),
+                command: None,
+                cwd: None,
+                allow_failure: false,
+                session_config: HashMap::new(),
+                mcp_server: None,
+                mcp_tool: None,
+                mcp_arguments: None,
+                new_session: stage.new_session,
+                separate_task: false,
+                procedure: None,
+                outputs: None,
+                sinks: None,
+                switch_var: None,
+                arms: None,
+                over: None,
+                as_var: None,
+                body: None,
+                target: None,
+                event: None,
+                resource: None,
+                timeout: None,
+                on_timeout: None,
+            });
+            prev_id = Some(step_id);
+        }
+
+        let mut inputs = HashMap::new();
+        inputs.insert(
+            "task_title".to_string(),
+            WorkflowInput {
+                input_type: WorkflowInputType::String,
+                description: Some("Task title or work summary".to_string()),
+                required: true,
+                default: None,
+                primary: false,
+            },
+        );
+        inputs.insert(
+            "task_description".to_string(),
+            WorkflowInput {
+                input_type: WorkflowInputType::String,
+                description: Some("Task requirements and context".to_string()),
+                required: false,
+                default: Some(Value::String(String::new())),
+                primary: false,
+            },
+        );
+        inputs.insert(
+            "handoff_summary".to_string(),
+            WorkflowInput {
+                input_type: WorkflowInputType::String,
+                description: Some("Optional handoff summary from prior work".to_string()),
+                required: false,
+                default: Some(Value::String(String::new())),
+                primary: false,
+            },
+        );
+
+        let mut flows = HashMap::new();
+        flows.insert("main".to_string(), SubWorkflow { color: None, steps });
+        Ok(WorkflowDefinition {
+            name: name.trim().to_string(),
+            description,
+            version: default_version(),
+            task_mode: WorkflowTaskMode::Threads,
+            trigger: None,
+            schedule: None,
+            inputs,
+            variables: HashMap::new(),
+            flows,
+        })
     }
 
     /// Whether this definition depends on the connector runtime that is

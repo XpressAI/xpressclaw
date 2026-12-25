@@ -163,6 +163,7 @@ export function sameWorkspaceTab(tab: WorkspaceTab, route: string): boolean {
 	if (tab.kind === 'project' && next.kind === 'project') return tab.resourceId === next.resourceId;
 	if (tab.kind === 'agent' && next.kind === 'agent') return tab.resourceId === next.resourceId;
 	if (tab.kind === 'conversation' && next.kind === 'conversation') return tab.resourceId === next.resourceId;
+	if (tab.kind === 'task' && next.kind === 'task') return tab.resourceId === next.resourceId;
 	return tab.path === route;
 }
 

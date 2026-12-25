@@ -67,7 +67,19 @@ pub(super) const ELIGIBLE: &str = "
       JOIN agents exec_agent ON exec_agent.id = q.agent_id
       WHERE th.id = COALESCE(q.thread_id, t.default_thread_id, t.id) AND th.task_id = t.id
         AND th.status NOT IN ('completed', 'cancelled')
-        AND exec_agent.project_id IS t.project_id
+        AND (
+            exec_agent.project_id IS t.project_id
+            OR (
+                th.kind = 'workflow_step'
+                AND EXISTS (
+                    SELECT 1 FROM workflow_step_executions wse
+                    JOIN workflow_instances wi ON wi.id = wse.instance_id
+                    WHERE (wse.id = th.workflow_step_execution_id OR wse.thread_id = th.id)
+                      AND wse.task_id = t.id
+                      AND (wi.project_id IS NULL OR wi.project_id IS exec_agent.project_id)
+                )
+            )
+        )
         AND q.agent_id = CASE
             WHEN th.id = COALESCE(t.default_thread_id, t.id) THEN COALESCE(t.agent_id, th.agent_id)
             ELSE COALESCE(th.agent_id, t.agent_id)

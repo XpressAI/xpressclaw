@@ -1248,7 +1248,12 @@
 		);
 	}
 
-	function spawnTaskNode(task: Task, parentNodeId: string | null = null, center = true) {
+	function spawnTaskNode(
+		task: Task,
+		parentNodeId: string | null = null,
+		center = true,
+		explicitRoute?: string,
+	) {
 		addMenuOpen = false;
 		seenDelegatedTaskIds.add(task.id);
 		const projectId = inferTaskProjectId(task, agentById, conversationById);
@@ -1256,6 +1261,11 @@
 			? nodes.find((node) => node.kind === 'task' && node.taskId === task.parent_task_id)
 			: null;
 		const resolvedParentId = parentTaskNode?.id ?? parentNodeId ?? (projectId ? nodes.find((node) => node.kind === 'project' && node.projectId === projectId)?.id ?? null : null);
+		const targetRoute = explicitRoute ?? `/tasks/${encodeURIComponent(task.id)}`;
+		const existing = nodes.find((node) => node.kind === 'task' && node.taskId === task.id);
+		if (existing && explicitRoute && existing.route !== explicitRoute) {
+			updateNode(existing.id, { route: explicitRoute });
+		}
 		addOrFocusNode(
 			(node) => node.kind === 'task' && node.taskId === task.id,
 			{
@@ -1266,7 +1276,7 @@
 				projectId,
 				parentId: resolvedParentId,
 				edgeLabel: parentTaskNode ? 'delegated' : 'task',
-				route: `/tasks/${encodeURIComponent(task.id)}`,
+				route: targetRoute,
 			},
 			center,
 		);
@@ -1499,8 +1509,12 @@
 		if (desc.kind === 'task' && desc.resourceId) {
 			const task = taskById.get(desc.resourceId);
 			if (task) {
-				spawnTaskNode(task, parentId);
+				spawnTaskNode(task, parentId, true, route);
 				return true;
+			}
+			const existing = nodes.find((node) => node.kind === 'task' && node.taskId === desc.resourceId);
+			if (existing && existing.route !== route) {
+				updateNode(existing.id, { route });
 			}
 			addOrFocusNode(
 				(node) => node.kind === 'task' && node.taskId === desc.resourceId,
@@ -2099,7 +2113,13 @@
 							onOpenEditor={(agentId, filePath, parentId) => spawnToolNode('editor', agentId, parentId, { filePath })}
 						/>
 					{:else if node.route}
-						<WorkspaceContent tab={workspaceTabFor(node.route)} compact={true} />
+						<WorkspaceContent
+							tab={workspaceTabFor(node.route)}
+							compact={true}
+							onRouteChange={(nextRoute) => {
+								if (node.route !== nextRoute) updateNode(node.id, { route: nextRoute });
+							}}
+						/>
 					{/if}
 				</CanvasWindow>
 			{/each}
