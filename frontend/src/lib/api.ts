@@ -1125,6 +1125,8 @@ export interface Task {
 	default_thread_id?: string | null;
 	stage?: string | null;
 	threads?: TaskThread[];
+	thread_count?: number;
+	active_thread_count?: number;
 	created_at: string;
 	updated_at: string;
 	completed_at: string | null;
