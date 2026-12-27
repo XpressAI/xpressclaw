@@ -2154,6 +2154,27 @@ test('links in agent responses open in new windows without changing user links',
 	await expect(rawLinkMessage.locator('a')).toHaveCount(0);
 });
 
+test('the task composer keeps focus after sending so a follow-up can be typed', async ({ page }) => {
+	await mockApi(page);
+	await page.goto(`/tasks/${taskId}`);
+	const composer = page.locator(`#task-message-input-${taskId}`);
+	await composer.fill('First question');
+	await composer.press('Enter');
+	await expect(composer).toHaveValue('');
+	await expect(composer).toBeEditable();
+	await expect(composer).toBeFocused();
+	await page.keyboard.type('Follow-up');
+	await expect(composer).toHaveValue('Follow-up');
+	await page.getByRole('button', { name: 'Send message' }).click();
+	await expect(composer).toHaveValue('');
+	await expect(composer).toBeEditable();
+	await expect(composer).toBeFocused();
+	await page.keyboard.type('Another');
+	await page.getByRole('button', { name: 'Send message' }).press('Enter');
+	await expect(composer).toHaveValue('');
+	await expect(composer).toBeFocused();
+});
+
 test('assistant text selections offer follow-up actions in the task composer', async ({ page }) => {
 	await mockApi(page);
 	await page.goto(`/tasks/${taskId}`);

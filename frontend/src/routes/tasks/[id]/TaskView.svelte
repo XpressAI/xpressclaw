@@ -284,6 +284,7 @@
 	let unsubscribeVisibility: (() => void) | null = null;
 	let messagesEl = $state<HTMLDivElement>();
 	let composerEl = $state<HTMLDivElement>();
+	let composerInput = $state<HTMLTextAreaElement>();
 	let taskViewEl = $state<HTMLDivElement>();
 	let taskViewResizeObserver: ResizeObserver | null = null;
 	const detailsPreferenceKey = 'xpressclaw.task.details.collapsed';
@@ -620,7 +621,7 @@
 			: availableCommands.filter((command) => command.name.toLowerCase().includes(slashCommandQuery!))
 	);
 	let slashMenuOpen = $derived(
-		messageInputFocused && !slashMenuDismissed && slashCommandQuery !== null && availableCommands.length > 0
+		messageInputFocused && !messageSending && !slashMenuDismissed && slashCommandQuery !== null && availableCommands.length > 0
 	);
 	let modelOption = $derived(configOptions.find(isModelOption) ?? null);
 	let modelControlsPending = $derived(controlSnapshot?.model_pending ?? false);
@@ -1138,7 +1139,7 @@
 		messageInput = `${command.name.startsWith('/') ? command.name : `/${command.name}`} `;
 		slashMenuDismissed = false;
 		selectedCommandIndex = 0;
-		setTimeout(() => composerEl?.querySelector<HTMLTextAreaElement>('textarea')?.focus(), 0);
+		setTimeout(() => composerInput?.focus(), 0);
 	}
 
 	function handleSelectionAction(action: string, selection: string) {
@@ -1151,7 +1152,7 @@
 		};
 		const selectionPrompt = `${prompts[action] ?? action}:\n\n> ${selection.replaceAll('\n', '\n> ')}`;
 		messageInput = messageInput.trim() ? `${messageInput.trimEnd()}\n\n${selectionPrompt}` : selectionPrompt;
-		setTimeout(() => composerEl?.querySelector<HTMLTextAreaElement>('textarea')?.focus(), 0);
+		setTimeout(() => composerInput?.focus(), 0);
 	}
 
 	function handleComposerPointerDown(event: PointerEvent) {
@@ -2089,7 +2090,7 @@
 	}
 
 	async function sendTaskMessage(immediate = false) {
-		if ((!messageInput.trim() && messageAttachments.length === 0) || !task || platformManaged || configUpdating || composerBlockedByElicitation) return;
+		if (messageSending || (!messageInput.trim() && messageAttachments.length === 0) || !task || platformManaged || configUpdating || composerBlockedByElicitation) return;
 		const content = messageInput.trim();
 		const attachments = messageAttachments;
 		const sentDraftScope = loadedDraftScope ?? messageDraftScope();
@@ -2098,6 +2099,7 @@
 		messageAttachmentError = '';
 		modelMenuOpen = false;
 		slashMenuDismissed = false;
+		composerInput?.focus();
 		messageSending = true;
 		followLatest = true;
 		showJumpToLatest = false;
@@ -2172,7 +2174,7 @@
 	}
 
 	function handleMessagePaste(event: ClipboardEvent) {
-		if (!shouldHandleImagePaste(event)) return;
+		if (messageSending || !shouldHandleImagePaste(event)) return;
 		event.preventDefault();
 		void pastedImageFiles(event)
 			.then(addMessageImages)
@@ -3983,12 +3985,14 @@
 							<DictationError bind:message={dictationError} />
 							<ImageAttachmentPreviews attachments={messageImagePreviews} onremove={(index) => (messageAttachments = messageAttachments.filter((_, itemIndex) => itemIndex !== index))} />
 
+							<!-- Read-only while sending: disabling a focused box makes the browser drop its focus. -->
 							<textarea
+								bind:this={composerInput}
 								id="task-message-input-{taskId}"
 								bind:value={messageInput}
 								oninput={handleMessageInput}
 								onfocus={() => (messageInputFocused = true)}
-								onblur={() => setTimeout(() => (messageInputFocused = false), 150)}
+								onblur={() => setTimeout(() => (messageInputFocused = document.activeElement === composerInput), 150)}
 								onkeydown={handleMessageKeydown}
 								onpaste={handleMessagePaste}
 								oncompositionstart={() => (composing = true)}
@@ -3996,7 +4000,8 @@
 								placeholder={messagePlaceholder}
 								rows={2}
 								class="max-h-32 w-full resize-none rounded-xl bg-transparent px-4 pb-1 pt-3 text-sm text-foreground placeholder:text-muted-foreground focus:outline-none"
-								disabled={messageSending || interrupting || !activeAgentId || composerBlockedByElicitation}
+								readonly={messageSending}
+								disabled={interrupting || !activeAgentId || composerBlockedByElicitation}
 							></textarea>
 							{#if messageAttachmentError}<div class="px-4 pb-1 text-xs text-destructive">{messageAttachmentError}</div>{/if}
 
@@ -4008,7 +4013,7 @@
 									class="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg text-muted-foreground transition-colors hover:bg-accent hover:text-foreground disabled:opacity-30">
 									<svg class="h-4 w-4" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="m21.44 11.05-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48" /></svg>
 								</button>
-								{#key taskId}<DictationButton bind:error={dictationError} disabled={messageSending || interrupting || !activeAgentId || composerBlockedByElicitation} ontranscript={(text) => { messageInput = messageInput.trimEnd() ? `${messageInput.trimEnd()} ${text}` : text; composerEl?.querySelector<HTMLTextAreaElement>('textarea')?.focus(); }} />{/key}
+								{#key taskId}<DictationButton bind:error={dictationError} disabled={messageSending || interrupting || !activeAgentId || composerBlockedByElicitation} ontranscript={(text) => { messageInput = messageInput.trimEnd() ? `${messageInput.trimEnd()} ${text}` : text; composerInput?.focus(); }} />{/key}
 								{#if activeAgentId}
 									<div class="flex min-w-0 flex-1 items-center gap-3 overflow-x-auto scrollbar-hide">
 										{#each otherConfigOptions as option}
