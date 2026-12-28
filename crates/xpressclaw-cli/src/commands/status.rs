@@ -16,7 +16,14 @@ pub async fn run(port: Option<u16>, instance_dir: Option<PathBuf>) -> anyhow::Re
         .unwrap_or_else(|| instance.root.clone());
     let ca_cert = xpressclaw_server::tls::ca_cert_path(&data_dir);
     let port = port.unwrap_or(saved.port);
-    let api = client::connect_to(saved.bind, port, saved.uses_tls(), Some(&ca_cert)).await?;
+    let api = client::connect_to(
+        saved.bind,
+        port,
+        saved.uses_tls(),
+        Some(&ca_cert),
+        saved.tls_cert_path.as_deref(),
+    )
+    .await?;
 
     // Health
     let health: serde_json::Value = api.get("/health").await?;

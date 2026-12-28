@@ -101,14 +101,25 @@ pub(crate) fn local_ca_cert_path() -> PathBuf {
     data_dir.join("tls").join("ca.crt")
 }
 
-pub(crate) fn with_local_ca_cert(builder: reqwest::ClientBuilder) -> reqwest::ClientBuilder {
-    let ca_path = local_ca_cert_path();
-    if let Ok(pem) = std::fs::read(&ca_path) {
-        if let Ok(cert) = reqwest::Certificate::from_pem(&pem) {
+fn read_local_ca_pem() -> Option<Vec<u8>> {
+    std::fs::read(local_ca_cert_path()).ok()
+}
+
+fn with_ca_cert_bytes(
+    builder: reqwest::ClientBuilder,
+    ca_pem: Option<&[u8]>,
+) -> reqwest::ClientBuilder {
+    if let Some(pem) = ca_pem {
+        if let Ok(cert) = reqwest::Certificate::from_pem(pem) {
             return builder.add_root_certificate(cert);
         }
     }
     builder
+}
+
+pub(crate) fn with_local_ca_cert(builder: reqwest::ClientBuilder) -> reqwest::ClientBuilder {
+    let ca_pem = read_local_ca_pem();
+    with_ca_cert_bytes(builder, ca_pem.as_deref())
 }
 
 fn local_instance_connection() -> LocalInstanceConnection {
@@ -738,8 +749,14 @@ fn is_xpressclaw_health(body: &serde_json::Value) -> bool {
 }
 
 async fn wait_for_server(base_url: &str) -> bool {
-    let client = local_health_client();
+    let mut loaded_ca = read_local_ca_pem();
+    let mut client = local_health_client_with_ca(loaded_ca.as_deref());
     for i in 0..120 {
+        let current_ca = read_local_ca_pem();
+        if current_ca != loaded_ca {
+            loaded_ca = current_ca;
+            client = local_health_client_with_ca(loaded_ca.as_deref());
+        }
         if server_is_ready_with(&client, base_url).await {
             return true;
         }
@@ -757,12 +774,18 @@ async fn server_is_ready(base_url: &str) -> bool {
 }
 
 fn local_health_client() -> reqwest::Client {
-    with_local_ca_cert(
+    let ca_pem = read_local_ca_pem();
+    local_health_client_with_ca(ca_pem.as_deref())
+}
+
+fn local_health_client_with_ca(ca_pem: Option<&[u8]>) -> reqwest::Client {
+    with_ca_cert_bytes(
         reqwest::Client::builder()
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(std::time::Duration::from_millis(250))
             .timeout(std::time::Duration::from_millis(500)),
+        ca_pem,
     )
     .build()
     .expect("failed to build local sidecar health client")

@@ -133,6 +133,46 @@ pub fn ca_cert_path(data_dir: &Path) -> PathBuf {
     data_dir.join(TLS_DIR_NAME).join(CA_CERT_FILE)
 }
 
+/// Extract a certificate-valid DNS hostname from the leaf PEM certificate at
+/// `cert_path`, if present. Prefers an exact DNS SAN over a wildcard SAN
+/// (`*.example.com` is expanded to `xpressclaw.example.com`).
+///
+/// Used by local CLI lifecycle commands when talking to an instance configured
+/// with a DNS-only custom certificate (such as Let's Encrypt or Tailscale) so
+/// TLS hostname verification succeeds while still connecting locally.
+pub fn certificate_dns_hostname(cert_path: &Path) -> Option<String> {
+    let leaf = CertificateDer::pem_file_iter(cert_path)
+        .ok()?
+        .next()?
+        .ok()?;
+    certificate_dns_hostname_from_der(leaf.as_ref())
+}
+
+fn certificate_dns_hostname_from_der(der: &[u8]) -> Option<String> {
+    use x509_parser::extensions::GeneralName;
+    use x509_parser::prelude::{FromDer, X509Certificate};
+
+    let (_, cert) = X509Certificate::from_der(der).ok()?;
+    let mut wildcard_candidate: Option<String> = None;
+
+    if let Ok(Some(san_ext)) = cert.subject_alternative_name() {
+        for name in &san_ext.value.general_names {
+            if let GeneralName::DNSName(raw) = name {
+                let dns = raw.trim().trim_end_matches('.').to_ascii_lowercase();
+                if let Some(rest) = dns.strip_prefix("*.") {
+                    if wildcard_candidate.is_none() && is_valid_dns_san(rest) {
+                        wildcard_candidate = Some(format!("xpressclaw.{rest}"));
+                    }
+                } else if is_valid_dns_san(&dns) {
+                    return Some(dns);
+                }
+            }
+        }
+    }
+
+    wildcard_candidate
+}
+
 /// Initialize TLS for the running server according to `instance`.
 ///
 /// If custom `tls_cert_path` and `tls_key_path` are configured, loads them.
@@ -792,6 +832,46 @@ mod tests {
         assert_eq!(loaded.info.source, TlsSource::Custom);
         assert!(loaded.info.ca_cert_pem.is_none());
         assert!(loaded.info.ca_cert_path.is_none());
+    }
+
+    #[test]
+    fn certificate_dns_hostname_prefers_exact_san_and_expands_wildcard() {
+        let dir = tempfile::tempdir().unwrap();
+
+        let exact_key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).unwrap();
+        let mut exact_params = CertificateParams::new(vec![
+            "*.tailnet.example".to_string(),
+            "mybox.tailnet.example".to_string(),
+        ])
+        .unwrap();
+        exact_params.is_ca = IsCa::NoCa;
+        let exact_cert = exact_params.self_signed(&exact_key).unwrap();
+        let exact_path = dir.path().join("exact.pem");
+        std::fs::write(&exact_path, exact_cert.pem()).unwrap();
+        assert_eq!(
+            certificate_dns_hostname(&exact_path).as_deref(),
+            Some("mybox.tailnet.example")
+        );
+
+        let wild_key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).unwrap();
+        let mut wild_params =
+            CertificateParams::new(vec!["*.tailnet.example".to_string()]).unwrap();
+        wild_params.is_ca = IsCa::NoCa;
+        let wild_cert = wild_params.self_signed(&wild_key).unwrap();
+        let wild_path = dir.path().join("wild.pem");
+        std::fs::write(&wild_path, wild_cert.pem()).unwrap();
+        assert_eq!(
+            certificate_dns_hostname(&wild_path).as_deref(),
+            Some("xpressclaw.tailnet.example")
+        );
+
+        let ip_key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).unwrap();
+        let mut ip_params = CertificateParams::default();
+        ip_params.subject_alt_names = vec![SanType::IpAddress(IpAddr::V4(Ipv4Addr::LOCALHOST))];
+        let ip_cert = ip_params.self_signed(&ip_key).unwrap();
+        let ip_path = dir.path().join("ip.pem");
+        std::fs::write(&ip_path, ip_cert.pem()).unwrap();
+        assert!(certificate_dns_hostname(&ip_path).is_none());
     }
 
     #[test]

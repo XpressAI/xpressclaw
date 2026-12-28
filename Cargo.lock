@@ -8293,13 +8293,16 @@ name = "xpressclaw-cli"
 version = "0.6.0"
 dependencies = [
  "anyhow",
+ "axum",
  "chrono",
  "clap",
+ "rcgen",
  "reqwest 0.12.28",
  "serde",
  "serde_json",
  "tempfile",
  "tokio",
+ "tokio-util",
  "tracing",
  "tracing-subscriber",
  "urlencoding",
@@ -8401,6 +8404,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "uuid",
+ "x509-parser",
  "xpressclaw-core",
  "zeroize",
 ]

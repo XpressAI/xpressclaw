@@ -26,9 +26,15 @@ pub async fn run(
 
     // Sessions have no persistent processes to stop. A graceful server
     // shutdown cancels and removes any active short-lived worker containers.
-    if client::connect_to(saved.bind, port, saved.uses_tls(), Some(&ca_cert))
-        .await
-        .is_ok()
+    if client::connect_to(
+        saved.bind,
+        port,
+        saved.uses_tls(),
+        Some(&ca_cert),
+        saved.tls_cert_path.as_deref(),
+    )
+    .await
+    .is_ok()
     {
         println!("Stopping the control plane and active ACP workers...");
     }
