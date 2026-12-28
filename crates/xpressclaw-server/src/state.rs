@@ -76,6 +76,8 @@ pub struct AppState {
     /// Listener/authentication values effective for this running process.
     /// Saved configuration may differ until the next restart.
     pub effective_instance: Arc<InstanceConfig>,
+    /// Active TLS runtime metadata when the public listener serves HTTPS.
+    pub tls_info: Arc<RwLock<Option<crate::tls::TlsRuntimeInfo>>>,
     /// Process-local browser sessions and credential verifier/token.
     pub auth: Arc<InstanceAuth>,
     /// Runtime synchronization status for the XpressClaw Mobile relay.
@@ -175,6 +177,7 @@ impl AppState {
             project_sync_lock: Arc::new(tokio::sync::Mutex::new(())),
             collaboration_lifecycle_lock: Arc::new(tokio::sync::Mutex::new(())),
             effective_instance: Arc::new(effective_instance),
+            tls_info: Arc::new(RwLock::new(None)),
             auth,
             mobile_status: Arc::new(RwLock::new(crate::mobile::MobileSyncStatus::default())),
             mobile_wakeup: Arc::new(tokio::sync::Notify::new()),
@@ -184,6 +187,16 @@ impl AppState {
     /// Read the current config.
     pub fn config(&self) -> Arc<Config> {
         self.config.read().unwrap().clone()
+    }
+
+    /// Read the active public-listener TLS metadata, if HTTPS is enabled.
+    pub fn tls_info(&self) -> Option<crate::tls::TlsRuntimeInfo> {
+        self.tls_info.read().unwrap().clone()
+    }
+
+    /// Record the active public-listener TLS metadata.
+    pub fn set_tls_info(&self, info: Option<crate::tls::TlsRuntimeInfo>) {
+        *self.tls_info.write().unwrap() = info;
     }
 
     /// Read the current LLM router.

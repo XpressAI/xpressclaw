@@ -1991,12 +1991,14 @@ async fn read_bounded_json<T: serde::de::DeserializeOwned>(
 }
 
 pub(crate) fn http_client_builder() -> reqwest::ClientBuilder {
-    reqwest::Client::builder()
-        .no_proxy()
-        // A malicious or misconfigured profile endpoint must not redirect a
-        // credential-bearing ticket request to another origin.
-        .redirect(reqwest::redirect::Policy::none())
-        .connect_timeout(Duration::from_secs(4))
+    crate::with_local_ca_cert(
+        reqwest::Client::builder()
+            .no_proxy()
+            // A malicious or misconfigured profile endpoint must not redirect a
+            // credential-bearing ticket request to another origin.
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(Duration::from_secs(4)),
+    )
 }
 
 pub(crate) fn http_client() -> Result<reqwest::Client, String> {

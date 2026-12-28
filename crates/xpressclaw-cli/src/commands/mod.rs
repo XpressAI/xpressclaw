@@ -9,6 +9,7 @@ mod init;
 mod instance;
 mod status;
 mod sync;
+mod tls;
 mod up;
 
 #[derive(Subcommand)]
@@ -46,6 +47,14 @@ pub enum Command {
         #[arg(long)]
         allow_insecure_remote: bool,
 
+        /// Force HTTPS (using the local Root CA or configured cert/key) even on loopback
+        #[arg(long, conflicts_with = "no_tls")]
+        tls: bool,
+
+        /// Disable built-in HTTPS and serve plain HTTP (e.g. behind a TLS reverse proxy)
+        #[arg(long, conflicts_with = "tls")]
+        no_tls: bool,
+
         /// Read the detached-launcher startup handshake from stdin
         #[arg(long, hide = true)]
         startup_token_stdin: bool,
@@ -82,6 +91,12 @@ pub enum Command {
         #[command(subcommand)]
         command: sync::SyncCommand,
     },
+
+    /// Inspect or trust XpressClaw's local HTTPS Root CA certificate
+    Tls {
+        #[command(subcommand)]
+        command: tls::TlsCommand,
+    },
 }
 
 pub async fn run(command: Command) -> anyhow::Result<()> {
@@ -94,6 +109,8 @@ pub async fn run(command: Command) -> anyhow::Result<()> {
             workdir,
             bind,
             allow_insecure_remote,
+            tls,
+            no_tls,
             startup_token_stdin,
         } => {
             up::run(
@@ -103,6 +120,8 @@ pub async fn run(command: Command) -> anyhow::Result<()> {
                 workdir,
                 bind,
                 allow_insecure_remote,
+                tls,
+                no_tls,
                 startup_token_stdin,
             )
             .await
@@ -114,6 +133,7 @@ pub async fn run(command: Command) -> anyhow::Result<()> {
         } => down::run(port, instance, workdir).await,
         Command::Status { port, instance } => status::run(port, instance).await,
         Command::Sync { command } => sync::run(command).await,
+        Command::Tls { command } => tls::run(command).await,
     }
 }
 

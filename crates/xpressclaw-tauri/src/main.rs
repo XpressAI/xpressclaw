@@ -36,7 +36,14 @@ struct LocalInstanceConnection {
 #[derive(Default, Deserialize)]
 #[serde(default)]
 struct DesktopYaml {
+    system: DesktopSystem,
     instance: DesktopListener,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct DesktopSystem {
+    data_dir: Option<PathBuf>,
 }
 
 #[derive(Deserialize)]
@@ -44,6 +51,17 @@ struct DesktopYaml {
 struct DesktopListener {
     bind: IpAddr,
     port: u16,
+    tls: xpressclaw_core::config::TlsMode,
+}
+
+impl DesktopListener {
+    fn uses_tls(&self) -> bool {
+        match self.tls {
+            xpressclaw_core::config::TlsMode::Auto => !self.bind.is_loopback(),
+            xpressclaw_core::config::TlsMode::Enabled => true,
+            xpressclaw_core::config::TlsMode::Disabled => false,
+        }
+    }
 }
 
 impl Default for DesktopListener {
@@ -51,6 +69,7 @@ impl Default for DesktopListener {
         Self {
             bind: IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
             port: DEFAULT_PORT,
+            tls: xpressclaw_core::config::TlsMode::Auto,
         }
     }
 }
@@ -61,9 +80,9 @@ fn local_instance_root() -> PathBuf {
         .join(".xpressclaw")
 }
 
-fn local_instance_connection() -> LocalInstanceConnection {
+fn read_desktop_yaml() -> DesktopYaml {
     let config_path = local_instance_root().join("xpressclaw.yaml");
-    let saved = match std::fs::read_to_string(&config_path) {
+    match std::fs::read_to_string(&config_path) {
         Ok(yaml) => serde_yaml::from_str::<DesktopYaml>(&yaml).unwrap_or_else(|error| {
             warn!(path = %config_path.display(), %error, "could not read the saved Desktop listener; using safe defaults");
             DesktopYaml::default()
@@ -73,14 +92,35 @@ fn local_instance_connection() -> LocalInstanceConnection {
             warn!(path = %config_path.display(), %error, "could not read the saved Desktop listener; using safe defaults");
             DesktopYaml::default()
         }
-    };
+    }
+}
+
+pub(crate) fn local_ca_cert_path() -> PathBuf {
+    let saved = read_desktop_yaml();
+    let data_dir = saved.system.data_dir.unwrap_or_else(local_instance_root);
+    data_dir.join("tls").join("ca.crt")
+}
+
+pub(crate) fn with_local_ca_cert(builder: reqwest::ClientBuilder) -> reqwest::ClientBuilder {
+    let ca_path = local_ca_cert_path();
+    if let Ok(pem) = std::fs::read(&ca_path) {
+        if let Ok(cert) = reqwest::Certificate::from_pem(&pem) {
+            return builder.add_root_certificate(cert);
+        }
+    }
+    builder
+}
+
+fn local_instance_connection() -> LocalInstanceConnection {
+    let saved = read_desktop_yaml();
     let port = std::env::var("XPRESSCLAW_PORT")
         .ok()
         .and_then(|value| value.parse().ok())
         .unwrap_or(saved.instance.port);
+    let uses_tls = saved.instance.uses_tls();
     LocalInstanceConnection {
         port,
-        url: listener_client_url(saved.instance.bind, port),
+        url: listener_client_url(saved.instance.bind, port, uses_tls),
     }
 }
 
@@ -88,15 +128,16 @@ pub(crate) fn local_server_port() -> u16 {
     local_instance_connection().port
 }
 
-fn listener_client_url(bind: IpAddr, port: u16) -> String {
+fn listener_client_url(bind: IpAddr, port: u16, uses_tls: bool) -> String {
+    let scheme = if uses_tls { "https" } else { "http" };
     match bind {
-        IpAddr::V4(address) if address.is_unspecified() => format!("http://localhost:{port}"),
+        IpAddr::V4(address) if address.is_unspecified() => format!("{scheme}://localhost:{port}"),
         IpAddr::V4(address) if address == std::net::Ipv4Addr::LOCALHOST => {
-            format!("http://localhost:{port}")
+            format!("{scheme}://localhost:{port}")
         }
-        IpAddr::V4(address) => format!("http://{address}:{port}"),
-        IpAddr::V6(address) if address.is_unspecified() => format!("http://[::1]:{port}"),
-        IpAddr::V6(address) => format!("http://[{address}]:{port}"),
+        IpAddr::V4(address) => format!("{scheme}://{address}:{port}"),
+        IpAddr::V6(address) if address.is_unspecified() => format!("{scheme}://[::1]:{port}"),
+        IpAddr::V6(address) => format!("{scheme}://[{address}]:{port}"),
     }
 }
 
@@ -716,13 +757,15 @@ async fn server_is_ready(base_url: &str) -> bool {
 }
 
 fn local_health_client() -> reqwest::Client {
-    reqwest::Client::builder()
-        .no_proxy()
-        .redirect(reqwest::redirect::Policy::none())
-        .connect_timeout(std::time::Duration::from_millis(250))
-        .timeout(std::time::Duration::from_millis(500))
-        .build()
-        .expect("failed to build local sidecar health client")
+    with_local_ca_cert(
+        reqwest::Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(std::time::Duration::from_millis(250))
+            .timeout(std::time::Duration::from_millis(500)),
+    )
+    .build()
+    .expect("failed to build local sidecar health client")
 }
 
 async fn server_is_ready_with(client: &reqwest::Client, base_url: &str) -> bool {
@@ -783,16 +826,24 @@ mod tests {
     #[test]
     fn listener_urls_turn_wildcards_into_reachable_local_addresses() {
         assert_eq!(
-            listener_client_url("0.0.0.0".parse().unwrap(), 8935),
+            listener_client_url("0.0.0.0".parse().unwrap(), 8935, false),
             "http://localhost:8935"
         );
         assert_eq!(
-            listener_client_url("::".parse().unwrap(), 9443),
+            listener_client_url("0.0.0.0".parse().unwrap(), 8935, true),
+            "https://localhost:8935"
+        );
+        assert_eq!(
+            listener_client_url("::".parse().unwrap(), 9443, false),
             "http://[::1]:9443"
         );
         assert_eq!(
-            listener_client_url("100.64.0.8".parse().unwrap(), 9000),
-            "http://100.64.0.8:9000"
+            listener_client_url("::".parse().unwrap(), 9443, true),
+            "https://[::1]:9443"
+        );
+        assert_eq!(
+            listener_client_url("100.64.0.8".parse().unwrap(), 9000, true),
+            "https://100.64.0.8:9000"
         );
     }
 
