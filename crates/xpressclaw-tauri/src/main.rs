@@ -10,8 +10,9 @@ mod profiles;
 mod titlebar;
 mod tray;
 
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::path::PathBuf;
 use std::sync::Mutex;
-use std::{net::IpAddr, path::PathBuf};
 
 use serde::Deserialize;
 use tauri::Manager;
@@ -52,6 +53,7 @@ struct DesktopListener {
     bind: IpAddr,
     port: u16,
     tls: xpressclaw_core::config::TlsMode,
+    tls_cert_path: Option<PathBuf>,
 }
 
 impl DesktopListener {
@@ -62,15 +64,40 @@ impl DesktopListener {
             xpressclaw_core::config::TlsMode::Disabled => false,
         }
     }
+
+    fn effective_port(&self) -> u16 {
+        std::env::var("XPRESSCLAW_PORT")
+            .ok()
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(self.port)
+    }
+
+    fn cert_hostname(&self) -> Option<String> {
+        if !self.uses_tls() {
+            return None;
+        }
+        self.tls_cert_path
+            .as_deref()
+            .and_then(xpressclaw_core::tls::certificate_dns_hostname)
+    }
 }
 
 impl Default for DesktopListener {
     fn default() -> Self {
         Self {
-            bind: IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+            bind: IpAddr::V4(Ipv4Addr::LOCALHOST),
             port: DEFAULT_PORT,
             tls: xpressclaw_core::config::TlsMode::Auto,
+            tls_cert_path: None,
         }
+    }
+}
+
+fn reachable_local_ip(bind: IpAddr) -> IpAddr {
+    match bind {
+        IpAddr::V4(address) if address.is_unspecified() => IpAddr::V4(Ipv4Addr::LOCALHOST),
+        IpAddr::V6(address) if address.is_unspecified() => IpAddr::V6(Ipv6Addr::LOCALHOST),
+        address => address,
     }
 }
 
@@ -105,33 +132,42 @@ fn read_local_ca_pem() -> Option<Vec<u8>> {
     std::fs::read(local_ca_cert_path()).ok()
 }
 
-fn with_ca_cert_bytes(
-    builder: reqwest::ClientBuilder,
+fn with_local_tls_settings(
+    mut builder: reqwest::ClientBuilder,
     ca_pem: Option<&[u8]>,
 ) -> reqwest::ClientBuilder {
     if let Some(pem) = ca_pem {
         if let Ok(cert) = reqwest::Certificate::from_pem(pem) {
-            return builder.add_root_certificate(cert);
+            builder = builder.add_root_certificate(cert);
         }
+    }
+    let saved = read_desktop_yaml();
+    if let Some(hostname) = saved.instance.cert_hostname() {
+        let port = saved.instance.effective_port();
+        let addr = SocketAddr::new(reachable_local_ip(saved.instance.bind), port);
+        builder = builder.resolve(&hostname, addr);
     }
     builder
 }
 
 pub(crate) fn with_local_ca_cert(builder: reqwest::ClientBuilder) -> reqwest::ClientBuilder {
     let ca_pem = read_local_ca_pem();
-    with_ca_cert_bytes(builder, ca_pem.as_deref())
+    with_local_tls_settings(builder, ca_pem.as_deref())
 }
 
 fn local_instance_connection() -> LocalInstanceConnection {
     let saved = read_desktop_yaml();
-    let port = std::env::var("XPRESSCLAW_PORT")
-        .ok()
-        .and_then(|value| value.parse().ok())
-        .unwrap_or(saved.instance.port);
+    let port = saved.instance.effective_port();
     let uses_tls = saved.instance.uses_tls();
+    let cert_hostname = saved.instance.cert_hostname();
     LocalInstanceConnection {
         port,
-        url: listener_client_url(saved.instance.bind, port, uses_tls),
+        url: listener_client_url(
+            saved.instance.bind,
+            port,
+            uses_tls,
+            cert_hostname.as_deref(),
+        ),
     }
 }
 
@@ -139,11 +175,21 @@ pub(crate) fn local_server_port() -> u16 {
     local_instance_connection().port
 }
 
-fn listener_client_url(bind: IpAddr, port: u16, uses_tls: bool) -> String {
+fn listener_client_url(
+    bind: IpAddr,
+    port: u16,
+    uses_tls: bool,
+    cert_hostname: Option<&str>,
+) -> String {
+    if uses_tls {
+        if let Some(hostname) = cert_hostname {
+            return format!("https://{hostname}:{port}");
+        }
+    }
     let scheme = if uses_tls { "https" } else { "http" };
     match bind {
         IpAddr::V4(address) if address.is_unspecified() => format!("{scheme}://localhost:{port}"),
-        IpAddr::V4(address) if address == std::net::Ipv4Addr::LOCALHOST => {
+        IpAddr::V4(address) if address == Ipv4Addr::LOCALHOST => {
             format!("{scheme}://localhost:{port}")
         }
         IpAddr::V4(address) => format!("{scheme}://{address}:{port}"),
@@ -779,7 +825,7 @@ fn local_health_client() -> reqwest::Client {
 }
 
 fn local_health_client_with_ca(ca_pem: Option<&[u8]>) -> reqwest::Client {
-    with_ca_cert_bytes(
+    with_local_tls_settings(
         reqwest::Client::builder()
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
@@ -849,23 +895,41 @@ mod tests {
     #[test]
     fn listener_urls_turn_wildcards_into_reachable_local_addresses() {
         assert_eq!(
-            listener_client_url("0.0.0.0".parse().unwrap(), 8935, false),
+            listener_client_url("0.0.0.0".parse().unwrap(), 8935, false, None),
             "http://localhost:8935"
         );
         assert_eq!(
-            listener_client_url("0.0.0.0".parse().unwrap(), 8935, true),
+            listener_client_url("0.0.0.0".parse().unwrap(), 8935, true, None),
             "https://localhost:8935"
         );
         assert_eq!(
-            listener_client_url("::".parse().unwrap(), 9443, false),
+            listener_client_url(
+                "0.0.0.0".parse().unwrap(),
+                8935,
+                true,
+                Some("my-mac.tailnet.example")
+            ),
+            "https://my-mac.tailnet.example:8935"
+        );
+        assert_eq!(
+            listener_client_url(
+                "0.0.0.0".parse().unwrap(),
+                8935,
+                false,
+                Some("my-mac.tailnet.example")
+            ),
+            "http://localhost:8935"
+        );
+        assert_eq!(
+            listener_client_url("::".parse().unwrap(), 9443, false, None),
             "http://[::1]:9443"
         );
         assert_eq!(
-            listener_client_url("::".parse().unwrap(), 9443, true),
+            listener_client_url("::".parse().unwrap(), 9443, true, None),
             "https://[::1]:9443"
         );
         assert_eq!(
-            listener_client_url("100.64.0.8".parse().unwrap(), 9000, true),
+            listener_client_url("100.64.0.8".parse().unwrap(), 9000, true, None),
             "https://100.64.0.8:9000"
         );
     }

@@ -237,45 +237,7 @@ pub fn ca_cert_path(data_dir: &Path) -> PathBuf {
     data_dir.join(TLS_DIR_NAME).join(CA_CERT_FILE)
 }
 
-/// Extract a certificate-valid DNS hostname from the leaf PEM certificate at
-/// `cert_path`, if present. Prefers an exact DNS SAN over a wildcard SAN
-/// (`*.example.com` is expanded to `xpressclaw.example.com`).
-///
-/// Used by local CLI lifecycle commands when talking to an instance configured
-/// with a DNS-only custom certificate (such as Let's Encrypt or Tailscale) so
-/// TLS hostname verification succeeds while still connecting locally.
-pub fn certificate_dns_hostname(cert_path: &Path) -> Option<String> {
-    let leaf = CertificateDer::pem_file_iter(cert_path)
-        .ok()?
-        .next()?
-        .ok()?;
-    certificate_dns_hostname_from_der(leaf.as_ref())
-}
-
-fn certificate_dns_hostname_from_der(der: &[u8]) -> Option<String> {
-    use x509_parser::extensions::GeneralName;
-    use x509_parser::prelude::{FromDer, X509Certificate};
-
-    let (_, cert) = X509Certificate::from_der(der).ok()?;
-    let mut wildcard_candidate: Option<String> = None;
-
-    if let Ok(Some(san_ext)) = cert.subject_alternative_name() {
-        for name in &san_ext.value.general_names {
-            if let GeneralName::DNSName(raw) = name {
-                let dns = raw.trim().trim_end_matches('.').to_ascii_lowercase();
-                if let Some(rest) = dns.strip_prefix("*.") {
-                    if wildcard_candidate.is_none() && is_valid_dns_san(rest) {
-                        wildcard_candidate = Some(format!("xpressclaw.{rest}"));
-                    }
-                } else if is_valid_dns_san(&dns) {
-                    return Some(dns);
-                }
-            }
-        }
-    }
-
-    wildcard_candidate
-}
+pub use xpressclaw_core::tls::certificate_dns_hostname;
 
 /// Initialize TLS for the running server according to `instance`.
 ///
@@ -661,18 +623,7 @@ fn should_include_interface_ip(ip: IpAddr) -> bool {
 }
 
 fn is_valid_dns_san(name: &str) -> bool {
-    if name.is_empty() || name.len() > 253 || name.parse::<IpAddr>().is_ok() {
-        return false;
-    }
-    name.split('.').all(|label| {
-        !label.is_empty()
-            && label.len() <= 63
-            && !label.starts_with('-')
-            && !label.ends_with('-')
-            && label
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
-    })
+    xpressclaw_core::tls::is_valid_dns_san(name)
 }
 
 fn san_to_rcgen(san: &str) -> Option<SanType> {

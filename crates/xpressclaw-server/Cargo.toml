@@ -21,7 +21,6 @@ rustls = { workspace = true }
 tokio-rustls = { workspace = true }
 rustls-pki-types = { workspace = true }
 rcgen = { workspace = true }
-x509-parser = { workspace = true }
 if-addrs = { workspace = true }
 hostname = { workspace = true }
 time = { workspace = true }

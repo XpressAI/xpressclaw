@@ -8338,6 +8338,7 @@ dependencies = [
  "reqwest 0.12.28",
  "ring",
  "rusqlite",
+ "rustls-pki-types",
  "serde",
  "serde_json",
  "serde_urlencoded",
@@ -8357,6 +8358,7 @@ dependencies = [
  "url",
  "uuid",
  "windows-sys 0.61.2",
+ "x509-parser",
  "zerocopy",
  "zeroize",
  "zip",
@@ -8404,7 +8406,6 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "uuid",
- "x509-parser",
  "xpressclaw-core",
  "zeroize",
 ]
