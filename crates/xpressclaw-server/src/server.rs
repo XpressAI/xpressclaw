@@ -508,14 +508,33 @@ pub async fn serve_on_with_bound_callback(
     let public_app = create_router(state.clone());
     let internal_app = create_internal_router(state.clone(), internal_token);
 
-    if let Some(ref tls) = loaded_tls {
+    let shared_tls = loaded_tls.as_ref().map(crate::tls::SharedTls::from_loaded);
+    if let (Some(ref tls), Some(ref shared)) = (&loaded_tls, &shared_tls) {
         info!("xpressclaw server listening on https://{public_addr}");
         if let Some(ca_path) = tls.info.ca_cert_path.as_ref() {
+            let ca_display = xpressclaw_core::external_tools::path_for_external_tool(ca_path);
             info!(
-                ca_cert = %ca_path.display(),
+                ca_cert = %ca_display.display(),
                 ca_fingerprint = tls.info.ca_fingerprint.as_deref().unwrap_or(""),
                 "local-CA HTTPS active (HTTP requests on this port redirect to HTTPS)"
             );
+        }
+        if tls.info.source == crate::tls::TlsSource::LocalCa {
+            let refresh_data_dir = config.system.data_dir.clone();
+            let refresh_shared = shared.clone();
+            let refresh_sans = tls.info.sans.clone();
+            let refresh_expiry = tls.leaf_not_after_unix.unwrap_or(0);
+            let refresh_state = state.clone();
+            let refresh_shutdown = shutdown.clone();
+            tokio::spawn(crate::tls::run_local_ca_refresh_loop(
+                refresh_data_dir,
+                bind,
+                refresh_shared,
+                refresh_sans,
+                refresh_expiry,
+                move |info| refresh_state.set_tls_info(Some(info)),
+                refresh_shutdown,
+            ));
         }
     } else {
         info!("xpressclaw server listening on http://{public_addr}");
@@ -530,11 +549,11 @@ pub async fn serve_on_with_bound_callback(
     let public_shutdown = shutdown.clone();
     let internal_shutdown = shutdown.clone();
     let public_server = async {
-        if let Some(loaded_tls) = loaded_tls {
-            crate::tls::serve_tls_with_http_redirect(
+        if let Some(shared_tls) = shared_tls {
+            crate::tls::serve_shared_tls_with_http_redirect(
                 public_listener,
                 public_app,
-                loaded_tls,
+                shared_tls,
                 public_shutdown.cancelled_owned(),
             )
             .await

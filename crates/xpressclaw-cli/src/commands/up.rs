@@ -132,9 +132,12 @@ async fn run_foreground(
         println!();
         println!("  Open {ui_url} to create your first Project and Agent.");
         if uses_tls && !effective.has_custom_tls_paths() {
+            let ca = xpressclaw_core::external_tools::path_for_external_tool(
+                &xpressclaw_server::tls::ca_cert_path(&config_for_banner.system.data_dir),
+            );
             println!(
                 "  TLS CA:   {} (run `xpressclaw tls trust` to install browser trust)",
-                xpressclaw_server::tls::ca_cert_path(&config_for_banner.system.data_dir).display()
+                ca.display()
             );
         }
         println!();
@@ -145,9 +148,12 @@ async fn run_foreground(
         println!("  Web UI:   {ui_url}");
         println!("  API:      {ui_url}/api");
         if uses_tls && !effective.has_custom_tls_paths() {
+            let ca = xpressclaw_core::external_tools::path_for_external_tool(
+                &xpressclaw_server::tls::ca_cert_path(&config_for_banner.system.data_dir),
+            );
             println!(
                 "  TLS CA:   {} (run `xpressclaw tls trust` to install browser trust)",
-                xpressclaw_server::tls::ca_cert_path(&config_for_banner.system.data_dir).display()
+                ca.display()
             );
         }
         if config_for_banner.agents.is_empty() {

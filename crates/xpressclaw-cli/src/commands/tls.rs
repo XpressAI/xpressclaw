@@ -71,15 +71,25 @@ fn run_info(instance_dir: Option<PathBuf>) -> anyhow::Result<()> {
 
     if let (Some(cert), Some(key)) = (&inst.tls_cert_path, &inst.tls_key_path) {
         println!("Source:          custom certificate");
-        println!("Certificate:     {}", cert.display());
-        println!("Private key:     {}", key.display());
+        println!(
+            "Certificate:     {}",
+            xpressclaw_core::external_tools::path_for_external_tool(cert).display()
+        );
+        println!(
+            "Private key:     {}",
+            xpressclaw_core::external_tools::path_for_external_tool(key).display()
+        );
         return Ok(());
     }
 
     match xpressclaw_server::tls::read_existing_local_ca_summary(&config.system.data_dir)? {
         Some(summary) => {
             println!("Source:          local Root CA");
-            println!("CA certificate:  {}", summary.ca_cert_path.display());
+            println!(
+                "CA certificate:  {}",
+                xpressclaw_core::external_tools::path_for_external_tool(&summary.ca_cert_path)
+                    .display()
+            );
             println!("CA SHA-256:      {}", summary.ca_fingerprint);
             if !summary.sans.is_empty() {
                 println!("Covered SANs:    {}", summary.sans.join(", "));
@@ -104,7 +114,11 @@ fn run_ca(pem: bool, instance_dir: Option<PathBuf>) -> anyhow::Result<()> {
     if pem {
         print!("{}", summary.ca_cert_pem);
     } else {
-        println!("{}", summary.ca_cert_path.display());
+        println!(
+            "{}",
+            xpressclaw_core::external_tools::path_for_external_tool(&summary.ca_cert_path)
+                .display()
+        );
     }
     Ok(())
 }

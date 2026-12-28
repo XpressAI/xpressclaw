@@ -20,7 +20,7 @@ use std::collections::BTreeSet;
 use std::io::Write;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
@@ -73,6 +73,13 @@ const FIRST_BYTE_PEEK_TIMEOUT: Duration = Duration::from_secs(5);
 const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
 const PLAIN_HTTP_TIMEOUT: Duration = Duration::from_secs(10);
 const GRACEFUL_DRAIN_TIMEOUT: Duration = Duration::from_secs(10);
+const TLS_REFRESH_INTERVAL: Duration = Duration::from_secs(60);
+
+fn display_path(path: &Path) -> String {
+    xpressclaw_core::external_tools::path_for_external_tool(path)
+        .display()
+        .to_string()
+}
 
 /// Request extension inserted on every request accepted over XpressClaw's
 /// native TLS listener so handlers (such as session cookie issuance) know the
@@ -110,6 +117,103 @@ pub struct TlsRuntimeInfo {
 pub struct LoadedTls {
     pub acceptor: TlsAcceptor,
     pub info: TlsRuntimeInfo,
+    pub leaf_not_after_unix: Option<i64>,
+}
+
+/// Shareable handle to the active TLS acceptor so a background refresh loop can
+/// hot-swap renewed or updated-SAN leaf certificates without restarting the
+/// listener or dropping active connections.
+#[derive(Clone)]
+pub struct SharedTls {
+    acceptor: Arc<RwLock<TlsAcceptor>>,
+    ca_cert_pem: Option<Arc<String>>,
+}
+
+impl SharedTls {
+    pub fn from_loaded(loaded: &LoadedTls) -> Self {
+        Self {
+            acceptor: Arc::new(RwLock::new(loaded.acceptor.clone())),
+            ca_cert_pem: loaded.info.ca_cert_pem.clone().map(Arc::new),
+        }
+    }
+
+    pub fn current_acceptor(&self) -> TlsAcceptor {
+        self.acceptor.read().unwrap().clone()
+    }
+
+    pub fn replace_acceptor(&self, next: TlsAcceptor) {
+        *self.acceptor.write().unwrap() = next;
+    }
+
+    pub fn ca_cert_pem(&self) -> Option<Arc<String>> {
+        self.ca_cert_pem.clone()
+    }
+}
+
+/// Periodically checks whether the host's network interfaces changed or the
+/// local-CA leaf certificate is within its renewal window, re-issuing the leaf
+/// certificate and hot-swapping the active `TlsAcceptor` when needed.
+pub async fn run_local_ca_refresh_loop(
+    data_dir: PathBuf,
+    bind: IpAddr,
+    shared: SharedTls,
+    mut current_sans: Vec<String>,
+    mut current_not_after_unix: i64,
+    on_refresh: impl Fn(TlsRuntimeInfo) + Send + Sync + 'static,
+    shutdown: tokio_util::sync::CancellationToken,
+) {
+    let mut interval = tokio::time::interval(TLS_REFRESH_INTERVAL);
+    // First tick fires immediately; skip it because startup just loaded TLS.
+    interval.tick().await;
+
+    loop {
+        tokio::select! {
+            _ = shutdown.cancelled() => break,
+            _ = interval.tick() => {}
+        }
+
+        let dir = data_dir.clone();
+        let prev_sans = current_sans.clone();
+        let prev_expiry = current_not_after_unix;
+        let check = tokio::task::spawn_blocking(move || {
+            refresh_local_ca_if_needed(&dir, bind, &prev_sans, prev_expiry)
+        })
+        .await;
+
+        match check {
+            Ok(Ok(Some(refreshed))) => {
+                shared.replace_acceptor(refreshed.acceptor);
+                current_sans = refreshed.info.sans.clone();
+                if let Some(not_after) = refreshed.leaf_not_after_unix {
+                    current_not_after_unix = not_after;
+                }
+                info!(sans = ?current_sans, "hot-reloaded local-CA TLS leaf certificate");
+                on_refresh(refreshed.info);
+            }
+            Ok(Ok(None)) => {}
+            Ok(Err(error)) => {
+                warn!(%error, "failed to refresh local-CA TLS certificate; keeping active certificate");
+            }
+            Err(error) => {
+                warn!(%error, "TLS refresh task failed");
+            }
+        }
+    }
+}
+
+fn refresh_local_ca_if_needed(
+    data_dir: &Path,
+    bind: IpAddr,
+    current_sans: &[String],
+    current_not_after_unix: i64,
+) -> Result<Option<LoadedTls>> {
+    let now_unix = OffsetDateTime::now_utc().unix_timestamp();
+    let desired_sans = discover_sans(bind);
+    let expiring = current_not_after_unix <= now_unix + LEAF_RENEW_THRESHOLD_SECS;
+    if desired_sans == current_sans && !expiring {
+        return Ok(None);
+    }
+    load_or_create_local_ca_tls(data_dir, bind).map(Some)
 }
 
 /// Summary of the local CA on disk (used by CLI `xpressclaw tls ...` commands).
@@ -207,9 +311,9 @@ pub fn read_existing_local_ca_summary(data_dir: &Path) -> Result<Option<LocalCaS
         return Ok(None);
     }
     let ca_cert_pem = std::fs::read_to_string(&cert_path)
-        .with_context(|| format!("failed to read local CA at {}", cert_path.display()))?;
+        .with_context(|| format!("failed to read local CA at {}", display_path(&cert_path)))?;
     let ca_certs = parse_certs_from_pem(&ca_cert_pem)
-        .with_context(|| format!("failed to parse local CA at {}", cert_path.display()))?;
+        .with_context(|| format!("failed to parse local CA at {}", display_path(&cert_path)))?;
     let ca_der = ca_certs
         .first()
         .context("local CA certificate file contains no certificate")?;
@@ -232,17 +336,31 @@ pub fn read_existing_local_ca_summary(data_dir: &Path) -> Result<Option<LocalCaS
 
 fn load_custom_tls(cert_path: &Path, key_path: &Path) -> Result<LoadedTls> {
     let certs: Vec<CertificateDer<'static>> = CertificateDer::pem_file_iter(cert_path)
-        .with_context(|| format!("failed to open TLS certificate at {}", cert_path.display()))?
+        .with_context(|| {
+            format!(
+                "failed to open TLS certificate at {}",
+                display_path(cert_path)
+            )
+        })?
         .collect::<std::result::Result<Vec<_>, _>>()
-        .with_context(|| format!("failed to parse TLS certificate at {}", cert_path.display()))?;
+        .with_context(|| {
+            format!(
+                "failed to parse TLS certificate at {}",
+                display_path(cert_path)
+            )
+        })?;
     if certs.is_empty() {
         bail!(
             "TLS certificate file {} contains no PEM certificates",
-            cert_path.display()
+            display_path(cert_path)
         );
     }
-    let key = PrivateKeyDer::from_pem_file(key_path)
-        .with_context(|| format!("failed to load TLS private key at {}", key_path.display()))?;
+    let key = PrivateKeyDer::from_pem_file(key_path).with_context(|| {
+        format!(
+            "failed to load TLS private key at {}",
+            display_path(key_path)
+        )
+    })?;
 
     let server_config = build_rustls_server_config(certs, key)?;
     Ok(LoadedTls {
@@ -254,13 +372,14 @@ fn load_custom_tls(cert_path: &Path, key_path: &Path) -> Result<LoadedTls> {
             ca_fingerprint: None,
             sans: Vec::new(),
         },
+        leaf_not_after_unix: None,
     })
 }
 
 fn load_or_create_local_ca_tls(data_dir: &Path, bind: IpAddr) -> Result<LoadedTls> {
     let tls_dir = data_dir.join(TLS_DIR_NAME);
     std::fs::create_dir_all(&tls_dir)
-        .with_context(|| format!("failed to create TLS directory {}", tls_dir.display()))?;
+        .with_context(|| format!("failed to create TLS directory {}", display_path(&tls_dir)))?;
 
     let (ca_cert_pem, ca_der, ca_key_pem) = load_or_create_ca(&tls_dir)?;
     let ca_fingerprint = sha256_fingerprint(ca_der.as_ref());
@@ -294,6 +413,7 @@ fn load_or_create_local_ca_tls(data_dir: &Path, bind: IpAddr) -> Result<LoadedTl
                                 ca_fingerprint: Some(ca_fingerprint),
                                 sans: desired_sans,
                             },
+                            leaf_not_after_unix: Some(meta.not_after_unix),
                         });
                     }
                 }
@@ -352,7 +472,7 @@ fn load_or_create_local_ca_tls(data_dir: &Path, bind: IpAddr) -> Result<LoadedTl
     let server_config = build_rustls_server_config(chain, key)?;
 
     info!(
-        ca = %tls_dir.join(CA_CERT_FILE).display(),
+        ca = %display_path(&tls_dir.join(CA_CERT_FILE)),
         sans = ?desired_sans,
         "issued local-CA TLS leaf certificate"
     );
@@ -366,6 +486,7 @@ fn load_or_create_local_ca_tls(data_dir: &Path, bind: IpAddr) -> Result<LoadedTl
             ca_fingerprint: Some(ca_fingerprint),
             sans: desired_sans,
         },
+        leaf_not_after_unix: Some(not_after.unix_timestamp()),
     })
 }
 
@@ -375,18 +496,18 @@ fn load_or_create_ca(tls_dir: &Path) -> Result<(String, CertificateDer<'static>,
 
     if ca_cert_path.exists() && ca_key_path.exists() {
         let ca_cert_pem = std::fs::read_to_string(&ca_cert_path)
-            .with_context(|| format!("failed to read {}", ca_cert_path.display()))?;
+            .with_context(|| format!("failed to read {}", display_path(&ca_cert_path)))?;
         let ca_key_pem = std::fs::read_to_string(&ca_key_path)
-            .with_context(|| format!("failed to read {}", ca_key_path.display()))?;
+            .with_context(|| format!("failed to read {}", display_path(&ca_key_path)))?;
         let ca_certs = parse_certs_from_pem(&ca_cert_pem)
-            .with_context(|| format!("failed to parse {}", ca_cert_path.display()))?;
+            .with_context(|| format!("failed to parse {}", display_path(&ca_cert_path)))?;
         let ca_der = ca_certs
             .into_iter()
             .next()
             .context("local CA certificate file is empty")?;
         // Verify key parses before returning.
         KeyPair::from_pem(&ca_key_pem)
-            .with_context(|| format!("failed to parse {}", ca_key_path.display()))?;
+            .with_context(|| format!("failed to parse {}", display_path(&ca_key_path)))?;
         return Ok((ca_cert_pem, ca_der, ca_key_pem));
     }
 
@@ -413,7 +534,7 @@ fn load_or_create_ca(tls_dir: &Path) -> Result<(String, CertificateDer<'static>,
     write_atomic_file(tls_dir, &ca_key_path, ca_key_pem.as_bytes(), true)?;
     write_atomic_file(tls_dir, &ca_cert_path, ca_cert_pem.as_bytes(), false)?;
 
-    info!(path = %ca_cert_path.display(), "generated persistent XpressClaw Local CA");
+    info!(path = %display_path(&ca_cert_path), "generated persistent XpressClaw Local CA");
     Ok((ca_cert_pem, ca_der, ca_key_pem))
 }
 
@@ -458,14 +579,18 @@ fn parse_certs_from_pem(pem: &str) -> Result<Vec<CertificateDer<'static>>> {
 
 fn write_atomic_file(dir: &Path, target: &Path, bytes: &[u8], restricted: bool) -> Result<()> {
     let mut tmp = NamedTempFile::new_in(dir)
-        .with_context(|| format!("failed to create temporary file in {}", dir.display()))?;
+        .with_context(|| format!("failed to create temporary file in {}", display_path(dir)))?;
     tmp.write_all(bytes)?;
     tmp.as_file().sync_all()?;
     if restricted {
         set_restricted_permissions(tmp.path())?;
     }
     tmp.persist(target).map_err(|error| {
-        anyhow::anyhow!("failed to persist {}: {}", target.display(), error.error)
+        anyhow::anyhow!(
+            "failed to persist {}: {}",
+            display_path(target),
+            error.error
+        )
     })?;
     if restricted {
         set_restricted_permissions(target)?;
@@ -571,8 +696,19 @@ pub async fn serve_tls_with_http_redirect(
     loaded: LoadedTls,
     shutdown: impl std::future::Future<Output = ()> + Send + 'static,
 ) -> std::io::Result<()> {
-    let acceptor = loaded.acceptor;
-    let ca_cert_pem: Option<Arc<String>> = loaded.info.ca_cert_pem.map(Arc::new);
+    let shared = SharedTls::from_loaded(&loaded);
+    serve_shared_tls_with_http_redirect(listener, app, shared, shutdown).await
+}
+
+/// Same as [`serve_tls_with_http_redirect`], accepting a [`SharedTls`] handle
+/// whose active `TlsAcceptor` can be hot-swapped while the server is running.
+pub async fn serve_shared_tls_with_http_redirect(
+    listener: TcpListener,
+    app: Router,
+    shared: SharedTls,
+    shutdown: impl std::future::Future<Output = ()> + Send + 'static,
+) -> std::io::Result<()> {
+    let ca_cert_pem = shared.ca_cert_pem();
     let local_addr = listener.local_addr()?;
     let graceful = GracefulShutdown::new();
 
@@ -596,7 +732,7 @@ pub async fn serve_tls_with_http_redirect(
         };
 
         let _ = stream.set_nodelay(true);
-        let acceptor = acceptor.clone();
+        let acceptor = shared.current_acceptor();
         let app = app.clone();
         let ca_cert_pem = ca_cert_pem.clone();
         let watcher = graceful.watcher();
@@ -1030,5 +1166,42 @@ mod tests {
 
         shutdown.cancel();
         server_task.await.unwrap();
+    }
+
+    #[test]
+    fn refresh_local_ca_if_needed_skips_unchanged_and_reissues_when_stale_or_expiring() {
+        let dir = tempfile::tempdir().unwrap();
+        let bind = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        let initial = load_or_create_local_ca_tls(dir.path(), bind).unwrap();
+        let initial_expiry = initial.leaf_not_after_unix.unwrap();
+
+        // Unchanged SANs + fresh expiry => no-op.
+        assert!(
+            refresh_local_ca_if_needed(dir.path(), bind, &initial.info.sans, initial_expiry)
+                .unwrap()
+                .is_none()
+        );
+
+        // Simulated SAN change => reissues leaf under the same CA.
+        let mut stale_sans = initial.info.sans.clone();
+        stale_sans.push("198.51.100.99".to_string());
+        let refreshed_san =
+            refresh_local_ca_if_needed(dir.path(), bind, &stale_sans, initial_expiry)
+                .unwrap()
+                .expect("changed SAN set should trigger refresh");
+        assert_eq!(
+            refreshed_san.info.ca_fingerprint,
+            initial.info.ca_fingerprint
+        );
+
+        // Simulated imminent expiry => reissues leaf under the same CA.
+        let soon = OffsetDateTime::now_utc().unix_timestamp() + 60;
+        let refreshed_exp = refresh_local_ca_if_needed(dir.path(), bind, &initial.info.sans, soon)
+            .unwrap()
+            .expect("near-expiry leaf should trigger refresh");
+        assert_eq!(
+            refreshed_exp.info.ca_fingerprint,
+            initial.info.ca_fingerprint
+        );
     }
 }
