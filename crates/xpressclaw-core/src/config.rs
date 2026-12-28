@@ -651,6 +651,32 @@ pub struct SystemConfig {
     pub agent_defaults: AgentAccessDefaults,
 }
 
+/// Transport encryption policy for the public browser/API listener.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TlsMode {
+    /// Serve plain HTTP on loopback (`127.0.0.1` / `::1`) so `localhost` stays
+    /// warning-free, and automatically enable HTTPS with a persistent local CA
+    /// whenever bound to a non-loopback address.
+    #[default]
+    Auto,
+    /// Always serve HTTPS (including on loopback).
+    Enabled,
+    /// Always serve plain HTTP (for example behind an operator-managed TLS
+    /// reverse proxy).
+    Disabled,
+}
+
+impl TlsMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Enabled => "enabled",
+            Self::Disabled => "disabled",
+        }
+    }
+}
+
 /// Instance-local listener and browser authentication settings.
 ///
 /// These values belong to the control plane, not to a portable Project, and
@@ -665,8 +691,32 @@ pub struct InstanceConfig {
     /// Require a password or per-start token before serving instance data.
     pub authentication_enabled: bool,
     /// Explicit operator acknowledgement for non-loopback access without app
-    /// authentication. This does not imply transport encryption.
+    /// authentication.
     pub allow_unauthenticated_remote: bool,
+    /// Transport encryption policy for the public listener.
+    pub tls: TlsMode,
+    /// Optional path to a PEM-encoded TLS certificate chain (paired with `tls_key_path`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tls_cert_path: Option<PathBuf>,
+    /// Optional path to a PEM-encoded TLS private key (paired with `tls_cert_path`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tls_key_path: Option<PathBuf>,
+}
+
+impl InstanceConfig {
+    /// Returns whether this listener configuration serves HTTPS natively.
+    pub fn uses_tls(&self) -> bool {
+        match self.tls {
+            TlsMode::Auto => !self.bind.is_loopback(),
+            TlsMode::Enabled => true,
+            TlsMode::Disabled => false,
+        }
+    }
+
+    /// Returns whether explicit custom TLS certificate and key paths are configured.
+    pub fn has_custom_tls_paths(&self) -> bool {
+        self.tls_cert_path.is_some() && self.tls_key_path.is_some()
+    }
 }
 
 impl Default for InstanceConfig {
@@ -676,6 +726,9 @@ impl Default for InstanceConfig {
             port: 8935,
             authentication_enabled: false,
             allow_unauthenticated_remote: false,
+            tls: TlsMode::Auto,
+            tls_cert_path: None,
+            tls_key_path: None,
         }
     }
 }
@@ -901,6 +954,28 @@ impl Config {
             )));
         }
 
+        if self.instance.tls_cert_path.is_some() != self.instance.tls_key_path.is_some() {
+            return Err(Error::ConfigValidation(
+                "instance.tls_cert_path and instance.tls_key_path must both be set or both omitted"
+                    .to_string(),
+            ));
+        }
+        if self
+            .instance
+            .tls_cert_path
+            .as_ref()
+            .is_some_and(|path| path.as_os_str().is_empty())
+            || self
+                .instance
+                .tls_key_path
+                .as_ref()
+                .is_some_and(|path| path.as_os_str().is_empty())
+        {
+            return Err(Error::ConfigValidation(
+                "instance.tls_cert_path and instance.tls_key_path cannot be empty".to_string(),
+            ));
+        }
+
         self.proxy.validate().map_err(Error::ConfigValidation)?;
         self.collaboration
             .validate()
@@ -1077,6 +1152,43 @@ memory:
     fn old_configuration_gets_safe_instance_defaults() {
         let config: Config = serde_yaml::from_str("system:\n  isolation: docker\n").unwrap();
         assert_eq!(config.instance, InstanceConfig::default());
+        assert_eq!(config.instance.tls, TlsMode::Auto);
+        assert!(!config.instance.uses_tls());
+    }
+
+    #[test]
+    fn instance_tls_mode_resolves_based_on_bind_address() {
+        let mut instance = InstanceConfig::default();
+        assert!(!instance.uses_tls());
+
+        instance.bind = "0.0.0.0".parse().unwrap();
+        assert!(instance.uses_tls());
+
+        instance.bind = "::".parse().unwrap();
+        assert!(instance.uses_tls());
+
+        instance.bind = "::1".parse().unwrap();
+        assert!(!instance.uses_tls());
+
+        instance.tls = TlsMode::Enabled;
+        assert!(instance.uses_tls());
+
+        instance.bind = "0.0.0.0".parse().unwrap();
+        instance.tls = TlsMode::Disabled;
+        assert!(!instance.uses_tls());
+    }
+
+    #[test]
+    fn instance_custom_tls_paths_must_be_paired_and_non_empty() {
+        let mut config = Config::default();
+        config.instance.tls_cert_path = Some(PathBuf::from("/tmp/cert.pem"));
+        assert!(config.validate().is_err());
+
+        config.instance.tls_key_path = Some(PathBuf::from(""));
+        assert!(config.validate().is_err());
+
+        config.instance.tls_key_path = Some(PathBuf::from("/tmp/key.pem"));
+        assert!(config.validate().is_ok());
     }
 
     #[test]

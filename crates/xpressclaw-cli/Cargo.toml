@@ -26,4 +26,7 @@ zeroize = { workspace = true }
 urlencoding = "2"
 
 [dev-dependencies]
+axum = { workspace = true }
+rcgen = { workspace = true }
 tempfile = "3"
+tokio-util = { workspace = true }

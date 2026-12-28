@@ -736,14 +736,14 @@ pub fn store_password_hash(data_dir: &Path, password_hash: Option<&str>) -> anyh
 }
 
 #[cfg(unix)]
-fn set_restricted_permissions(path: &Path) -> anyhow::Result<()> {
+pub(crate) fn set_restricted_permissions(path: &Path) -> anyhow::Result<()> {
     use std::os::unix::fs::PermissionsExt;
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
     Ok(())
 }
 
 #[cfg(not(unix))]
-fn set_restricted_permissions(path: &Path) -> anyhow::Result<()> {
+pub(crate) fn set_restricted_permissions(path: &Path) -> anyhow::Result<()> {
     #[cfg(windows)]
     xpressclaw_core::workers::native::set_windows_owner_only_acl(path, false)?;
     #[cfg(not(windows))]

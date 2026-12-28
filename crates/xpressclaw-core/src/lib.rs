@@ -9,6 +9,7 @@ pub mod harness_runtime;
 pub mod runtime;
 pub mod sync;
 pub mod system;
+pub mod tls;
 pub mod usage;
 
 pub mod activity;

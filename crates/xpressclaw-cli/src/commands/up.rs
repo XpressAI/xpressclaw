@@ -6,8 +6,7 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 use tracing::{info, warn};
 use xpressclaw_core::agents::registry::AgentRegistry;
-use xpressclaw_core::config::InstanceConfig;
-use xpressclaw_core::config::{self, Config};
+use xpressclaw_core::config::{self, Config, InstanceConfig, TlsMode};
 use xpressclaw_core::db::Database;
 use xpressclaw_core::docker::manager::DockerManager;
 use xpressclaw_core::sessions::SessionManager;
@@ -17,6 +16,7 @@ use zeroize::{Zeroize, Zeroizing};
 
 use super::instance::{self, Instance, InstanceSource};
 
+#[allow(clippy::too_many_arguments)]
 pub async fn run(
     detach: bool,
     port: Option<u16>,
@@ -24,6 +24,8 @@ pub async fn run(
     workdir: Option<PathBuf>,
     bind: Option<IpAddr>,
     allow_insecure_remote: bool,
+    tls: bool,
+    no_tls: bool,
     startup_token_stdin: bool,
 ) -> anyhow::Result<()> {
     if detach && startup_token_stdin {
@@ -41,8 +43,20 @@ pub async fn run(
     }
 
     let configured = load_instance_config(&selected)?;
-    let effective =
-        resolve_instance_config(&configured.instance, bind, port, allow_insecure_remote)?;
+    let cli_tls = if tls {
+        Some(TlsMode::Enabled)
+    } else if no_tls {
+        Some(TlsMode::Disabled)
+    } else {
+        None
+    };
+    let effective = resolve_instance_config(
+        &configured.instance,
+        bind,
+        port,
+        allow_insecure_remote,
+        cli_tls,
+    )?;
     let launcher_input = if startup_token_stdin {
         Some(read_detached_launcher_input()?)
     } else {
@@ -109,12 +123,23 @@ async fn run_foreground(
         state.auth.credential_kind(),
         xpressclaw_server::auth::CredentialKind::StartupToken
     );
-    let ui_url = ui_url(effective.bind, effective.port);
+    let uses_tls = effective.uses_tls();
+    let ui_url = ui_url(effective.bind, effective.port, uses_tls);
+    let config_for_banner = state.config();
 
     if !state.is_setup_complete() {
         println!("XpressClaw is starting its control plane...");
         println!();
         println!("  Open {ui_url} to create your first Project and Agent.");
+        if uses_tls && !effective.has_custom_tls_paths() {
+            let ca = xpressclaw_core::external_tools::path_for_external_tool(
+                &xpressclaw_server::tls::ca_cert_path(&config_for_banner.system.data_dir),
+            );
+            println!(
+                "  TLS CA:   {} (run `xpressclaw tls trust` to install browser trust)",
+                ca.display()
+            );
+        }
         println!();
         println!("Press Ctrl+C to stop.");
     } else {
@@ -122,13 +147,21 @@ async fn run_foreground(
         println!("  Instance: {}", instance.root.display());
         println!("  Web UI:   {ui_url}");
         println!("  API:      {ui_url}/api");
-        let config = state.config();
-        if config.agents.is_empty() {
+        if uses_tls && !effective.has_custom_tls_paths() {
+            let ca = xpressclaw_core::external_tools::path_for_external_tool(
+                &xpressclaw_server::tls::ca_cert_path(&config_for_banner.system.data_dir),
+            );
+            println!(
+                "  TLS CA:   {} (run `xpressclaw tls trust` to install browser trust)",
+                ca.display()
+            );
+        }
+        if config_for_banner.agents.is_empty() {
             println!();
             println!("  No Agents configured yet.");
             println!("  Create one at {ui_url}/setup?mode=add-session");
         } else {
-            println!("  Agents:   {}", config.agents.len());
+            println!("  Agents:   {}", config_for_banner.agents.len());
         }
 
         println!();
@@ -165,7 +198,7 @@ fn run_detached(effective: &InstanceConfig, instance: &Instance) -> anyhow::Resu
     std::fs::create_dir_all(&instance.root)?;
     let log_path = instance.root.join("server.log");
     let pid_path = instance.root.join("server.pid");
-    let ui_url = ui_url(effective.bind, effective.port);
+    let ui_url = ui_url(effective.bind, effective.port, effective.uses_tls());
 
     // Check if already running
     if pid_path.exists() {
@@ -206,6 +239,15 @@ fn run_detached(effective: &InstanceConfig, instance: &Instance) -> anyhow::Resu
         .stdin(std::process::Stdio::piped());
     if !effective.bind.is_loopback() && !effective.authentication_enabled {
         command.arg("--allow-insecure-remote");
+    }
+    match effective.tls {
+        TlsMode::Enabled => {
+            command.arg("--tls");
+        }
+        TlsMode::Disabled => {
+            command.arg("--no-tls");
+        }
+        TlsMode::Auto => {}
     }
     // Always supply a candidate token. The child ignores it when auth is off
     // or a password verifier exists, and reports the effective credential mode
@@ -477,6 +519,7 @@ fn resolve_instance_config(
     cli_bind: Option<IpAddr>,
     cli_port: Option<u16>,
     allow_insecure_remote: bool,
+    cli_tls: Option<TlsMode>,
 ) -> anyhow::Result<InstanceConfig> {
     let mut effective = saved.clone();
     if let Some(bind) = cli_bind {
@@ -487,6 +530,9 @@ fn resolve_instance_config(
             anyhow::bail!("--port must be between 1 and 65535");
         }
         effective.port = port;
+    }
+    if let Some(tls) = cli_tls {
+        effective.tls = tls;
     }
 
     if effective.bind.is_loopback() || effective.authentication_enabled {
@@ -502,7 +548,7 @@ fn resolve_instance_config(
     }
 
     anyhow::bail!(
-        "refusing to expose an unauthenticated XpressClaw control plane on {}. Direct access is supported on an operator-trusted LAN or tailnet, but it is not encrypted. Rerun with --allow-insecure-remote, or save and confirm this address in Settings → Instance",
+        "refusing to expose an unauthenticated XpressClaw control plane on {}. Direct access without login is supported only on an operator-trusted LAN or tailnet. Rerun with --allow-insecure-remote, or save and confirm this address in Settings → Instance",
         effective.bind
     )
 }
@@ -562,11 +608,12 @@ fn print_startup_token(token: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn ui_url(bind: IpAddr, port: u16) -> String {
+fn ui_url(bind: IpAddr, port: u16, uses_tls: bool) -> String {
+    let scheme = if uses_tls { "https" } else { "http" };
     if bind.is_loopback() {
-        format!("http://localhost:{port}")
+        format!("{scheme}://localhost:{port}")
     } else {
-        format!("http://{}", SocketAddr::new(bind, port))
+        format!("{scheme}://{}", SocketAddr::new(bind, port))
     }
 }
 
@@ -579,21 +626,23 @@ mod tests {
     #[test]
     fn loopback_bind_is_safe_by_default() {
         let saved = InstanceConfig::default();
-        let effective = resolve_instance_config(&saved, None, None, false).unwrap();
+        let effective = resolve_instance_config(&saved, None, None, false, None).unwrap();
         assert_eq!(effective.bind, IpAddr::V4(Ipv4Addr::LOCALHOST));
         assert_eq!(effective.port, 8935);
+        assert!(!effective.uses_tls());
     }
 
     #[test]
     fn non_loopback_bind_requires_explicit_acknowledgement() {
         let bind = IpAddr::V4(Ipv4Addr::UNSPECIFIED);
         let saved = InstanceConfig::default();
-        let error = resolve_instance_config(&saved, Some(bind), None, false)
+        let error = resolve_instance_config(&saved, Some(bind), None, false, None)
             .unwrap_err()
             .to_string();
         assert!(error.contains("unauthenticated"));
         assert!(error.contains("tailnet"));
-        assert!(resolve_instance_config(&saved, Some(bind), None, true).is_ok());
+        let effective = resolve_instance_config(&saved, Some(bind), None, true, None).unwrap();
+        assert!(effective.uses_tls());
     }
 
     #[test]
@@ -603,11 +652,15 @@ mod tests {
             allow_unauthenticated_remote: true,
             ..InstanceConfig::default()
         };
-        assert!(resolve_instance_config(&saved, None, None, false).is_ok());
-        assert!(
-            resolve_instance_config(&saved, Some("192.0.2.10".parse().unwrap()), None, false,)
-                .is_err()
-        );
+        assert!(resolve_instance_config(&saved, None, None, false, None).is_ok());
+        assert!(resolve_instance_config(
+            &saved,
+            Some("192.0.2.10".parse().unwrap()),
+            None,
+            false,
+            None,
+        )
+        .is_err());
     }
 
     #[test]
@@ -617,17 +670,34 @@ mod tests {
             authentication_enabled: true,
             ..InstanceConfig::default()
         };
-        let effective =
-            resolve_instance_config(&saved, Some("::".parse().unwrap()), Some(9443), false)
-                .unwrap();
+        let effective = resolve_instance_config(
+            &saved,
+            Some("::".parse().unwrap()),
+            Some(9443),
+            false,
+            Some(TlsMode::Disabled),
+        )
+        .unwrap();
         assert_eq!(effective.bind, "::".parse::<IpAddr>().unwrap());
         assert_eq!(effective.port, 9443);
         assert!(effective.authentication_enabled);
+        assert!(!effective.uses_tls());
     }
 
     #[test]
     fn formats_ipv6_listen_urls() {
-        assert_eq!(ui_url("::".parse().unwrap(), 8935), "http://[::]:8935");
+        assert_eq!(
+            ui_url("::".parse().unwrap(), 8935, false),
+            "http://[::]:8935"
+        );
+        assert_eq!(
+            ui_url("::".parse().unwrap(), 8935, true),
+            "https://[::]:8935"
+        );
+        assert_eq!(
+            ui_url("127.0.0.1".parse().unwrap(), 8935, true),
+            "https://localhost:8935"
+        );
     }
 
     #[tokio::test]

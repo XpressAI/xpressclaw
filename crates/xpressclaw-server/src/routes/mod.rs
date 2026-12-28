@@ -36,6 +36,7 @@ mod workspace;
 pub fn api_routes(state: &AppState) -> Router<AppState> {
     Router::new()
         .route("/health", get(health::health_check))
+        .route("/tls/ca.crt", get(settings_instance::download_ca_cert))
         .nest("/auth", auth::routes())
         .merge(protected_api_routes(state))
 }
@@ -54,6 +55,7 @@ pub fn internal_api_routes() -> Router<AppState> {
 pub fn public_api_routes(state: &AppState) -> Router<AppState> {
     Router::new()
         .route("/health", get(health::health_check))
+        .route("/tls/ca.crt", get(settings_instance::download_ca_cert))
         .nest("/auth", auth::routes())
         .merge(
             protected_api_routes(state).route_layer(middleware::from_fn_with_state(

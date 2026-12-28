@@ -284,6 +284,17 @@ pub async fn serve_on_with_bound_callback(
     // Refresh generated policy from durable configuration after owning both
     // listeners, including YAML edits made while this instance was stopped.
     xpressclaw_core::proxy::service::write_policy(&config.system.data_dir, &config.proxy)?;
+    let loaded_tls = if state.effective_instance.uses_tls() {
+        let loaded = crate::tls::load_or_create_tls(
+            &config.system.data_dir,
+            state.effective_instance.as_ref(),
+        )?;
+        state.set_tls_info(Some(loaded.info.clone()));
+        Some(loaded)
+    } else {
+        state.set_tls_info(None);
+        None
+    };
     on_bound()?;
 
     // Shutdown token: cancels all background tasks on Ctrl+C.
@@ -497,7 +508,37 @@ pub async fn serve_on_with_bound_callback(
     let public_app = create_router(state.clone());
     let internal_app = create_internal_router(state.clone(), internal_token);
 
-    info!("xpressclaw server listening on http://{public_addr}");
+    let shared_tls = loaded_tls.as_ref().map(crate::tls::SharedTls::from_loaded);
+    if let (Some(ref tls), Some(ref shared)) = (&loaded_tls, &shared_tls) {
+        info!("xpressclaw server listening on https://{public_addr}");
+        if let Some(ca_path) = tls.info.ca_cert_path.as_ref() {
+            let ca_display = xpressclaw_core::external_tools::path_for_external_tool(ca_path);
+            info!(
+                ca_cert = %ca_display.display(),
+                ca_fingerprint = tls.info.ca_fingerprint.as_deref().unwrap_or(""),
+                "local-CA HTTPS active (HTTP requests on this port redirect to HTTPS)"
+            );
+        }
+        if tls.info.source == crate::tls::TlsSource::LocalCa {
+            let refresh_data_dir = config.system.data_dir.clone();
+            let refresh_shared = shared.clone();
+            let refresh_sans = tls.info.sans.clone();
+            let refresh_expiry = tls.leaf_not_after_unix.unwrap_or(0);
+            let refresh_state = state.clone();
+            let refresh_shutdown = shutdown.clone();
+            tokio::spawn(crate::tls::run_local_ca_refresh_loop(
+                refresh_data_dir,
+                bind,
+                refresh_shared,
+                refresh_sans,
+                refresh_expiry,
+                move |info| refresh_state.set_tls_info(Some(info)),
+                refresh_shutdown,
+            ));
+        }
+    } else {
+        info!("xpressclaw server listening on http://{public_addr}");
+    }
     info!(port = internal_port, "runner callback listener ready");
 
     let signal_shutdown = shutdown.clone();
@@ -507,12 +548,26 @@ pub async fn serve_on_with_bound_callback(
     });
     let public_shutdown = shutdown.clone();
     let internal_shutdown = shutdown.clone();
+    let public_server = async {
+        if let Some(shared_tls) = shared_tls {
+            crate::tls::serve_shared_tls_with_http_redirect(
+                public_listener,
+                public_app,
+                shared_tls,
+                public_shutdown.cancelled_owned(),
+            )
+            .await
+        } else {
+            axum::serve(
+                public_listener,
+                public_app.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .with_graceful_shutdown(public_shutdown.cancelled_owned())
+            .await
+        }
+    };
     let servers = tokio::try_join!(
-        axum::serve(
-            public_listener,
-            public_app.into_make_service_with_connect_info::<SocketAddr>(),
-        )
-        .with_graceful_shutdown(public_shutdown.cancelled_owned()),
+        public_server,
         axum::serve(internal_listener, internal_app)
             .with_graceful_shutdown(internal_shutdown.cancelled_owned()),
     );
