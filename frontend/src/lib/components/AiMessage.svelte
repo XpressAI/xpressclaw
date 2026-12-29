@@ -168,7 +168,7 @@
 		>
 			{#each renderedBlocks as block, index (`${block.kind}:${index}`)}
 				{#if block.kind === 'text'}
-					<div use:mermaidDiagrams={block.html} class="prose-chat max-w-full break-words {fromUser ? 'prose-chat-user' : ''}">
+					<div use:mermaidDiagrams={block.html} class="prose-chat max-w-full overflow-x-auto overflow-y-hidden break-words {fromUser ? 'prose-chat-user' : ''}">
 						{@html block.html}
 					</div>
 				{:else}

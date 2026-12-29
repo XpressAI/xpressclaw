@@ -144,7 +144,7 @@
 				<span class="text-xs text-muted-foreground">{timeAgo(event.created_at)}</span>
 			</div>
 			<div class="rounded-lg rounded-tl-[4px] bg-accent/55 px-3.5 py-2.5 text-sm text-foreground shadow-[var(--shadow-hairline)]" data-agent-update-content>
-				<div use:mermaidDiagrams={richHtml} class="prose-chat max-w-full break-words">
+				<div use:mermaidDiagrams={richHtml} class="prose-chat max-w-full overflow-x-auto overflow-y-hidden break-words">
 					{@html richHtml}
 				</div>
 			</div>
