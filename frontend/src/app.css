@@ -169,6 +169,10 @@
 
 /* Markdown prose styling for chat messages */
 .prose-chat {
+	min-width: 0;
+	max-width: 100%;
+	overflow-x: auto;
+	overflow-y: hidden;
 	line-height: 1.6;
 }
 .prose-chat p {

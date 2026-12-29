@@ -3483,8 +3483,8 @@
 	{:else if task}
 		<div class="flex min-h-0 flex-1 overflow-hidden">
 			<!-- Left: conversation -->
-            <div class="flex-1 flex flex-col overflow-hidden">
-				<div bind:this={messagesEl} onscroll={handleTranscriptScroll} tabindex="-1" aria-label="Task transcript" data-task-transcript-scroll class="flex-1 space-y-4 overflow-y-auto px-3 py-4 sm:px-6 sm:py-5">
+            <div class="flex min-w-0 flex-1 flex-col overflow-hidden">
+				<div bind:this={messagesEl} onscroll={handleTranscriptScroll} tabindex="-1" aria-label="Task transcript" data-task-transcript-scroll class="flex-1 space-y-4 overflow-x-hidden overflow-y-auto px-3 py-4 sm:px-6 sm:py-5">
 					{#if hasEarlierMessages || hasEarlierActivity}
 						<div class="flex flex-wrap items-center justify-center gap-2">
 							{#if hasEarlierMessages}
@@ -3620,7 +3620,7 @@
 								Result
 								<ReadAloud content={latestResult} />
 							</div>
-							<div use:mermaidDiagrams={resultHtml} data-task-result-content class="prose prose-invert prose-sm max-w-none">{@html resultHtml}</div>
+							<div use:mermaidDiagrams={resultHtml} data-task-result-content class="prose prose-invert prose-sm min-w-0 max-w-full overflow-x-auto">{@html resultHtml}</div>
 						</section>
 					{/if}
 
