@@ -350,3 +350,86 @@ fn confirmed_saved_wildcard_no_auth_starts_without_repeating_the_cli_warning() {
         .unwrap();
     assert!(stopped.status.success());
 }
+
+#[test]
+fn detached_tls_mode_serves_https_redirects_http_and_works_with_cli_commands() {
+    let root = tempfile::tempdir().unwrap();
+    let instance = root.path().join("tls-instance");
+    std::fs::create_dir_all(&instance).unwrap();
+    let mut config = Config::default();
+    config.system.data_dir = instance.clone();
+    config.system.workspace_dir = instance.join("workspaces");
+    config.instance.port = unused_port();
+    config.save(&instance.join("xpressclaw.yaml")).unwrap();
+
+    let binary = env!("CARGO_BIN_EXE_xpressclaw");
+    let started = Command::new(binary)
+        .args([
+            "up",
+            "--detach",
+            "--tls",
+            "--instance",
+            instance.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        started.status.success(),
+        "{}",
+        String::from_utf8_lossy(&started.stderr)
+    );
+    let _guard = DetachedGuard(instance.clone());
+    let start_stdout = String::from_utf8(started.stdout).unwrap();
+    assert!(
+        start_stdout.contains(&format!("https://localhost:{}", config.instance.port)),
+        "expected https:// UI URL in output, got: {start_stdout}"
+    );
+    wait_for_listener(config.instance.port);
+
+    // Plain HTTP to normal endpoints redirects to HTTPS; /api/tls/ca.crt serves the public CA.
+    assert_eq!(http_status(config.instance.port, "/api/health"), 307);
+    assert_eq!(http_status(config.instance.port, "/api/tls/ca.crt"), 200);
+    assert!(instance.join("tls").join("ca.crt").exists());
+
+    // `xpressclaw status` trusts the local CA and connects over HTTPS.
+    let status = Command::new(binary)
+        .args(["status", "--instance", instance.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        status.status.success(),
+        "xpressclaw status failed: {}",
+        String::from_utf8_lossy(&status.stderr)
+    );
+    let status_stdout = String::from_utf8(status.stdout).unwrap();
+    assert!(status_stdout.contains("xpressclaw v"));
+
+    // `xpressclaw tls info` and `xpressclaw tls ca --pem` report the active local CA.
+    let tls_info = Command::new(binary)
+        .args(["tls", "info", "--instance", instance.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(tls_info.status.success());
+    let tls_info_stdout = String::from_utf8(tls_info.stdout).unwrap();
+    assert!(tls_info_stdout.contains("CA SHA-256:"));
+
+    let tls_ca = Command::new(binary)
+        .args([
+            "tls",
+            "ca",
+            "--pem",
+            "--instance",
+            instance.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(tls_ca.status.success());
+    let tls_ca_stdout = String::from_utf8(tls_ca.stdout).unwrap();
+    assert!(tls_ca_stdout.contains("BEGIN CERTIFICATE"));
+
+    let stopped = Command::new(binary)
+        .args(["down", "--instance", instance.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(stopped.status.success());
+}

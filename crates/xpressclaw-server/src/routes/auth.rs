@@ -1,6 +1,6 @@
 use std::net::{IpAddr, SocketAddr};
 
-use axum::extract::{ConnectInfo, DefaultBodyLimit, State};
+use axum::extract::{ConnectInfo, DefaultBodyLimit, Extension, State};
 use axum::http::header::{CACHE_CONTROL, RETRY_AFTER, SET_COOKIE};
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode};
 use axum::response::{IntoResponse, Response};
@@ -111,6 +111,7 @@ struct LoginRequest {
 async fn login(
     State(state): State<AppState>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    tls: Option<Extension<crate::tls::TlsConnectionInfo>>,
     headers: HeaderMap,
     Json(body): Json<LoginRequest>,
 ) -> Response {
@@ -131,7 +132,7 @@ async fn login(
         Ok((session, csrf)) => session_response(
             &session,
             &csrf,
-            request_uses_externally_terminated_https(&headers),
+            tls.is_some() || request_uses_externally_terminated_https(&headers),
         ),
         Err(error) => login_error_response(error),
     }

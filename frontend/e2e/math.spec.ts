@@ -255,3 +255,71 @@ test('Emphasis and strikethrough wrap backslash- and dollar-delimited math clean
 	await expect(assistant.locator('em').last()).toContainText('foo');
 	await expect(assistant.locator('em').last()).toContainText('bar');
 });
+
+for (const surface of [
+	{ kind: 'tasks', id: 'math-task', scroller: '[data-task-transcript-scroll]' },
+	{ kind: 'conversations', id: 'math-chat', scroller: '[data-conversation-message-pane]' },
+] as const) {
+	test(`Wide inline math and tables scroll inside the message box instead of the ${surface.kind} chat window`, async ({ page }) => {
+		const wideInlineMath =
+			'Before wide content: $AB/cacheprobe.py\\text{ and keep old checksum intact } + \\sum_{i=1}^{n} (H_{128}z)_i + \\prod_{j=1}^{m} (x_j + y_j + z_j + w_j) + \\text{very-long-unbreakable-command-path-segment-alpha-beta-gamma-delta-epsilon-zeta-eta-theta}$ after wide content.';
+		const wideTable = [
+			'| ColumnA | ColumnB | ColumnC | ColumnD | ColumnE | ColumnF |',
+			'| --- | --- | --- | --- | --- | --- |',
+			'| very-long-unbreakable-cell-value-one-0001 | very-long-unbreakable-cell-value-two-0002 | very-long-unbreakable-cell-value-three-0003 | very-long-unbreakable-cell-value-four-0004 | very-long-unbreakable-cell-value-five-0005 | very-long-unbreakable-cell-value-six-0006 |',
+		].join('\n');
+
+		await mockApi(page, {
+			messages: [
+				message(wideInlineMath, {
+					id: 1,
+					role: 'user',
+					sender_type: 'user',
+					sender_id: 'user',
+					sender_name: 'You',
+				}),
+				message(wideTable, {
+					id: 2,
+					role: 'assistant',
+					sender_type: 'agent',
+					sender_id: 'agent',
+					sender_name: 'Agent',
+				}),
+			],
+		});
+		await page.setViewportSize({ width: 960, height: 720 });
+		await page.goto(`/${surface.kind}/${surface.id}`);
+
+		const scroller = page.locator(surface.scroller);
+		const userProse = page.locator('[data-message-role="user"] .prose-chat');
+		const assistantProse = page.locator('[data-message-role="assistant"] .prose-chat');
+
+		await expect(userProse.locator('.katex')).toHaveCount(1);
+		await expect(assistantProse.locator('table')).toHaveCount(1);
+
+		// The outer chat transcript must stay strictly vertical (no horizontal overflow).
+		const scrollerMetrics = await scroller.evaluate((el) => ({
+			clientWidth: el.clientWidth,
+			scrollWidth: el.scrollWidth,
+			overflowX: getComputedStyle(el).overflowX,
+		}));
+		expect(scrollerMetrics.overflowX).toBe('hidden');
+		expect(scrollerMetrics.scrollWidth).toBeLessThanOrEqual(scrollerMetrics.clientWidth);
+
+		// Each wide message box owns its own horizontal scrolling.
+		for (const prose of [userProse, assistantProse]) {
+			const metrics = await prose.evaluate((el) => {
+				el.scrollLeft = 80;
+				return {
+					clientWidth: el.clientWidth,
+					scrollWidth: el.scrollWidth,
+					scrollLeft: el.scrollLeft,
+					overflowX: getComputedStyle(el).overflowX,
+				};
+			});
+			expect(metrics.overflowX).toBe('auto');
+			expect(metrics.scrollWidth).toBeGreaterThan(metrics.clientWidth);
+			expect(metrics.scrollLeft).toBeGreaterThan(0);
+		}
+	});
+}

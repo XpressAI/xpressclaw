@@ -1664,11 +1664,17 @@ export interface LiveConfig {
 	mcp_servers: McpServerDefinition[];
 }
 
+export type InstanceTlsMode = 'auto' | 'enabled' | 'disabled';
+
 export interface InstanceListenerSettings {
 	bind: string;
 	port: number;
 	authentication_enabled: boolean;
 	allow_unauthenticated_remote: boolean;
+	tls: InstanceTlsMode;
+	effective_https: boolean;
+	tls_cert_path?: string | null;
+	tls_key_path?: string | null;
 }
 
 export interface InstanceSettings {
@@ -1681,7 +1687,11 @@ export interface InstanceSettings {
 	config_path: string;
 	data_dir: string;
 	workspace_dir: string;
-	transport_encryption: 'operator_managed';
+	transport_encryption: 'self_signed_local_ca' | 'custom_tls' | 'operator_managed';
+	tls_ca_available: boolean;
+	tls_ca_fingerprint?: string | null;
+	tls_ca_path?: string | null;
+	tls_sans: string[];
 }
 
 export const instanceSettings = {
@@ -1691,6 +1701,9 @@ export const instanceSettings = {
 		port: number;
 		authentication_enabled: boolean;
 		acknowledge_unauthenticated_remote: boolean;
+		tls?: InstanceTlsMode;
+		tls_cert_path?: string;
+		tls_key_path?: string;
 		password?: string;
 		remove_password?: boolean;
 	}) => request<InstanceSettings>('/api/settings/instance', {

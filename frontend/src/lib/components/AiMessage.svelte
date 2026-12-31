@@ -136,7 +136,7 @@
 	data-transcript-kind="message"
 	data-message-role={role}
 	data-transcript-timestamp={transcriptTimestamp || undefined}
-	class="group/message flex gap-3 py-2 {fromUser ? 'flex-row-reverse' : ''}"
+	class="group/message flex min-w-0 gap-3 py-2 {fromUser ? 'flex-row-reverse' : ''}"
 >
 	<div class="flex h-7 w-7 shrink-0 items-center justify-center rounded-full text-[11px] font-semibold
 		{isSystem ? 'bg-muted text-muted-foreground' : fromUser ? 'bg-primary text-primary-foreground' : 'bg-accent text-accent-foreground'}">
@@ -161,14 +161,14 @@
 		<div
 			bind:this={contentElement}
 			use:watchSelection
-			class="relative rounded-lg rounded-[10px] px-3.5 py-2.5 text-sm
+			class="relative min-w-0 rounded-lg rounded-[10px] px-3.5 py-2.5 text-sm
 				{isSystem ? 'bg-muted/55 text-xs italic text-muted-foreground shadow-[var(--shadow-hairline)]' :
 				fromUser ? 'rounded-tr-[4px] bg-primary text-primary-foreground shadow-sm' :
 				'rounded-tl-[4px] bg-card pr-10 text-card-foreground shadow-[var(--shadow-card)]'}"
 		>
 			{#each renderedBlocks as block, index (`${block.kind}:${index}`)}
 				{#if block.kind === 'text'}
-					<div use:mermaidDiagrams={block.html} class="prose-chat max-w-none break-words {fromUser ? 'prose-chat-user' : ''}">
+					<div use:mermaidDiagrams={block.html} class="prose-chat max-w-full overflow-x-auto overflow-y-hidden break-words {fromUser ? 'prose-chat-user' : ''}">
 						{@html block.html}
 					</div>
 				{:else}

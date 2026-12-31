@@ -1,7 +1,7 @@
 <script lang="ts">
 	import { onMount } from 'svelte';
-	import { AlertTriangle, Check, KeyRound, Laptop, LoaderCircle, Pencil, Plus, Server, ShieldCheck, Trash2, X } from '@lucide/svelte';
-	import { auth, health, instanceSettings, setup, type AgentAccessDefaults, type DockerStatus, type InstanceSettings, type LiveConfig } from '$lib/api';
+	import { AlertTriangle, Check, Download, KeyRound, Laptop, LoaderCircle, Lock, Pencil, Plus, Server, ShieldCheck, Trash2, X } from '@lucide/svelte';
+	import { auth, health, instanceSettings, setup, type AgentAccessDefaults, type DockerStatus, type InstanceSettings, type InstanceTlsMode, type LiveConfig } from '$lib/api';
 
 	type DesktopProfile = {
 		id: string;
@@ -22,6 +22,9 @@
 	let clientAddress = $state('');
 	let bind = $state('127.0.0.1');
 	let port = $state(8935);
+	let tlsMode = $state<InstanceTlsMode>('auto');
+	let tlsCertPath = $state('');
+	let tlsKeyPath = $state('');
 	let authenticationEnabled = $state(false);
 	let acknowledgeRemote = $state(false);
 	let password = $state('');
@@ -52,6 +55,16 @@
 		const normalized = value.trim().toLowerCase();
 		return normalized === '::1' || /^127(?:\.\d{1,3}){3}$/.test(normalized);
 	};
+	const willUseHttps = (mode: InstanceTlsMode, address: string) => {
+		if (mode === 'enabled') return true;
+		if (mode === 'disabled') return false;
+		return !isLoopbackBind(address);
+	};
+	const transportLabel = (value: InstanceSettings) => {
+		if (!value.effective.effective_https) return 'HTTP (plain)';
+		if (value.transport_encryption === 'custom_tls') return 'HTTPS (custom certificate)';
+		return 'HTTPS (local Root CA)';
+	};
 	const profileHealthLabel = (value: DesktopProfile['health']) => ({
 		healthy: 'Healthy',
 		reachable: 'Reachable',
@@ -65,6 +78,9 @@
 		settings = value;
 		bind = value.saved.bind;
 		port = value.saved.port;
+		tlsMode = value.saved.tls;
+		tlsCertPath = value.saved.tls_cert_path ?? '';
+		tlsKeyPath = value.saved.tls_key_path ?? '';
 		authenticationEnabled = value.saved.authentication_enabled;
 		acknowledgeRemote = value.saved.allow_unauthenticated_remote;
 		password = '';
@@ -115,6 +131,9 @@
 			const value = await instanceSettings.update({
 				bind,
 				port,
+				tls: tlsMode,
+				tls_cert_path: tlsCertPath,
+				tls_key_path: tlsKeyPath,
 				authentication_enabled: authenticationEnabled,
 				acknowledge_unauthenticated_remote: acknowledgeRemote,
 				...(password ? { password } : {}),
@@ -283,6 +302,7 @@
 				<div class="flex justify-between gap-4"><dt class="text-muted-foreground">Client address</dt><dd class="break-all text-right font-mono text-xs">{clientAddress || '—'}</dd></div>
 				{#if settings}
 					<div class="flex justify-between gap-4"><dt class="text-muted-foreground">Effective listener</dt><dd class="font-mono text-xs">{listenerLabel(settings.effective.bind, settings.effective.port)}</dd></div>
+					<div class="flex justify-between gap-4"><dt class="text-muted-foreground">Effective transport</dt><dd class="flex items-center gap-1.5">{#if settings.effective.effective_https}<Lock size={13} class="text-emerald-600 dark:text-emerald-400" />{/if}{transportLabel(settings)}</dd></div>
 					<div class="flex justify-between gap-4"><dt class="text-muted-foreground">Effective authentication</dt><dd>{settings.effective.authentication_enabled ? settings.credential_kind.replace('_', ' ') : 'Off'}</dd></div>
 					<div class="flex items-start justify-between gap-4"><dt class="text-muted-foreground">Instance ID</dt><dd class="max-w-[60%] break-all text-right font-mono text-[11px]">{settings.instance_id}</dd></div>
 				{/if}
@@ -293,9 +313,40 @@
 		<section class="rounded-xl border border-border bg-card p-4 shadow-sm">
 			<div class="mb-3 flex items-center gap-2"><ShieldCheck size={17} /><h2 class="text-sm font-semibold">Connection model</h2></div>
 			<p class="text-sm leading-relaxed text-muted-foreground">The browser is only a client. Agents continue on the control-plane machine when this page closes or reconnects.</p>
-			<div class="mt-3 rounded-lg border border-amber-500/25 bg-amber-500/8 p-3 text-xs leading-relaxed text-amber-800 dark:text-amber-200">
-				XpressClaw authentication does not encrypt traffic. Direct HTTP is appropriate only on an operator-trusted LAN or tailnet. Use an HTTPS reverse proxy for untrusted networks.
-			</div>
+			{#if settings?.effective.effective_https}
+				<div class="mt-3 rounded-lg border border-emerald-500/25 bg-emerald-500/8 p-3 text-xs leading-relaxed text-emerald-900 dark:text-emerald-200">
+					<p class="font-medium">
+						{settings.transport_encryption === 'custom_tls'
+							? 'HTTPS is active with your custom TLS certificate.'
+							: 'HTTPS is active with XpressClaw’s local Root CA.'}
+					</p>
+					<p class="mt-1">
+						Plain HTTP requests on this port automatically redirect to HTTPS so browser Secure Context features (microphone, clipboard, WebSockets) work across your LAN or tailnet.
+					</p>
+					{#if settings.tls_ca_available}
+						<div class="mt-2.5 flex flex-wrap items-center gap-2">
+							<a
+								href="/api/tls/ca.crt"
+								download="xpressclaw-ca.crt"
+								class="inline-flex items-center gap-1.5 rounded-md border border-emerald-600/30 bg-background px-2.5 py-1.5 text-xs font-medium text-foreground hover:bg-accent"
+							>
+								<Download size={13} />Download CA certificate
+							</a>
+							<span class="text-[11px] text-muted-foreground">Install once on each device (or run <code>xpressclaw tls trust</code>).</span>
+						</div>
+						{#if settings.tls_ca_fingerprint}
+							<p class="mt-2 break-all font-mono text-[10px] text-muted-foreground">SHA-256: {settings.tls_ca_fingerprint}</p>
+						{/if}
+						{#if settings.tls_sans.length > 0}
+							<p class="mt-1 break-all text-[11px] text-muted-foreground">SANs: {settings.tls_sans.join(', ')}</p>
+						{/if}
+					{/if}
+				</div>
+			{:else}
+				<div class="mt-3 rounded-lg border border-amber-500/25 bg-amber-500/8 p-3 text-xs leading-relaxed text-amber-800 dark:text-amber-200">
+					This listener is serving plain HTTP. In <strong>Auto</strong> mode, <code>localhost</code> stays plain HTTP (already a browser Secure Context) and non-loopback binds automatically switch to HTTPS with a local Root CA.
+				</div>
+			{/if}
 			<div class="mt-3 rounded-md bg-muted px-3 py-2 font-mono text-[11px] text-foreground break-all">{tunnelCommand}</div>
 		</section>
 	</div>
@@ -310,6 +361,41 @@
 			<div class="mt-5 grid gap-4 sm:grid-cols-[1fr_140px]">
 				<label class="space-y-1.5 text-sm"><span class="font-medium">Bind address or interface</span><input bind:value={bind} required class="w-full rounded-lg border border-input bg-background px-3 py-2 font-mono text-sm" aria-describedby="bind-help" /><span id="bind-help" class="block text-xs text-muted-foreground">Use 127.0.0.1 for local-only, 0.0.0.0 for all IPv4 interfaces, or :: for all IPv6 interfaces.</span></label>
 				<label class="space-y-1.5 text-sm"><span class="font-medium">Port</span><input bind:value={port} type="number" min="1" max="65535" required class="w-full rounded-lg border border-input bg-background px-3 py-2 text-sm" /></label>
+			</div>
+
+			<div class="mt-5 rounded-lg border border-border p-3 space-y-3">
+				<label class="block space-y-1.5 text-sm">
+					<span class="font-medium">HTTPS / TLS mode</span>
+					<select bind:value={tlsMode} class="w-full rounded-lg border border-input bg-background px-3 py-2 text-sm">
+						<option value="auto">Auto — HTTPS on non-loopback, HTTP on localhost (Recommended)</option>
+						<option value="enabled">Always HTTPS — serve HTTPS even on localhost</option>
+						<option value="disabled">Disabled — plain HTTP only (e.g. behind a TLS reverse proxy)</option>
+					</select>
+					<span class="block text-xs text-muted-foreground">
+						{#if willUseHttps(tlsMode, bind)}
+							After restart, this listener will serve <strong>HTTPS</strong> and redirect plain HTTP requests on port {port} to HTTPS.
+						{:else}
+							After restart, this listener will serve <strong>plain HTTP</strong>.
+						{/if}
+					</span>
+				</label>
+
+				{#if tlsMode !== 'disabled'}
+					<details class="text-xs text-muted-foreground" open={Boolean(tlsCertPath || tlsKeyPath)}>
+						<summary class="cursor-pointer font-medium text-foreground">Custom TLS certificate (optional)</summary>
+						<p class="mt-1.5">Leave blank to use XpressClaw’s automatic persistent local Root CA. Set both PEM paths to use your own certificate (such as Tailscale or Let’s Encrypt).</p>
+						<div class="mt-2.5 grid gap-3 sm:grid-cols-2">
+							<label class="space-y-1">
+								<span class="block font-medium text-foreground">Certificate chain PEM path</span>
+								<input bind:value={tlsCertPath} placeholder="/path/to/fullchain.pem" class="w-full rounded-lg border border-input bg-background px-2.5 py-1.5 font-mono text-xs text-foreground" />
+							</label>
+							<label class="space-y-1">
+								<span class="block font-medium text-foreground">Private key PEM path</span>
+								<input bind:value={tlsKeyPath} placeholder="/path/to/privkey.pem" class="w-full rounded-lg border border-input bg-background px-2.5 py-1.5 font-mono text-xs text-foreground" />
+							</label>
+						</div>
+					</details>
+				{/if}
 			</div>
 
 			<label class="mt-5 flex cursor-pointer items-start gap-3 rounded-lg border border-border p-3">

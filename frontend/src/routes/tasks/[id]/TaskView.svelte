@@ -284,6 +284,7 @@
 	let unsubscribeVisibility: (() => void) | null = null;
 	let messagesEl = $state<HTMLDivElement>();
 	let composerEl = $state<HTMLDivElement>();
+	let composerInput = $state<HTMLTextAreaElement>();
 	let taskViewEl = $state<HTMLDivElement>();
 	let taskViewResizeObserver: ResizeObserver | null = null;
 	const detailsPreferenceKey = 'xpressclaw.task.details.collapsed';
@@ -620,7 +621,7 @@
 			: availableCommands.filter((command) => command.name.toLowerCase().includes(slashCommandQuery!))
 	);
 	let slashMenuOpen = $derived(
-		messageInputFocused && !slashMenuDismissed && slashCommandQuery !== null && availableCommands.length > 0
+		messageInputFocused && !messageSending && !slashMenuDismissed && slashCommandQuery !== null && availableCommands.length > 0
 	);
 	let modelOption = $derived(configOptions.find(isModelOption) ?? null);
 	let modelControlsPending = $derived(controlSnapshot?.model_pending ?? false);
@@ -1138,7 +1139,7 @@
 		messageInput = `${command.name.startsWith('/') ? command.name : `/${command.name}`} `;
 		slashMenuDismissed = false;
 		selectedCommandIndex = 0;
-		setTimeout(() => composerEl?.querySelector<HTMLTextAreaElement>('textarea')?.focus(), 0);
+		setTimeout(() => composerInput?.focus(), 0);
 	}
 
 	function handleSelectionAction(action: string, selection: string) {
@@ -1151,7 +1152,7 @@
 		};
 		const selectionPrompt = `${prompts[action] ?? action}:\n\n> ${selection.replaceAll('\n', '\n> ')}`;
 		messageInput = messageInput.trim() ? `${messageInput.trimEnd()}\n\n${selectionPrompt}` : selectionPrompt;
-		setTimeout(() => composerEl?.querySelector<HTMLTextAreaElement>('textarea')?.focus(), 0);
+		setTimeout(() => composerInput?.focus(), 0);
 	}
 
 	function handleComposerPointerDown(event: PointerEvent) {
@@ -2089,7 +2090,7 @@
 	}
 
 	async function sendTaskMessage(immediate = false) {
-		if ((!messageInput.trim() && messageAttachments.length === 0) || !task || platformManaged || configUpdating || composerBlockedByElicitation) return;
+		if (messageSending || (!messageInput.trim() && messageAttachments.length === 0) || !task || platformManaged || configUpdating || composerBlockedByElicitation) return;
 		const content = messageInput.trim();
 		const attachments = messageAttachments;
 		const sentDraftScope = loadedDraftScope ?? messageDraftScope();
@@ -2098,6 +2099,7 @@
 		messageAttachmentError = '';
 		modelMenuOpen = false;
 		slashMenuDismissed = false;
+		composerInput?.focus();
 		messageSending = true;
 		followLatest = true;
 		showJumpToLatest = false;
@@ -2172,7 +2174,7 @@
 	}
 
 	function handleMessagePaste(event: ClipboardEvent) {
-		if (!shouldHandleImagePaste(event)) return;
+		if (messageSending || !shouldHandleImagePaste(event)) return;
 		event.preventDefault();
 		void pastedImageFiles(event)
 			.then(addMessageImages)
@@ -3481,8 +3483,8 @@
 	{:else if task}
 		<div class="flex min-h-0 flex-1 overflow-hidden">
 			<!-- Left: conversation -->
-            <div class="flex-1 flex flex-col overflow-hidden">
-				<div bind:this={messagesEl} onscroll={handleTranscriptScroll} tabindex="-1" aria-label="Task transcript" data-task-transcript-scroll class="flex-1 space-y-4 overflow-y-auto px-3 py-4 sm:px-6 sm:py-5">
+            <div class="flex min-w-0 flex-1 flex-col overflow-hidden">
+				<div bind:this={messagesEl} onscroll={handleTranscriptScroll} tabindex="-1" aria-label="Task transcript" data-task-transcript-scroll class="flex-1 space-y-4 overflow-x-hidden overflow-y-auto px-3 py-4 sm:px-6 sm:py-5">
 					{#if hasEarlierMessages || hasEarlierActivity}
 						<div class="flex flex-wrap items-center justify-center gap-2">
 							{#if hasEarlierMessages}
@@ -3618,7 +3620,7 @@
 								Result
 								<ReadAloud content={latestResult} />
 							</div>
-							<div use:mermaidDiagrams={resultHtml} data-task-result-content class="prose prose-invert prose-sm max-w-none">{@html resultHtml}</div>
+							<div use:mermaidDiagrams={resultHtml} data-task-result-content class="prose prose-invert prose-sm min-w-0 max-w-full overflow-x-auto">{@html resultHtml}</div>
 						</section>
 					{/if}
 
@@ -3983,12 +3985,14 @@
 							<DictationError bind:message={dictationError} />
 							<ImageAttachmentPreviews attachments={messageImagePreviews} onremove={(index) => (messageAttachments = messageAttachments.filter((_, itemIndex) => itemIndex !== index))} />
 
+							<!-- Read-only while sending: disabling a focused box makes the browser drop its focus. -->
 							<textarea
+								bind:this={composerInput}
 								id="task-message-input-{taskId}"
 								bind:value={messageInput}
 								oninput={handleMessageInput}
 								onfocus={() => (messageInputFocused = true)}
-								onblur={() => setTimeout(() => (messageInputFocused = false), 150)}
+								onblur={() => setTimeout(() => (messageInputFocused = document.activeElement === composerInput), 150)}
 								onkeydown={handleMessageKeydown}
 								onpaste={handleMessagePaste}
 								oncompositionstart={() => (composing = true)}
@@ -3996,7 +4000,8 @@
 								placeholder={messagePlaceholder}
 								rows={2}
 								class="max-h-32 w-full resize-none rounded-xl bg-transparent px-4 pb-1 pt-3 text-sm text-foreground placeholder:text-muted-foreground focus:outline-none"
-								disabled={messageSending || interrupting || !activeAgentId || composerBlockedByElicitation}
+								readonly={messageSending}
+								disabled={interrupting || !activeAgentId || composerBlockedByElicitation}
 							></textarea>
 							{#if messageAttachmentError}<div class="px-4 pb-1 text-xs text-destructive">{messageAttachmentError}</div>{/if}
 
@@ -4039,7 +4044,7 @@
 								{:else}
 									<div class="flex-1"></div>
 								{/if}
-								{#key taskId}<DictationButton bind:error={dictationError} disabled={messageSending || interrupting || !activeAgentId || composerBlockedByElicitation} live={{ get: () => messageInput, set: (value) => { messageInput = value; } }} ontranscript={(text) => { messageInput = messageInput.trimEnd() ? `${messageInput.trimEnd()} ${text}` : text; composerEl?.querySelector<HTMLTextAreaElement>('textarea')?.focus(); }} />{/key}
+								{#key taskId}<DictationButton bind:error={dictationError} disabled={messageSending || interrupting || !activeAgentId || composerBlockedByElicitation} live={{ get: () => messageInput, set: (value) => { messageInput = value; } }} ontranscript={(text) => { messageInput = messageInput.trimEnd() ? `${messageInput.trimEnd()} ${text}` : text; composerInput?.focus(); }} />{/key}
 								{#if runningAttempt}
 									<button
 										type="button"

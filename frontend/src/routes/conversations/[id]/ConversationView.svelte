@@ -671,7 +671,7 @@
 		{:else}
 			<div class="flex min-h-0 flex-1">
 				<div class="flex min-w-0 flex-1 flex-col">
-					<div bind:this={messagePane} data-conversation-message-pane class="workspace-scroll-y flex-1 px-4 sm:px-6"><div class="mx-auto max-w-4xl space-y-5 py-5">
+					<div bind:this={messagePane} data-conversation-message-pane class="workspace-scroll-y flex-1 overflow-x-hidden px-4 sm:px-6"><div class="mx-auto max-w-4xl space-y-5 py-5">
 						{#if hasOlderMessages}<div class="flex justify-center"><button type="button" onclick={() => void loadOlderMessages()} disabled={loadingOlderMessages} class="rounded-full border border-border bg-card px-4 py-2 text-xs text-muted-foreground hover:text-foreground disabled:opacity-50">{loadingOlderMessages ? 'Loading earlier messages…' : 'Load earlier messages'}</button></div>{/if}
 						{#if messages.length === 0}<div class="rounded-xl border border-dashed border-border p-10 text-center"><h2 class="font-medium">Start the conversation</h2><p class="mt-2 text-sm text-muted-foreground">Every participating Agent can answer, even while its task lane is busy.</p></div>{/if}
 						{#each messages as message (message.id)}

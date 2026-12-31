@@ -144,7 +144,7 @@
 				<span class="text-xs text-muted-foreground">{timeAgo(event.created_at)}</span>
 			</div>
 			<div class="rounded-lg rounded-tl-[4px] bg-accent/55 px-3.5 py-2.5 text-sm text-foreground shadow-[var(--shadow-hairline)]" data-agent-update-content>
-				<div use:mermaidDiagrams={richHtml} class="prose-chat max-w-none break-words">
+				<div use:mermaidDiagrams={richHtml} class="prose-chat max-w-full overflow-x-auto overflow-y-hidden break-words">
 					{@html richHtml}
 				</div>
 			</div>
@@ -179,7 +179,7 @@
 		{#if expanded}
 			<div class="mb-1 mr-2 border-l border-border/60 py-2 pl-3 text-xs {isTool || richText ? 'ml-4' : 'ml-[5.25rem] sm:ml-[6rem]'}">
 				{#if richText}
-					<div use:mermaidDiagrams={richHtml} data-activity-rich-content class="prose prose-invert prose-sm max-w-none text-xs text-foreground/80">
+					<div use:mermaidDiagrams={richHtml} data-activity-rich-content class="prose prose-invert prose-sm min-w-0 max-w-full overflow-x-auto text-xs text-foreground/80">
 						{@html richHtml}
 					</div>
 				{:else if !isTool}
