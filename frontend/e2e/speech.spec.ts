@@ -637,3 +637,80 @@ test('speech settings validate blank API fields and disable test dictation on pl
 	await page.getByRole('button', { name: 'Save API details' }).click();
 	await expect(page.getByRole('alert')).toContainText('Enter both the transcription API base URL and model');
 });
+
+test('clicking Send while device dictation is listening preserves spoken text if sending fails', async ({ page }) => {
+	await mockApi(page, { enabled: false });
+	await mockDeviceRecognition(page);
+	await page.route('**/api/conversations/voice-chat/messages', async (route) => {
+		if (route.request().method() === 'POST') {
+			return json(route, { error: 'Temporary send failure' }, 500);
+		}
+		return route.fallback();
+	});
+	await page.goto('/conversations/voice-chat');
+	const draft = page.locator('textarea').first();
+	await draft.fill('Typed prefix');
+	await page.getByRole('button', { name: 'Dictate message' }).click();
+	await expect(draft).toHaveValue('Typed prefix spoken on');
+	// Click Send while dictation is still active; sending disables DictationButton,
+	// which must stop dictation without restoring the pre-dictation draft.
+	await page.getByRole('button', { name: 'Send', exact: true }).click();
+	await expect(page.getByRole('button', { name: 'Dictate message' })).toBeEnabled();
+	await expect(draft).toHaveValue('Typed prefix spoken on');
+});
+
+test('switching task threads while device dictation is listening does not overwrite the destination draft', async ({ page }) => {
+	await mockApi(page, { enabled: false });
+	const threads = [
+		{ id: 'voice-task', task_id: 'voice-task', title: 'Main', kind: 'main', agent_id: agent.id, status: 'completed', fork_source_thread_id: null, workflow_step_execution_id: null, session_config: null, context: null, active_attempt_id: null, sort_order: 0, created_at: timestamp, updated_at: timestamp, completed_at: timestamp },
+		{ id: 'voice-thread-2', task_id: 'voice-task', title: 'Follow-up', kind: 'fork', agent_id: agent.id, status: 'completed', fork_source_thread_id: 'voice-task', workflow_step_execution_id: null, session_config: null, context: null, active_attempt_id: null, sort_order: 1, created_at: timestamp, updated_at: timestamp, completed_at: timestamp },
+	];
+	await page.route('**/api/tasks/voice-task', (route) => json(route, { ...task, default_thread_id: 'voice-task', threads }));
+	await page.route('**/api/tasks/voice-task/threads', (route) => json(route, { threads }));
+	await page.addInitScript(() => {
+		const scope = window as unknown as Record<string, unknown>;
+		delete scope.SpeechRecognition;
+		class ControllableRecognition {
+			onstart: (() => void) | null = null;
+			onresult: ((event: unknown) => void) | null = null;
+			onerror: ((event: { error: string }) => void) | null = null;
+			onend: (() => void) | null = null;
+			aborted = false;
+			start() {
+				scope.__activeRecognition = this;
+				queueMicrotask(() => {
+					this.onstart?.();
+					this.onresult?.({ resultIndex: 0, results: [{ isFinal: false, 0: { transcript: 'main thread speech' } }] });
+				});
+			}
+			stop() { queueMicrotask(() => { this.onend?.(); }); }
+			abort() {
+				this.aborted = true;
+				queueMicrotask(() => { this.onerror?.({ error: 'aborted' }); this.onend?.(); });
+			}
+		}
+		scope.webkitSpeechRecognition = ControllableRecognition;
+	});
+	await page.goto('/tasks/voice-task');
+	const draft = page.locator('textarea').first();
+	// Seed a saved draft on the second thread first.
+	await page.getByRole('tab', { name: 'Follow-up' }).click();
+	await draft.fill('Follow-up draft');
+	// Switch back to Main and start live device dictation.
+	await page.getByRole('tab', { name: 'Main' }).click();
+	await draft.fill('Main prefix');
+	await page.getByRole('button', { name: 'Dictate message' }).click();
+	await expect(draft).toHaveValue('Main prefix main thread speech');
+	// Switch to Follow-up while still listening, then simulate a late recognition event.
+	await page.getByRole('tab', { name: 'Follow-up' }).click();
+	await expect(draft).toHaveValue('Follow-up draft');
+	await page.evaluate(() => {
+		const rec = (window as unknown as { __activeRecognition?: { onresult?: (event: unknown) => void; aborted?: boolean } }).__activeRecognition;
+		rec?.onresult?.({ resultIndex: 0, results: [{ isFinal: true, 0: { transcript: 'late leaked speech' } }] });
+	});
+	await expect(draft).toHaveValue('Follow-up draft');
+	expect(await page.evaluate(() => Boolean((window as unknown as { __activeRecognition?: { aborted?: boolean } }).__activeRecognition?.aborted))).toBe(true);
+	// Switching back to Main shows Main's draft kept the words spoken before switching.
+	await page.getByRole('tab', { name: 'Main' }).click();
+	await expect(draft).toHaveValue('Main prefix main thread speech');
+});

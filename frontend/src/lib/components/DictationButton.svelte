@@ -75,8 +75,8 @@
 		deviceAvailable = deviceDictationAvailable();
 		void loadSpeechSettings();
 	});
-	onDestroy(() => { cancel(); error = ''; });
-	$effect(() => { if (disabled || !available) cancel(); });
+	onDestroy(() => { cancel(false); error = ''; });
+	$effect(() => { if (disabled || !available) cancel(false); });
 
 	function releaseMicrophone() {
 		clearTimeout(timer);
@@ -85,7 +85,7 @@
 		stream = undefined;
 	}
 
-	function cancel() {
+	function cancel(restoreDraft = true) {
 		generation += 1;
 		request?.abort();
 		request = undefined;
@@ -93,7 +93,7 @@
 		recorder = undefined;
 		pcm?.cancel();
 		pcm = undefined;
-		if (device) live.set(draftBefore);
+		if (device && restoreDraft) live.set(draftBefore);
 		device?.cancel();
 		device = undefined;
 		writingDraft = false;
@@ -268,7 +268,7 @@
 		{#if phase !== 'idle' && !writingDraft}
 			<!-- While recording, the wave and the stop icon say it; no label. -->
 			{#if phase !== 'recording'}<span class="text-xs text-muted-foreground" role="status">{phase === 'permission' ? 'Microphone…' : 'Transcribing…'}</span>{/if}
-			<button type="button" onclick={cancel} aria-label="Cancel dictation" title="Cancel dictation" class="rounded p-1 text-muted-foreground hover:text-foreground"><X size={14} /></button>
+			<button type="button" onclick={() => cancel(true)} aria-label="Cancel dictation" title="Cancel dictation" class="rounded p-1 text-muted-foreground hover:text-foreground"><X size={14} /></button>
 		{/if}
 		<button
 			type="button"

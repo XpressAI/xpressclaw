@@ -122,6 +122,21 @@
 		return tid ? `task.${taskId}.thread.${tid}` : `task.${taskId}`;
 	};
 	let loadedDraftScope = $state<string | null>(null);
+	let dictationScope = $derived(messageDraftScope());
+	function taskDictationLive(scope: string) {
+		return {
+			get: () => messageInput,
+			set: (value: string) => {
+				if (messageDraftScope() !== scope) return;
+				messageInput = value;
+			},
+		};
+	}
+	function appendTaskTranscript(scope: string, text: string) {
+		if (messageDraftScope() !== scope) return;
+		messageInput = messageInput.trimEnd() ? `${messageInput.trimEnd()} ${text}` : text;
+		composerInput?.focus();
+	}
 
 	interface ElicitationOption {
 		const?: unknown;
@@ -4044,7 +4059,7 @@
 								{:else}
 									<div class="flex-1"></div>
 								{/if}
-								{#key taskId}<DictationButton bind:error={dictationError} disabled={messageSending || interrupting || !activeAgentId || composerBlockedByElicitation} live={{ get: () => messageInput, set: (value) => { messageInput = value; } }} ontranscript={(text) => { messageInput = messageInput.trimEnd() ? `${messageInput.trimEnd()} ${text}` : text; composerInput?.focus(); }} />{/key}
+								{#key dictationScope}<DictationButton bind:error={dictationError} disabled={messageSending || interrupting || !activeAgentId || composerBlockedByElicitation} live={taskDictationLive(dictationScope)} ontranscript={(text) => appendTaskTranscript(dictationScope, text)} />{/key}
 								{#if runningAttempt}
 									<button
 										type="button"
