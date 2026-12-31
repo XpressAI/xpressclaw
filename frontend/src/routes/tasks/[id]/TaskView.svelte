@@ -122,6 +122,21 @@
 		return tid ? `task.${taskId}.thread.${tid}` : `task.${taskId}`;
 	};
 	let loadedDraftScope = $state<string | null>(null);
+	let dictationScope = $derived(messageDraftScope());
+	function taskDictationLive(scope: string) {
+		return {
+			get: () => messageInput,
+			set: (value: string) => {
+				if (messageDraftScope() !== scope) return;
+				messageInput = value;
+			},
+		};
+	}
+	function appendTaskTranscript(scope: string, text: string) {
+		if (messageDraftScope() !== scope) return;
+		messageInput = messageInput.trimEnd() ? `${messageInput.trimEnd()} ${text}` : text;
+		composerInput?.focus();
+	}
 
 	interface ElicitationOption {
 		const?: unknown;
@@ -3904,7 +3919,7 @@
 						{:else if !activeAgentId}
 							<div class="text-xs text-muted-foreground mb-2">Assign an agent before sending a message</div>
 						{/if}
-						<div bind:this={composerEl} class="ai-card relative transition-all focus-within:ring-1 focus-within:ring-primary/35">
+						<div bind:this={composerEl} data-dictation-composer class="ai-card relative transition-all focus-within:ring-1 focus-within:ring-primary/35">
 							{#if slashMenuOpen}
 								<div class="ai-raised absolute bottom-full left-0 right-0 z-40 mb-2 max-h-72 overflow-y-auto p-1.5 sm:right-auto sm:w-96">
 									{#if filteredCommands.length > 0}
@@ -3989,6 +4004,7 @@
 							<textarea
 								bind:this={composerInput}
 								id="task-message-input-{taskId}"
+								data-dictation-input
 								bind:value={messageInput}
 								oninput={handleMessageInput}
 								onfocus={() => (messageInputFocused = true)}
@@ -4005,7 +4021,7 @@
 							></textarea>
 							{#if messageAttachmentError}<div class="px-4 pb-1 text-xs text-destructive">{messageAttachmentError}</div>{/if}
 
-							<div class="flex min-h-9 items-center gap-2 px-3 pb-2">
+							<div data-dictation-row class="flex min-h-9 items-center gap-2 px-3 pb-2">
 								<input bind:this={messageImageInput} type="file" multiple onchange={handleMessageImageInput} class="hidden" />
 								<button type="button" onclick={() => messageImageInput?.click()}
 									disabled={messageSending || interrupting || !activeAgentId || composerBlockedByElicitation || messageAttachments.length >= MAX_IMAGE_ATTACHMENTS}
@@ -4013,7 +4029,6 @@
 									class="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg text-muted-foreground transition-colors hover:bg-accent hover:text-foreground disabled:opacity-30">
 									<svg class="h-4 w-4" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="m21.44 11.05-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48" /></svg>
 								</button>
-								{#key taskId}<DictationButton bind:error={dictationError} disabled={messageSending || interrupting || !activeAgentId || composerBlockedByElicitation} ontranscript={(text) => { messageInput = messageInput.trimEnd() ? `${messageInput.trimEnd()} ${text}` : text; composerInput?.focus(); }} />{/key}
 								{#if activeAgentId}
 									<div class="flex min-w-0 flex-1 items-center gap-3 overflow-x-auto scrollbar-hide">
 										{#each otherConfigOptions as option}
@@ -4045,6 +4060,7 @@
 								{:else}
 									<div class="flex-1"></div>
 								{/if}
+								{#key dictationScope}<DictationButton bind:error={dictationError} disabled={messageSending || interrupting || !activeAgentId || composerBlockedByElicitation} live={taskDictationLive(dictationScope)} ontranscript={(text) => appendTaskTranscript(dictationScope, text)} />{/key}
 								{#if runningAttempt}
 									<button
 										type="button"

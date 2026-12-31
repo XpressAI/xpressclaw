@@ -1,10 +1,16 @@
 import { writable } from 'svelte/store';
-import { request, requestResponse, settings, type SpeechSettings } from '$lib/api';
+import { request, requestResponse, settings, type DictationSource, type SpeechSettings } from '$lib/api';
 import { renderContent } from '$lib/formatMessage';
 import { splitMessageVisualizations } from '$lib/messageVisualizations';
 
 export const speechSettings = writable<SpeechSettings | null>(null);
 let settingsRequest: Promise<void> | undefined;
+
+// The saved choice, or the default for instances that never chose: keep an
+// enabled service, otherwise use the device.
+export function dictationSource(config: SpeechSettings | null): DictationSource {
+	return config?.dictation_source ?? (config?.enabled ? 'service' : 'device');
+}
 
 export function loadSpeechSettings(): Promise<void> {
 	return settingsRequest ??= settings.getSpeech()

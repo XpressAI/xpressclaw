@@ -134,29 +134,22 @@ async function mockMedia(page: Page, mime = 'audio/webm;codecs=opus', deferredPe
 	}, { mime, deferredPermission });
 }
 
-test('speech settings retain, replace, and explicitly clear the server key', async ({ page }) => {
+test('speech settings save the API key and read aloud voice, and can remove the key', async ({ page }) => {
 	const state = await mockApi(page, { enabled: false });
 	await page.goto('/settings/speech');
 	await expect(page.getByRole('heading', { name: 'Speech', exact: true })).toBeVisible();
-	await expect(page.getByLabel('API key', { exact: true })).toHaveValue('');
-	await page.getByLabel('Enable speech').check();
-	await page.getByLabel('Voice', { exact: true }).fill('another-voice');
-	await page.getByRole('button', { name: 'Save speech settings' }).click();
-	await expect(page.getByRole('status').filter({ hasText: 'Saved' })).toBeVisible();
-	expect(state.saved[0]).toMatchObject({ enabled: true, voice: 'another-voice' });
-	expect(state.saved[0]).not.toHaveProperty('api_key');
-	await page.getByLabel('API key', { exact: true }).fill('new-private-key');
-	await page.getByRole('button', { name: 'Save speech settings' }).click();
-	await expect(page.getByLabel('API key', { exact: true })).toHaveValue('');
-	expect(state.saved[1].api_key).toBe('new-private-key');
+	await page.getByRole('radio', { name: /API Access/ }).check();
+	await page.getByRole('textbox', { name: 'Transcription API key' }).fill('new-private-key');
+	await page.getByRole('button', { name: 'Save API details' }).click();
+	await expect(page.getByRole('textbox', { name: 'Transcription API key' })).toHaveValue('');
+	expect(state.saved.at(-1)).toMatchObject({ enabled: true, api_key: 'new-private-key' });
 	expect(await page.evaluate(() => JSON.stringify({ ...localStorage, ...sessionStorage }))).not.toContain('new-private-key');
+	await page.getByLabel('Voice', { exact: true }).fill('another-voice');
+	await page.getByRole('button', { name: 'Save read aloud' }).click();
+	await expect.poll(() => state.saved.at(-1)?.voice).toBe('another-voice');
+	expect(state.saved.at(-1)).not.toHaveProperty('api_key');
 	await page.getByRole('button', { name: 'Remove saved key' }).click();
-	await page.getByRole('button', { name: 'Save speech settings' }).click();
-	await expect(page.getByText('No API key saved.')).toBeVisible();
-	expect(state.saved[2].api_key).toBe('');
-	await page.getByRole('link', { name: 'P Profile', exact: true }).click();
-	await page.getByRole('link', { name: 'S Speech', exact: true }).click();
-	await expect(page.getByLabel('Voice', { exact: true })).toHaveValue('another-voice');
+	await expect.poll(() => state.saved.at(-1)?.api_key).toBe('');
 });
 
 for (const [path, mime, extension] of [
@@ -180,8 +173,21 @@ for (const [path, mime, extension] of [
 		await page.goto(path);
 		const draft = page.locator('textarea').first();
 		await draft.fill('Typed words');
-		await page.getByRole('button', { name: 'Dictate message' }).click();
-		await expect(page.getByRole('status').filter({ hasText: 'Recording' })).toBeVisible();
+		// The microphone is the control immediately before Send in every composer,
+		// and it stays there while the recording status is shown.
+		const microphone = page.getByRole('button', { name: 'Dictate message' });
+		const sendButton = page.getByRole('button', { name: /^Send( message| work)?$/ });
+		const gapToSend = async (control: typeof microphone) => {
+			const [microphoneBox, sendBox] = [await control.boundingBox(), await sendButton.boundingBox()];
+			expect(Math.abs((microphoneBox!.y + microphoneBox!.height / 2) - (sendBox!.y + sendBox!.height / 2))).toBeLessThan(2);
+			return sendBox!.x - (microphoneBox!.x + microphoneBox!.width);
+		};
+		const idleGap = await gapToSend(microphone);
+		expect(idleGap).toBeGreaterThanOrEqual(0);
+		expect(idleGap).toBeLessThanOrEqual(16);
+		await microphone.click();
+		await expect(page.getByRole('button', { name: 'Finish dictation' })).toBeVisible();
+		expect(await gapToSend(page.getByRole('button', { name: 'Finish dictation' }))).toBe(idleGap);
 		await page.getByRole('button', { name: 'Finish dictation' }).click();
 		await expect(draft).toHaveValue('Typed words dictated words');
 		expect(uploads).toBe(1);
@@ -263,8 +269,109 @@ test('read aloud retries CSRF, reads long prose in chunks, and stops competing p
 	expect(await page.evaluate(() => window.speechTest.closed)).toBe(2);
 });
 
+// Stands in for the browser's Web Speech API, which has no recognition backend in test browsers.
+async function mockDeviceRecognition(page: Page, available = true) {
+	await page.addInitScript((available) => {
+		const scope = window as unknown as Record<string, unknown>;
+		delete scope.SpeechRecognition;
+		delete scope.webkitSpeechRecognition;
+		if (!available) return;
+		class FakeRecognition {
+			onstart: (() => void) | null = null;
+			onresult: ((event: unknown) => void) | null = null;
+			onerror: ((event: { error: string }) => void) | null = null;
+			onend: (() => void) | null = null;
+			start() {
+				queueMicrotask(() => {
+					this.onstart?.();
+					// Chrome reports words while they are still being revised.
+					this.onresult?.({ resultIndex: 0, results: [{ isFinal: false, 0: { transcript: 'spoken on' } }] });
+				});
+			}
+			stop() {
+				queueMicrotask(() => {
+					this.onresult?.({ resultIndex: 0, results: [{ isFinal: true, 0: { transcript: ' spoken on the device ' } }] });
+					this.onend?.();
+				});
+			}
+			abort() { queueMicrotask(() => { this.onerror?.({ error: 'aborted' }); this.onend?.(); }); }
+		}
+		scope.webkitSpeechRecognition = FakeRecognition;
+	}, available);
+}
+
+for (const path of ['/conversations/voice-chat', '/']) {
+	test(`device dictation fills the draft without a transcription service: ${path}`, async ({ page }) => {
+		const state = await mockApi(page, { enabled: false });
+		await mockDeviceRecognition(page);
+		let uploads = 0;
+		await page.route('**/api/speech/transcriptions', async (route) => { uploads += 1; await json(route, { text: 'Must not be used' }); });
+		await page.goto(path);
+		const draft = page.locator('textarea').first();
+		await draft.fill('Typed words');
+		await page.getByRole('button', { name: 'Dictate message' }).click();
+		// Words appear in the draft as they are heard, with no status beside the microphone.
+		await expect(draft).toHaveValue('Typed words spoken on');
+		await expect(page.getByRole('status').filter({ hasText: /Recording|spoken/ })).toHaveCount(0);
+		// Enter finishes dictation without sending the message.
+		await draft.press('Enter');
+		await expect(draft).toHaveValue('Typed words spoken on the device');
+		expect(uploads).toBe(0);
+		expect(state.sent).toEqual([]);
+	});
+}
+
+test('speech settings let the device microphone be tried', async ({ page }) => {
+	await mockApi(page, { enabled: false });
+	await mockDeviceRecognition(page);
+	await page.goto('/settings/speech');
+	const tryBox = page.locator('[data-dictation-test]');
+	await tryBox.getByRole('button', { name: 'Dictate message' }).click();
+	await tryBox.getByRole('button', { name: 'Finish dictation' }).click();
+	await expect(tryBox.getByRole('textbox', { name: 'Dictation test' })).toHaveValue('spoken on the device');
+});
+
+test('onboarding saves the dictation choice and lets API Access be tried in the same box', async ({ page }) => {
+	const state = await mockApi(page, { enabled: false });
+	await page.route('**/api/setup/status', (route) => json(route, { setup_complete: false }));
+	await mockDeviceRecognition(page);
+	await mockMedia(page);
+	await page.route('**/api/speech/transcriptions', async (route) => { await json(route, { text: 'heard through the API' }); });
+	await page.goto('/setup');
+	const section = page.locator('[data-setup-dictation]');
+	const tryBox = section.locator('[data-dictation-test]');
+	await expect(section.getByRole('radio', { name: /Device Microphone/ })).toBeChecked();
+	await expect(section.getByRole('textbox', { name: 'Transcription API key' })).toHaveCount(0);
+	// Selecting API Access expands its fields.
+	await section.getByRole('radio', { name: /API Access/ }).check();
+	await expect.poll(() => state.saved.at(-1)?.dictation_source).toBe('service');
+	await section.getByRole('textbox', { name: 'Transcription API key' }).fill('onboarding-key');
+	await section.getByRole('button', { name: 'Save API details' }).click();
+	await expect(section.getByRole('status').filter({ hasText: 'Saved' })).toBeVisible();
+	expect(state.saved.at(-1)).toMatchObject({ enabled: true, api_key: 'onboarding-key', base_url: defaults.base_url });
+	await expect(page).toHaveURL(/\/setup/);
+	await tryBox.getByRole('button', { name: 'Dictate message' }).click();
+	await tryBox.getByRole('button', { name: 'Finish dictation' }).click();
+	await expect(tryBox.getByRole('textbox', { name: 'Dictation test' })).toHaveValue('heard through the API');
+});
+
+test('the saved choice of this device wins over an enabled transcription service', async ({ page }) => {
+	const state = await mockApi(page);
+	(state.settings as Record<string, unknown>).dictation_source = 'device';
+	await mockMedia(page);
+	await mockDeviceRecognition(page);
+	let uploads = 0;
+	await page.route('**/api/speech/transcriptions', async (route) => { uploads += 1; await json(route, { text: 'from the service' }); });
+	await page.goto('/conversations/voice-chat');
+	await page.getByRole('button', { name: 'Dictate message' }).click();
+	await page.getByRole('button', { name: 'Finish dictation' }).click();
+	await expect(page.locator('textarea').first()).toHaveValue('spoken on the device');
+	expect(uploads).toBe(0);
+});
+
 test('speech controls stay hidden while disabled', async ({ page }) => {
 	await mockApi(page, { enabled: false });
+	await mockDeviceRecognition(page, false);
 	await page.goto('/conversations/voice-chat');
 	await expect(page.locator('textarea').first()).toBeVisible();
 	await expect(page.getByRole('button', { name: 'Dictate message' })).toHaveCount(0);
@@ -436,4 +543,299 @@ test('read aloud decodes and plays provider audio through the native browser aud
 	await expect.poll(() => page.evaluate(() => window.speechTest.played)).toBe(1);
 	await expect(reply.getByRole('button', { name: 'Read aloud', exact: true })).toBeVisible();
 	await expect(reply.getByRole('alert')).toHaveCount(0);
+});
+
+test('device dictation does not duplicate repeated final segments and keeps unfinalized words on stop', async ({ page }) => {
+	await mockApi(page, { enabled: false });
+	await page.addInitScript(() => {
+		const scope = window as unknown as Record<string, unknown>;
+		delete scope.SpeechRecognition;
+		class CumulativeRecognition {
+			onstart: (() => void) | null = null;
+			onresult: ((event: unknown) => void) | null = null;
+			onerror: ((event: { error: string }) => void) | null = null;
+			onend: (() => void) | null = null;
+			start() {
+				queueMicrotask(() => {
+					this.onstart?.();
+					// Simulate Chrome Android / WebKit repeating resultIndex = 0 across results,
+					// plus an interim tail that is never promoted to isFinal before onend.
+					this.onresult?.({
+						resultIndex: 0,
+						results: [{ isFinal: true, 0: { transcript: 'first phrase' } }],
+					});
+					this.onresult?.({
+						resultIndex: 0,
+						results: [
+							{ isFinal: true, 0: { transcript: 'first phrase' } },
+							{ isFinal: false, 0: { transcript: 'second phrase' } },
+						],
+					});
+				});
+			}
+			stop() {
+				queueMicrotask(() => { this.onend?.(); });
+			}
+			abort() { queueMicrotask(() => { this.onend?.(); }); }
+		}
+		scope.webkitSpeechRecognition = CumulativeRecognition;
+	});
+	await page.goto('/conversations/voice-chat');
+	const draft = page.locator('textarea').first();
+	await page.getByRole('button', { name: 'Dictate message' }).click();
+	await expect(draft).toHaveValue('first phrase second phrase');
+	await page.getByRole('button', { name: 'Finish dictation' }).click();
+	// Only finalized text is kept when finals exist, without duplicating "first phrase".
+	await expect(draft).toHaveValue('first phrase');
+	await expect(page.getByRole('alert')).toHaveCount(0);
+});
+
+test('device dictation keeps interim words if the browser stops without finalizing them', async ({ page }) => {
+	await mockApi(page, { enabled: false });
+	await page.addInitScript(() => {
+		const scope = window as unknown as Record<string, unknown>;
+		delete scope.SpeechRecognition;
+		class InterimOnlyRecognition {
+			onstart: (() => void) | null = null;
+			onresult: ((event: unknown) => void) | null = null;
+			onerror: ((event: { error: string }) => void) | null = null;
+			onend: (() => void) | null = null;
+			start() {
+				queueMicrotask(() => {
+					this.onstart?.();
+					this.onresult?.({
+						resultIndex: 0,
+						results: [{ isFinal: false, 0: { transcript: 'quick note' } }],
+					});
+				});
+			}
+			stop() { queueMicrotask(() => { this.onend?.(); }); }
+			abort() { queueMicrotask(() => { this.onend?.(); }); }
+		}
+		scope.webkitSpeechRecognition = InterimOnlyRecognition;
+	});
+	await page.goto('/conversations/voice-chat');
+	const draft = page.locator('textarea').first();
+	await page.getByRole('button', { name: 'Dictate message' }).click();
+	await expect(draft).toHaveValue('quick note');
+	await page.getByRole('button', { name: 'Finish dictation' }).click();
+	await expect(draft).toHaveValue('quick note');
+	await expect(page.getByRole('alert')).toHaveCount(0);
+});
+
+test('speech settings validate blank API fields and disable test dictation on plain HTTP', async ({ page }) => {
+	await mockApi(page, { enabled: true });
+	await page.addInitScript(() => {
+		Object.defineProperty(window, 'isSecureContext', { configurable: true, value: false });
+	});
+	await page.goto('/settings/speech');
+	const tryBox = page.locator('[data-dictation-test]');
+	await expect(tryBox).toContainText('The microphone needs HTTPS or localhost');
+	await expect(tryBox.getByRole('button', { name: 'Dictate message' })).toBeDisabled();
+
+	await page.getByRole('textbox', { name: 'Transcription API base URL' }).fill('');
+	await page.getByRole('button', { name: 'Save API details' }).click();
+	await expect(page.getByRole('alert')).toContainText('Enter both the transcription API base URL and model');
+});
+
+test('clicking Send while device dictation is listening preserves spoken text if sending fails', async ({ page }) => {
+	await mockApi(page, { enabled: false });
+	await mockDeviceRecognition(page);
+	await page.route('**/api/conversations/voice-chat/messages', async (route) => {
+		if (route.request().method() === 'POST') {
+			return json(route, { error: 'Temporary send failure' }, 500);
+		}
+		return route.fallback();
+	});
+	await page.goto('/conversations/voice-chat');
+	const draft = page.locator('textarea').first();
+	await draft.fill('Typed prefix');
+	await page.getByRole('button', { name: 'Dictate message' }).click();
+	await expect(draft).toHaveValue('Typed prefix spoken on');
+	// Click Send while dictation is still active; sending disables DictationButton,
+	// which must stop dictation without restoring the pre-dictation draft.
+	await page.getByRole('button', { name: 'Send', exact: true }).click();
+	await expect(page.getByRole('button', { name: 'Dictate message' })).toBeEnabled();
+	await expect(draft).toHaveValue('Typed prefix spoken on');
+});
+
+test('switching task threads while device dictation is listening does not overwrite the destination draft', async ({ page }) => {
+	await mockApi(page, { enabled: false });
+	const threads = [
+		{ id: 'voice-task', task_id: 'voice-task', title: 'Main', kind: 'main', agent_id: agent.id, status: 'completed', fork_source_thread_id: null, workflow_step_execution_id: null, session_config: null, context: null, active_attempt_id: null, sort_order: 0, created_at: timestamp, updated_at: timestamp, completed_at: timestamp },
+		{ id: 'voice-thread-2', task_id: 'voice-task', title: 'Follow-up', kind: 'fork', agent_id: agent.id, status: 'completed', fork_source_thread_id: 'voice-task', workflow_step_execution_id: null, session_config: null, context: null, active_attempt_id: null, sort_order: 1, created_at: timestamp, updated_at: timestamp, completed_at: timestamp },
+	];
+	await page.route('**/api/tasks/voice-task', (route) => json(route, { ...task, default_thread_id: 'voice-task', threads }));
+	await page.route('**/api/tasks/voice-task/threads', (route) => json(route, { threads }));
+	await page.addInitScript(() => {
+		const scope = window as unknown as Record<string, unknown>;
+		delete scope.SpeechRecognition;
+		class ControllableRecognition {
+			onstart: (() => void) | null = null;
+			onresult: ((event: unknown) => void) | null = null;
+			onerror: ((event: { error: string }) => void) | null = null;
+			onend: (() => void) | null = null;
+			aborted = false;
+			start() {
+				scope.__activeRecognition = this;
+				queueMicrotask(() => {
+					this.onstart?.();
+					this.onresult?.({ resultIndex: 0, results: [{ isFinal: false, 0: { transcript: 'main thread speech' } }] });
+				});
+			}
+			stop() { queueMicrotask(() => { this.onend?.(); }); }
+			abort() {
+				this.aborted = true;
+				queueMicrotask(() => { this.onerror?.({ error: 'aborted' }); this.onend?.(); });
+			}
+		}
+		scope.webkitSpeechRecognition = ControllableRecognition;
+	});
+	await page.goto('/tasks/voice-task');
+	const draft = page.locator('textarea').first();
+	// Seed a saved draft on the second thread first.
+	await page.getByRole('tab', { name: 'Follow-up' }).click();
+	await draft.fill('Follow-up draft');
+	// Switch back to Main and start live device dictation.
+	await page.getByRole('tab', { name: 'Main' }).click();
+	await draft.fill('Main prefix');
+	await page.getByRole('button', { name: 'Dictate message' }).click();
+	await expect(draft).toHaveValue('Main prefix main thread speech');
+	// Switch to Follow-up while still listening, then simulate a late recognition event.
+	await page.getByRole('tab', { name: 'Follow-up' }).click();
+	await expect(draft).toHaveValue('Follow-up draft');
+	await page.evaluate(() => {
+		const rec = (window as unknown as { __activeRecognition?: { onresult?: (event: unknown) => void; aborted?: boolean } }).__activeRecognition;
+		rec?.onresult?.({ resultIndex: 0, results: [{ isFinal: true, 0: { transcript: 'late leaked speech' } }] });
+	});
+	await expect(draft).toHaveValue('Follow-up draft');
+	expect(await page.evaluate(() => Boolean((window as unknown as { __activeRecognition?: { aborted?: boolean } }).__activeRecognition?.aborted))).toBe(true);
+	// Switching back to Main shows Main's draft kept the words spoken before switching.
+	await page.getByRole('tab', { name: 'Main' }).click();
+	await expect(draft).toHaveValue('Main prefix main thread speech');
+});
+
+test('manual edits during live device dictation are preserved across progress, finalization, and errors', async ({ page }) => {
+	await mockApi(page, { enabled: false });
+	await page.addInitScript(() => {
+		const scope = window as unknown as Record<string, unknown>;
+		delete scope.SpeechRecognition;
+		class EditableRecognition {
+			onstart: (() => void) | null = null;
+			onresult: ((event: unknown) => void) | null = null;
+			onerror: ((event: { error: string }) => void) | null = null;
+			onend: (() => void) | null = null;
+			start() {
+				scope.__editableRecognition = this;
+				queueMicrotask(() => {
+					this.onstart?.();
+					this.onresult?.({ resultIndex: 0, results: [{ isFinal: false, 0: { transcript: 'spoken on' } }] });
+				});
+			}
+			stop() {
+				queueMicrotask(() => {
+					this.onresult?.({ resultIndex: 0, results: [{ isFinal: true, 0: { transcript: 'spoken on the device' } }] });
+					this.onend?.();
+				});
+			}
+			abort() { queueMicrotask(() => { this.onerror?.({ error: 'aborted' }); this.onend?.(); }); }
+		}
+		scope.webkitSpeechRecognition = EditableRecognition;
+	});
+	await page.goto('/conversations/voice-chat');
+	const draft = page.locator('textarea').first();
+	await draft.fill('Typed');
+	await page.getByRole('button', { name: 'Dictate message' }).click();
+	await expect(draft).toHaveValue('Typed spoken on');
+
+	// Edit the prefix before the live tail; subsequent recognition keeps the edited prefix.
+	await draft.fill('Edited spoken on');
+	await page.evaluate(() => {
+		const rec = (window as unknown as { __editableRecognition?: { onresult?: (event: unknown) => void } }).__editableRecognition;
+		rec?.onresult?.({ resultIndex: 0, results: [{ isFinal: false, 0: { transcript: 'spoken on the' } }] });
+	});
+	await expect(draft).toHaveValue('Edited spoken on the');
+
+	// Edit inside/after the live tail; finalization appends only new words after the edit.
+	await draft.fill('Edited spoken on the!');
+	await page.getByRole('button', { name: 'Finish dictation' }).click();
+	await expect(draft).toHaveValue('Edited spoken on the! device');
+
+	// Start another dictation, manually edit the draft, and trigger a recognition error;
+	// the manual edit must not be reverted.
+	await draft.fill('Second note');
+	await page.getByRole('button', { name: 'Dictate message' }).click();
+	await expect(draft).toHaveValue('Second note spoken on');
+	await draft.fill('Second note edited manually');
+	await page.evaluate(() => {
+		const rec = (window as unknown as { __editableRecognition?: { onerror?: (event: { error: string }) => void } }).__editableRecognition;
+		rec?.onerror?.({ error: 'network' });
+	});
+	await expect(page.getByRole('alert')).toContainText('Speech recognition could not be reached');
+	await expect(draft).toHaveValue('Second note edited manually');
+
+	// Correcting an interim mishearing ("turn write" -> "turn right!") must keep
+	// receiving subsequent words even when recognition later revises the absorbed phrase.
+	await draft.fill('');
+	await page.getByRole('button', { name: 'Dictate message' }).click();
+	await expect(draft).toHaveValue('spoken on');
+	await page.evaluate(() => {
+		const rec = (window as unknown as { __editableRecognition?: { onresult?: (event: unknown) => void } }).__editableRecognition;
+		rec?.onresult?.({ resultIndex: 0, results: [{ isFinal: false, 0: { transcript: 'turn write' } }] });
+	});
+	await expect(draft).toHaveValue('turn write');
+	await draft.fill('turn right!');
+	await page.evaluate(() => {
+		const rec = (window as unknown as { __editableRecognition?: { onresult?: (event: unknown) => void } }).__editableRecognition;
+		rec?.onresult?.({ resultIndex: 0, results: [{ isFinal: false, 0: { transcript: 'turn right at the next street then stop' } }] });
+	});
+	await expect(draft).toHaveValue('turn right! at the next street then stop');
+	await page.evaluate(() => {
+		const rec = (window as unknown as { __editableRecognition?: { onresult?: (event: unknown) => void; onend?: () => void } }).__editableRecognition;
+		rec?.onresult?.({ resultIndex: 0, results: [{ isFinal: true, 0: { transcript: 'turn right at the next street then stop now' } }] });
+		rec?.onend?.();
+	});
+	await expect(draft).toHaveValue('turn right! at the next street then stop now');
+
+	// Revising a multi-word absorbed phrase to fewer tokens ("two hundred" -> "200")
+	// must not drop the first newly spoken word after the revised phrase.
+	await draft.fill('');
+	await page.getByRole('button', { name: 'Dictate message' }).click();
+	await expect(draft).toHaveValue('spoken on');
+	await page.evaluate(() => {
+		const rec = (window as unknown as { __editableRecognition?: { onresult?: (event: unknown) => void } }).__editableRecognition;
+		rec?.onresult?.({ resultIndex: 0, results: [{ isFinal: false, 0: { transcript: 'two hundred' } }] });
+	});
+	await expect(draft).toHaveValue('two hundred');
+	await draft.fill('200');
+	await page.evaluate(() => {
+		const rec = (window as unknown as { __editableRecognition?: { onresult?: (event: unknown) => void; onend?: () => void } }).__editableRecognition;
+		rec?.onresult?.({ resultIndex: 0, results: [{ isFinal: true, 0: { transcript: '200 dollars please' } }] });
+		rec?.onend?.();
+	});
+	await expect(draft).toHaveValue('200 dollars please');
+});
+
+test('Enter only finishes dictation inside the originating composer', async ({ page }) => {
+	const state = await mockApi(page, { enabled: false });
+	await mockDeviceRecognition(page);
+	await page.goto('/settings/speech');
+	const tryBox = page.locator('[data-dictation-test]');
+	const tryInput = tryBox.getByRole('textbox', { name: 'Dictation test' });
+	await tryBox.getByRole('button', { name: 'Dictate message' }).click();
+	await expect(tryBox.getByRole('button', { name: 'Finish dictation' })).toBeVisible();
+	await expect(tryInput).toHaveValue('spoken on');
+
+	// Pressing Enter in an unrelated form input outside the recording composer must keep
+	// dictation running and let the focused form handle Enter normally.
+	const voiceInput = page.getByLabel('Voice', { exact: true });
+	await voiceInput.fill('custom-voice');
+	await voiceInput.press('Enter');
+	await expect.poll(() => state.saved.at(-1)?.voice).toBe('custom-voice');
+	await expect(tryBox.getByRole('button', { name: 'Finish dictation' })).toBeVisible();
+
+	// Pressing Enter inside the recording composer's own textarea finishes dictation.
+	await tryInput.press('Enter');
+	await expect(tryInput).toHaveValue('spoken on the device');
+	await expect(tryBox.getByRole('button', { name: 'Dictate message' })).toBeVisible();
 });

@@ -31,10 +31,23 @@ pub fn routes() -> Router<AppState> {
         .layer(DefaultBodyLimit::max(MAX_AUDIO_BYTES + 64 * 1024))
 }
 
+/// Where dictation turns speech into text.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub(super) enum DictationSource {
+    /// The speech recognition built into the user's browser. No provider or key.
+    Device,
+    /// The instance's OpenAI-compatible transcription service.
+    Service,
+}
+
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(default)]
 struct SpeechConfig {
     enabled: bool,
+    /// The saved choice. Absent in files written before the choice existed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    dictation_source: Option<DictationSource>,
     base_url: String,
     api_key: String,
     stt_model: String,
@@ -46,6 +59,7 @@ impl Default for SpeechConfig {
     fn default() -> Self {
         Self {
             enabled: false,
+            dictation_source: None,
             base_url: "https://api.openai.com/v1".into(),
             api_key: String::new(),
             stt_model: "whisper-1".into(),
@@ -58,6 +72,7 @@ impl Default for SpeechConfig {
 #[derive(Serialize)]
 pub(super) struct SpeechSettings {
     enabled: bool,
+    dictation_source: DictationSource,
     base_url: String,
     has_api_key: bool,
     stt_model: String,
@@ -65,10 +80,23 @@ pub(super) struct SpeechSettings {
     voice: String,
 }
 
+impl SpeechConfig {
+    /// Without a saved choice, an instance that already enabled its service keeps
+    /// dictating through it, and every other instance uses the device.
+    fn effective_dictation_source(&self) -> DictationSource {
+        self.dictation_source.unwrap_or(if self.enabled {
+            DictationSource::Service
+        } else {
+            DictationSource::Device
+        })
+    }
+}
+
 impl From<SpeechConfig> for SpeechSettings {
     fn from(config: SpeechConfig) -> Self {
         Self {
             enabled: config.enabled,
+            dictation_source: config.effective_dictation_source(),
             has_api_key: !config.api_key.is_empty(),
             base_url: config.base_url,
             stt_model: config.stt_model,
@@ -81,6 +109,8 @@ impl From<SpeechConfig> for SpeechSettings {
 #[derive(Deserialize)]
 pub(super) struct UpdateSpeechSettings {
     enabled: bool,
+    /// Omitted preserves the saved choice.
+    dictation_source: Option<DictationSource>,
     base_url: String,
     /// Omitted preserves the saved key; an empty string clears it.
     api_key: Option<String>,
@@ -191,6 +221,7 @@ pub(super) async fn put_settings(
     let saved = SpeechConfig::load(directory)?;
     let mut config = SpeechConfig {
         enabled: input.enabled,
+        dictation_source: input.dictation_source.or(saved.dictation_source),
         base_url: input.base_url,
         api_key: input.api_key.unwrap_or(saved.api_key),
         stt_model: input.stt_model,
@@ -459,6 +490,7 @@ mod tests {
     fn enable(state: &AppState, url: String) {
         SpeechConfig {
             enabled: true,
+            dictation_source: None,
             base_url: url,
             api_key: "secret-provider-key".into(),
             stt_model: "custom-transcriber".into(),
@@ -517,6 +549,36 @@ mod tests {
             axum::serve(listener, router).await.unwrap();
         });
         Provider { url, task }
+    }
+
+    #[tokio::test]
+    async fn dictation_source_defaults_from_enabled_and_persists_once_chosen() {
+        let (state, root) = state();
+        let Json(settings) = get_settings(State(state.clone())).await.unwrap();
+        assert_eq!(
+            serde_json::to_value(&settings).unwrap()["dictation_source"],
+            "device"
+        );
+
+        let mut input = json!({"enabled": true, "base_url": "http://localhost:9000/v1", "stt_model": "stt", "tts_model": "tts", "voice": "voice"});
+        let value = json_body(put(state.clone(), input.clone()).await).await;
+        assert_eq!(value["dictation_source"], "service");
+        assert!(SpeechConfig::load(root.path())
+            .unwrap()
+            .dictation_source
+            .is_none());
+
+        input["dictation_source"] = json!("device");
+        let value = json_body(put(state.clone(), input.clone()).await).await;
+        assert_eq!(value["dictation_source"], "device");
+        assert_eq!(value["enabled"], true);
+
+        input.as_object_mut().unwrap().remove("dictation_source");
+        let value = json_body(put(state.clone(), input.clone()).await).await;
+        assert_eq!(value["dictation_source"], "device");
+
+        input["dictation_source"] = json!("elsewhere");
+        assert!(put(state, input).await.status().is_client_error());
     }
 
     #[tokio::test]
