@@ -3120,9 +3120,10 @@ fn restore_rejected_antigravity_prompt(
                 "SELECT trigger_message_id FROM work_attempts
                  WHERE task_id = ?1
                    AND COALESCE(thread_id, task_id) = ?4
-                   AND id != ?2 AND started_at IS NOT NULL
+                   AND id != ?2
+                   AND (started_at IS NOT NULL OR status IN ('completed', 'failed'))
                    AND NOT (status = 'interrupted' AND native_session_id IS NULL)
-                   AND (?3 IS NULL OR trigger_message_id IS NULL OR trigger_message_id < ?3)
+                   AND (?3 IS NULL OR trigger_message_id IS NULL OR trigger_message_id <= ?3)
                  ORDER BY trigger_message_id DESC, created_at DESC, rowid DESC LIMIT 1",
                 rusqlite::params![item.task_id, attempt_id, trigger_message_id, thread_id],
                 |row| row.get::<_, Option<i64>>(0),
@@ -3175,62 +3176,81 @@ fn restore_rejected_antigravity_prompt(
         {
             return Ok(false);
         }
-        let thread = crate::tasks::threads::TaskThreadManager::new(db.clone())
-            .get_for_task(&item.task_id, thread_id)
-            .ok();
-        let fork_source_thread = thread
+        let threads = crate::tasks::threads::TaskThreadManager::new(db.clone());
+        let thread = threads.get_for_task(&item.task_id, thread_id).ok();
+        let is_default_thread = thread
+            .as_ref()
+            .map(|t| {
+                t.id == task
+                    .default_thread_id
+                    .as_deref()
+                    .unwrap_or(task.id.as_str())
+            })
+            .unwrap_or(true);
+        let thread_fork_source = thread
             .as_ref()
             .and_then(|t| t.fork_source_thread_id.as_deref())
-            .or_else(|| {
+            .map(str::trim)
+            .filter(|id| !id.is_empty());
+        let task_fork_source_thread = is_default_thread
+            .then(|| {
                 task.context
                     .as_ref()
                     .and_then(|context| context.get("fork_source_thread_id"))
                     .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|id| !id.is_empty())
             })
-            .map(str::trim)
-            .filter(|id| !id.is_empty());
-        let fork_source_task = task
-            .context
-            .as_ref()
-            .and_then(|context| context.get("fork_source_task_id"))
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|id| !id.is_empty());
-        let (source_request, source_messages, source_staged) = if let Some(source_thread_id) =
-            fork_source_thread
-        {
-            (
-                task_initial_request(&task),
-                conversation.get_messages_after_for_thread(
-                    &item.task_id,
-                    Some(source_thread_id),
-                    None,
-                )?,
-                staged_file_references_for_thread(db, &item.task_id, source_thread_id, None)?,
-            )
-        } else if let Some(source_task_id) = fork_source_task {
-            if let Ok(source_task) = board.get(source_task_id) {
-                let source_thread_id = source_task
-                    .default_thread_id
-                    .as_deref()
-                    .unwrap_or(source_task.id.as_str());
-                (
-                    task_initial_request(&source_task),
-                    conversation.get_messages_after_for_thread(
-                        source_task_id,
-                        Some(source_thread_id),
-                        None,
-                    )?,
-                    staged_file_references_for_thread(db, source_task_id, source_thread_id, None)?,
-                )
+            .flatten();
+        let task_fork_source_task = is_default_thread
+            .then(|| {
+                task.context
+                    .as_ref()
+                    .and_then(|context| context.get("fork_source_task_id"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|id| !id.is_empty())
+            })
+            .flatten();
+
+        let resolved_source: Option<(String, Option<String>)> =
+            if let Some(source_thread_id) = thread_fork_source {
+                Some((item.task_id.clone(), Some(source_thread_id.to_string())))
+            } else if let Some(source_thread_id) = task_fork_source_thread {
+                let source_task_id = task_fork_source_task
+                    .map(ToString::to_string)
+                    .or_else(|| threads.get(source_thread_id).ok().map(|t| t.task_id))
+                    .unwrap_or_else(|| item.task_id.clone());
+                Some((source_task_id, Some(source_thread_id.to_string())))
             } else {
-                (String::new(), Vec::new(), Vec::new())
-            }
-        } else {
+                task_fork_source_task.map(|source_task_id| (source_task_id.to_string(), None))
+            };
+        let Some((source_task_id, explicit_source_thread_id)) = resolved_source else {
             // Brand-new unrelated task that simply avoided inheriting a
             // rejected project session; its own prompt is already complete.
             return Ok(false);
         };
+        let Ok(source_task) = board.get(&source_task_id) else {
+            return Ok(false);
+        };
+        let source_thread_id = explicit_source_thread_id.unwrap_or_else(|| {
+            source_task
+                .default_thread_id
+                .clone()
+                .unwrap_or_else(|| source_task.id.clone())
+        });
+        let source_request = task_initial_request(&source_task);
+        let source_messages = match conversation.get_messages_after_for_thread(
+            &source_task.id,
+            Some(&source_thread_id),
+            None,
+        ) {
+            Ok(messages) => messages,
+            Err(Error::TaskNotFound { .. }) => Vec::new(),
+            Err(error) => return Err(error),
+        };
+        let source_staged =
+            staged_file_references_for_thread(db, &source_task.id, &source_thread_id, None)?;
         if source_messages.is_empty() && source_request.trim().is_empty() {
             return Ok(false);
         }
@@ -10641,6 +10661,164 @@ flows:
         assert_eq!(unrelated_prompt.content, "Align the login button");
         assert_eq!(unrelated_prompt.attachments.len(), 1);
         assert_eq!(unrelated_prompt.attachments[0].name, "login.png");
+
+        // 5. Explicit Retry of a media-rejected attempt with a trigger_message_id:
+        //    ensure_enqueued copies the failed attempt's trigger_message_id, so the retry
+        //    must still treat that message as consumed prior context and never reattach its media.
+        let task_retry = board
+            .create(&CreateTask {
+                title: "Analyze triggered diagram".into(),
+                description: Some("Check docs/architecture.docx".into()),
+                agent_id: Some("atlas".into()),
+                context: Some(json!({"session_mode": "new"})),
+                ..Default::default()
+            })
+            .unwrap();
+        let (triggered_msg, triggered_fail) = conversation
+            .add_user_message_with_attachments_and_enqueue(
+                &task_retry.id,
+                Some("atlas"),
+                "Analyze uploaded diagram",
+                std::slice::from_ref(&bad_png),
+            )
+            .unwrap();
+        let triggered_fail = triggered_fail.unwrap();
+        let triggered_fail_id = triggered_fail.attempt_id.as_deref().unwrap();
+        // Cancel queued items left from earlier sections before claiming task_retry.
+        db.with_conn(|conn| {
+            conn.execute(
+                "UPDATE task_queue SET status='cancelled' WHERE id != ?1 AND status='queued'",
+                [triggered_fail.id],
+            )?;
+            conn.execute(
+                "UPDATE work_attempts SET status='cancelled' WHERE id != ?1 AND status='queued'",
+                [triggered_fail_id],
+            )
+        })
+        .unwrap();
+        assert_eq!(queue.claim("atlas").unwrap().unwrap().id, triggered_fail.id);
+        db.with_conn(|conn| {
+            conn.execute(
+                "UPDATE work_attempts SET runner='antigravity', native_session_id='bad-triggered',
+                 started_at=CURRENT_TIMESTAMP WHERE id=?1",
+                [triggered_fail_id],
+            )
+        })
+        .unwrap();
+        fail_item(&db, &triggered_fail, &media_error, &event_bus).unwrap();
+
+        let explicit_retry = queue
+            .ensure_enqueued(&task_retry.id, "atlas")
+            .unwrap()
+            .unwrap();
+        let explicit_retry_id = explicit_retry.attempt_id.as_deref().unwrap();
+        let copied_trigger: Option<i64> = db
+            .with_conn(|conn| {
+                conn.query_row(
+                    "SELECT trigger_message_id FROM work_attempts WHERE id = ?1",
+                    [explicit_retry_id],
+                    |row| row.get(0),
+                )
+            })
+            .unwrap();
+        assert_eq!(copied_trigger, Some(triggered_msg.id));
+        let (explicit_retry_start, explicit_retry_prompt) =
+            prepare_task_session_and_prompt(&db, &explicit_retry, explicit_retry_id, "antigravity")
+                .unwrap();
+        assert_eq!(explicit_retry_start, AcpSessionStart::New);
+        assert!(
+            explicit_retry_prompt.attachments.is_empty(),
+            "explicit retry with copied trigger_message_id must not reattach rejected media"
+        );
+        assert!(explicit_retry_prompt
+            .content
+            .contains("Check docs/architecture.docx"));
+        assert!(explicit_retry_prompt
+            .content
+            .contains("Analyze uploaded diagram"));
+        assert!(explicit_retry_prompt
+            .content
+            .contains("[attached file (not reattached): broken.png | image/png | 7 bytes]"));
+
+        // 6. Cross-task thread fork storing BOTH fork_source_task_id and fork_source_thread_id
+        //    (matching POST /tasks/{id}/fork) must resolve history, request, and staged files
+        //    under the source task ID rather than failing with TaskNotFound.
+        let source_secondary = threads
+            .create(
+                &task2.id,
+                &CreateTaskThread {
+                    title: Some("Secondary review".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let (_, sec_turn) = conversation
+            .add_user_message_for_thread_with_attachments_and_enqueue(
+                &task2.id,
+                Some(&source_secondary.id),
+                Some("atlas"),
+                "Review secondary.docx",
+                std::slice::from_ref(&bad_png),
+            )
+            .unwrap();
+        let sec_turn = sec_turn.unwrap();
+        let sec_turn_id = sec_turn.attempt_id.as_deref().unwrap();
+        db.with_conn(|conn| {
+            conn.execute(
+                "UPDATE work_attempts
+                 SET runner='antigravity', native_session_id='sec-rejected',
+                     status='completed', started_at=CURRENT_TIMESTAMP, completed_at=CURRENT_TIMESTAMP,
+                     result=?2,
+                     prompt=?3
+                 WHERE id=?1",
+                rusqlite::params![
+                    sec_turn_id,
+                    antigravity::INVALID_MEDIA,
+                    "Review secondary.docx\n\nAttached file (inspect with your file tools): {\"mime_type\":\"application/vnd.openxmlformats-officedocument.wordprocessingml.document\",\"name\":\"secondary.docx\",\"path\":\"/var/tmp/xpressclaw-uploads-sec/secondary.docx\"}"
+                ],
+            )
+        })
+        .unwrap();
+        let cross_fork = board
+            .create(&CreateTask {
+                title: "Fork: Secondary review".into(),
+                agent_id: Some("atlas".into()),
+                context: Some(json!({
+                    "origin": "task_fork",
+                    "fork_source_task_id": task2.id,
+                    "fork_source_thread_id": source_secondary.id,
+                })),
+                ..Default::default()
+            })
+            .unwrap();
+        let (_, cross_fork_turn) = conversation
+            .add_user_message_with_attachments_and_enqueue(
+                &cross_fork.id,
+                Some("atlas"),
+                "Extract secondary text cleanly",
+                &[],
+            )
+            .unwrap();
+        let cross_fork_turn = cross_fork_turn.unwrap();
+        let cross_fork_id = cross_fork_turn.attempt_id.as_deref().unwrap();
+        let (cross_fork_start, cross_fork_prompt) =
+            prepare_task_session_and_prompt(&db, &cross_fork_turn, cross_fork_id, "antigravity")
+                .unwrap();
+        assert_eq!(cross_fork_start, AcpSessionStart::New);
+        assert!(cross_fork_prompt.attachments.is_empty());
+        assert!(cross_fork_prompt
+            .content
+            .contains("Read workspace/spec.docx"));
+        assert!(cross_fork_prompt.content.contains("Review secondary.docx"));
+        assert!(cross_fork_prompt
+            .content
+            .contains("/var/tmp/xpressclaw-uploads-sec/secondary.docx"));
+        assert!(cross_fork_prompt
+            .content
+            .contains("[attached file (not reattached): broken.png | image/png | 7 bytes]"));
+        assert!(cross_fork_prompt
+            .content
+            .contains("Extract secondary text cleanly"));
     }
 
     #[test]
