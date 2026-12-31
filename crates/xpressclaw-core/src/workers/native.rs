@@ -65,11 +65,11 @@ use crate::workers::acp::{
     AcpElicitationBroker, AcpEventRecorder, AcpProcess, AcpSessionStart, AcpTurnControlBroker,
     AcpTurnOptions, AcpTurnResult, AcpTurnRuntime, DispatchPermit, RetryCapacity,
 };
-use crate::workers::github;
 use crate::workers::presentations::{
     configure_codex_presentations, PRESENTATION_CAPABILITY, PRESENTATION_CAPABILITY_LABEL,
     PRESENTATION_RUNTIME_VERSION, PRESENTATION_RUNTIME_VERSION_LABEL,
 };
+use crate::workers::{antigravity, github};
 
 const BUILT_IN_RUNNER_PROTOCOL: &str = "acp-xpressclaw-v2";
 const PI_MCP_BRIDGE_LABEL: &str = "pi-config-v1";
@@ -1805,7 +1805,8 @@ async fn execute_item_once(runtime: NativeAttemptRuntime, item: QueueItem) -> Re
         crate::connect::ConnectJournal::new(db.clone()).command_for_execution(attempt_id)?;
     let connected = connected_command.is_some();
     let kind = resolve_runner_kind(agent)?;
-    let session_start = session_start(&db, &item, &kind)?;
+    let (session_start, mut prompt) =
+        prepare_task_session_and_prompt(&db, &item, attempt_id, &kind)?;
     let requested_session_config = requested_session_config_for_thread(
         &db,
         agent,
@@ -1814,10 +1815,6 @@ async fn execute_item_once(runtime: NativeAttemptRuntime, item: QueueItem) -> Re
         &kind,
         picker_preferences.as_ref(),
     )?;
-    let mut prompt = build_prompt(&db, &item, attempt_id)?;
-    if session_start == AcpSessionStart::New {
-        prepend_unresumed_interrupted_prompt(&db, &item, attempt_id, &mut prompt)?;
-    }
     if connected {
         prompt.content = format!("You are executing an assigned Xpress AI task through XpressClaw's task runtime. Perform the requested work in this task. Do not create a replacement task for this assignment or defer implementation to a chat/task lane. Read its platform checklist with get_task, update the checklist as you work, and report the final platform task status using update_task_status. Create follow-up work only for genuinely separate scope. The platform owns scheduling and review; local wakeups, delegation, and automatic GitHub review continuation are unavailable.\n\n{}", prompt.content);
     }
@@ -2223,10 +2220,22 @@ async fn execute_item_once(runtime: NativeAttemptRuntime, item: QueueItem) -> Re
             warn!(%error, attempt_id, "failed to capture task Git baseline");
         }
     }
+    let had_non_image_files = prompt
+        .attachments
+        .iter()
+        .any(|attachment| !crate::tasks::attachments::is_prompt_image(&attachment.mime_type));
     stage_prompt_files(&mut prompt, &container_workspace, |request| {
         docker.container_files(workload_id, request)
     })
     .await?;
+    if had_non_image_files {
+        let _ = db.with_conn(|conn| {
+            conn.execute(
+                "UPDATE work_attempts SET prompt = ?1 WHERE id = ?2",
+                rusqlite::params![prompt.content, attempt_id],
+            )
+        });
+    }
     let mut turn = crate::tasks::directories::track(
         &db,
         &docker,
@@ -2895,6 +2904,13 @@ fn build_prompt(db: &Arc<Database>, item: &QueueItem, attempt_id: &str) -> Resul
         });
     }
 
+    Ok(AgentPrompt {
+        content: task_initial_request(&task),
+        attachments: Vec::new(),
+    })
+}
+
+fn task_initial_request(task: &crate::tasks::board::Task) -> String {
     let description = task
         .description
         .as_deref()
@@ -2907,15 +2923,420 @@ fn build_prompt(db: &Arc<Database>, item: &QueueItem, attempt_id: &str) -> Resul
             .and_then(Value::as_str),
         Some("session_message" | "task_fork")
     );
-    let content = match (description, from_project_composer) {
+    match (description, from_project_composer) {
         (Some(description), true) => description.to_string(),
         (Some(description), false) => format!("{}\n\n{}", task.title, description),
-        (None, _) => task.title,
+        (None, _) => task.title.clone(),
+    }
+}
+
+const MAX_RESTORED_CONTEXT_MESSAGES: usize = 24;
+const MAX_RESTORED_MESSAGE_BYTES: usize = 2_000;
+const MAX_RESTORED_CONTEXT_BYTES: usize = 16_000;
+const STAGED_FILE_PREFIX: &str = "Attached file (inspect with your file tools): ";
+
+fn prepare_task_session_and_prompt(
+    db: &Arc<Database>,
+    item: &QueueItem,
+    attempt_id: &str,
+    runner: &str,
+) -> Result<(AcpSessionStart, AgentPrompt)> {
+    let preferred = preferred_session_start(db, item, runner)?;
+    let session_start = if runner == "antigravity" {
+        antigravity::task_session(db, &item.agent_id, preferred.clone())?
+    } else {
+        preferred.clone()
     };
-    Ok(AgentPrompt {
-        content,
-        attachments: Vec::new(),
+    let mut prompt = build_prompt(db, item, attempt_id)?;
+    let restored_rejected_context = if runner == "antigravity" {
+        let replaced_rejected_session =
+            preferred != AcpSessionStart::New && session_start == AcpSessionStart::New;
+        restore_rejected_antigravity_prompt(
+            db,
+            item,
+            attempt_id,
+            replaced_rejected_session,
+            &mut prompt,
+        )?
+    } else {
+        false
+    };
+    if session_start == AcpSessionStart::New && !restored_rejected_context {
+        prepend_unresumed_interrupted_prompt(db, item, attempt_id, &mut prompt)?;
+    }
+    Ok((session_start, prompt))
+}
+
+fn format_text_only_messages(
+    messages: &[crate::tasks::conversation::TaskMessage],
+) -> (String, usize) {
+    if messages.is_empty() {
+        return (String::new(), 0);
+    }
+    let window_start = messages.len().saturating_sub(MAX_RESTORED_CONTEXT_MESSAGES);
+    let window = &messages[window_start..];
+    let mut omitted = window_start;
+    let mut entries = Vec::new();
+    let mut total_bytes = 0usize;
+    for (offset, message) in window.iter().rev().enumerate() {
+        let text = truncate(message.content.trim(), MAX_RESTORED_MESSAGE_BYTES);
+        let mut entry = if text.is_empty() {
+            format!("[{}]:", message.role)
+        } else {
+            format!("[{}]: {text}", message.role)
+        };
+        for attachment in &message.attachments {
+            entry.push_str(&format!(
+                "\n  [attached file (not reattached): {} | {} | {} bytes]",
+                attachment.name, attachment.mime_type, attachment.size
+            ));
+        }
+        let added_bytes = entry.len() + if entries.is_empty() { 0 } else { 2 };
+        if !entries.is_empty() && total_bytes + added_bytes > MAX_RESTORED_CONTEXT_BYTES {
+            omitted += window.len() - offset;
+            break;
+        }
+        total_bytes += added_bytes;
+        entries.push(entry);
+    }
+    entries.reverse();
+    let mut formatted = String::new();
+    if omitted > 0 {
+        formatted.push_str(&format!(
+            "[... {omitted} earlier message{} omitted ...]\n\n",
+            if omitted == 1 { "" } else { "s" }
+        ));
+    }
+    formatted.push_str(&entries.join("\n\n"));
+    (formatted, omitted)
+}
+
+fn staged_file_references_for_thread(
+    db: &Arc<Database>,
+    task_id: &str,
+    thread_id: &str,
+    exclude_attempt_id: Option<&str>,
+) -> Result<Vec<String>> {
+    let prompts: Vec<String> = db.with_conn(|conn| {
+        let mut stmt = conn.prepare(
+            "SELECT prompt FROM work_attempts
+             WHERE task_id = ?1 AND COALESCE(thread_id, task_id) = ?2
+               AND (?3 IS NULL OR id != ?3)
+               AND prompt LIKE '%Attached file (inspect with your file tools): %'
+             ORDER BY created_at ASC, rowid ASC",
+        )?;
+        let rows = stmt
+            .query_map(
+                rusqlite::params![task_id, thread_id, exclude_attempt_id],
+                |row| row.get(0),
+            )?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok::<_, Error>(rows)
+    })?;
+    let mut references = Vec::new();
+    for text in prompts {
+        for line in text.lines() {
+            let trimmed = line.trim();
+            if trimmed.starts_with(STAGED_FILE_PREFIX) && !references.iter().any(|r| r == trimmed) {
+                references.push(trimmed.to_string());
+                if references.len() >= 16 {
+                    return Ok(references);
+                }
+            }
+        }
+    }
+    Ok(references)
+}
+
+fn load_attachments_for_messages(
+    db: &Arc<Database>,
+    message_ids: &[i64],
+) -> Result<Vec<PromptImageAttachment>> {
+    if message_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    db.with_conn(|conn| {
+        let mut stmt = conn.prepare(
+            "SELECT name, mime_type, data
+             FROM task_message_attachments
+             WHERE message_id = ?1
+             ORDER BY created_at, id",
+        )?;
+        let mut attachments = Vec::new();
+        for message_id in message_ids {
+            let rows = stmt.query_map([message_id], |row| {
+                Ok(PromptImageAttachment {
+                    name: row.get(0)?,
+                    mime_type: row.get(1)?,
+                    data: row.get(2)?,
+                })
+            })?;
+            for row in rows {
+                attachments.push(row?);
+            }
+        }
+        Ok::<_, Error>(attachments)
     })
+}
+
+/// Rebuild text-only task/thread context when Antigravity cannot reuse a
+/// session that previously rejected media, without reattaching rejected media.
+fn restore_rejected_antigravity_prompt(
+    db: &Arc<Database>,
+    item: &QueueItem,
+    attempt_id: &str,
+    replaced_rejected_session: bool,
+    prompt: &mut AgentPrompt,
+) -> Result<bool> {
+    if crate::tasks::delegation_notifications::is_recovery(db, attempt_id)?
+        || crate::connect::ConnectJournal::new(db.clone())
+            .command_for_execution(attempt_id)?
+            .is_some()
+    {
+        return Ok(false);
+    }
+
+    let board = TaskBoard::new(db.clone());
+    let task = board.get(&item.task_id)?;
+    let thread_id = item
+        .thread_id
+        .as_deref()
+        .or(task.default_thread_id.as_deref())
+        .unwrap_or(&item.task_id);
+    let thread_rejected =
+        antigravity::thread_ended_with_rejected_media(db, &item.task_id, thread_id, attempt_id)?;
+    if !replaced_rejected_session && !thread_rejected {
+        return Ok(false);
+    }
+
+    let (attempt_trigger_message_id, previous_trigger_message_id) = db.with_conn(|conn| {
+        let trigger_message_id = conn.query_row(
+            "SELECT trigger_message_id FROM work_attempts WHERE id = ?1 AND task_id = ?2",
+            rusqlite::params![attempt_id, item.task_id],
+            |row| row.get::<_, Option<i64>>(0),
+        )?;
+        let previous_trigger_message_id = conn
+            .query_row(
+                "SELECT trigger_message_id FROM work_attempts
+                 WHERE task_id = ?1
+                   AND COALESCE(thread_id, task_id) = ?4
+                   AND id != ?2
+                   AND (started_at IS NOT NULL OR status IN ('completed', 'failed'))
+                   AND NOT (status = 'interrupted' AND native_session_id IS NULL)
+                   AND (?3 IS NULL OR trigger_message_id IS NULL OR trigger_message_id <= ?3)
+                 ORDER BY trigger_message_id DESC, created_at DESC, rowid DESC LIMIT 1",
+                rusqlite::params![item.task_id, attempt_id, trigger_message_id, thread_id],
+                |row| row.get::<_, Option<i64>>(0),
+            )
+            .optional()?
+            .flatten();
+        Ok::<_, Error>((trigger_message_id, previous_trigger_message_id))
+    })?;
+
+    let conversation = TaskConversation::new(db.clone());
+    let mut messages =
+        conversation.get_messages_after_for_thread(&item.task_id, Some(thread_id), None)?;
+    if let Some(tid) = attempt_trigger_message_id {
+        messages.retain(|message| message.id <= tid);
+    }
+
+    let last_assistant_id = messages
+        .iter()
+        .rev()
+        .find(|message| {
+            message.role == "assistant"
+                && attempt_trigger_message_id.is_none_or(|tid| message.id < tid)
+        })
+        .map(|message| message.id);
+    let new_user_cutoff = match (previous_trigger_message_id, last_assistant_id) {
+        (Some(a), Some(b)) => Some(a.max(b)),
+        (a, b) => a.or(b),
+    };
+    let mut prior_messages = Vec::new();
+    let mut new_user_messages = Vec::new();
+    for message in messages {
+        let is_new_user = message.role == "user"
+            && match (attempt_trigger_message_id, new_user_cutoff) {
+                (_, Some(cutoff)) => message.id > cutoff,
+                (Some(tid), None) => message.id == tid,
+                (None, None) => false,
+            };
+        if is_new_user {
+            new_user_messages.push(message);
+        } else {
+            prior_messages.push(message);
+        }
+    }
+
+    // If this turn is a brand-new thread/task whose preferred session was
+    // rejected, check whether it was explicitly forked from another thread/task.
+    if !thread_rejected && prior_messages.is_empty() {
+        if !prompt.content.trim().contains(['\r', '\n'])
+            && antigravity::is_slash_command(&prompt.content)
+        {
+            return Ok(false);
+        }
+        let threads = crate::tasks::threads::TaskThreadManager::new(db.clone());
+        let thread = threads.get_for_task(&item.task_id, thread_id).ok();
+        let is_default_thread = thread
+            .as_ref()
+            .map(|t| {
+                t.id == task
+                    .default_thread_id
+                    .as_deref()
+                    .unwrap_or(task.id.as_str())
+            })
+            .unwrap_or(true);
+        let thread_fork_source = thread
+            .as_ref()
+            .and_then(|t| t.fork_source_thread_id.as_deref())
+            .map(str::trim)
+            .filter(|id| !id.is_empty());
+        let task_fork_source_thread = is_default_thread
+            .then(|| {
+                task.context
+                    .as_ref()
+                    .and_then(|context| context.get("fork_source_thread_id"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|id| !id.is_empty())
+            })
+            .flatten();
+        let task_fork_source_task = is_default_thread
+            .then(|| {
+                task.context
+                    .as_ref()
+                    .and_then(|context| context.get("fork_source_task_id"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|id| !id.is_empty())
+            })
+            .flatten();
+
+        let resolved_source: Option<(String, Option<String>)> =
+            if let Some(source_thread_id) = thread_fork_source {
+                Some((item.task_id.clone(), Some(source_thread_id.to_string())))
+            } else if let Some(source_thread_id) = task_fork_source_thread {
+                let source_task_id = task_fork_source_task
+                    .map(ToString::to_string)
+                    .or_else(|| threads.get(source_thread_id).ok().map(|t| t.task_id))
+                    .unwrap_or_else(|| item.task_id.clone());
+                Some((source_task_id, Some(source_thread_id.to_string())))
+            } else {
+                task_fork_source_task.map(|source_task_id| (source_task_id.to_string(), None))
+            };
+        let Some((source_task_id, explicit_source_thread_id)) = resolved_source else {
+            // Brand-new unrelated task that simply avoided inheriting a
+            // rejected project session; its own prompt is already complete.
+            return Ok(false);
+        };
+        let Ok(source_task) = board.get(&source_task_id) else {
+            return Ok(false);
+        };
+        let source_thread_id = explicit_source_thread_id.unwrap_or_else(|| {
+            source_task
+                .default_thread_id
+                .clone()
+                .unwrap_or_else(|| source_task.id.clone())
+        });
+        let source_request = task_initial_request(&source_task);
+        let source_messages = match conversation.get_messages_after_for_thread(
+            &source_task.id,
+            Some(&source_thread_id),
+            None,
+        ) {
+            Ok(messages) => messages,
+            Err(Error::TaskNotFound { .. }) => Vec::new(),
+            Err(error) => return Err(error),
+        };
+        let source_staged =
+            staged_file_references_for_thread(db, &source_task.id, &source_thread_id, None)?;
+        if source_messages.is_empty() && source_request.trim().is_empty() {
+            return Ok(false);
+        }
+        let mut sections = vec![
+            "The previous Antigravity session was discarded after rejecting media input. Continue in this fresh text-only session using the prior context below without reattaching rejected media.".to_string(),
+        ];
+        let (history, omitted) = format_text_only_messages(&source_messages);
+        let first_user_matches = omitted == 0
+            && source_messages
+                .first()
+                .is_some_and(|m| m.role == "user" && m.content.trim() == source_request.trim());
+        if !source_request.trim().is_empty() && !first_user_matches {
+            sections.push(format!(
+                "Original task request:\n{}",
+                truncate(source_request.trim(), MAX_RESTORED_MESSAGE_BYTES)
+            ));
+        }
+        if !history.is_empty() {
+            sections.push(format!("Prior thread history (text-only):\n{history}"));
+        }
+        if !source_staged.is_empty() {
+            sections.push(format!(
+                "Previously staged files:\n{}",
+                source_staged.join("\n")
+            ));
+        }
+        if !prompt.content.trim().is_empty() {
+            sections.push(format!("Current request:\n{}", prompt.content.trim()));
+        }
+        prompt.content = sections.join("\n\n");
+        return Ok(true);
+    }
+
+    let task_request = task_initial_request(&task);
+    let (history, omitted) = format_text_only_messages(&prior_messages);
+    let staged_files =
+        staged_file_references_for_thread(db, &item.task_id, thread_id, Some(attempt_id))?;
+
+    let mut sections = vec![
+        "The previous Antigravity session was discarded after rejecting media input. Continue in this fresh text-only session using the prior task context below without reattaching rejected media.".to_string(),
+    ];
+    let first_user_matches = omitted == 0
+        && prior_messages
+            .first()
+            .is_some_and(|m| m.role == "user" && m.content.trim() == task_request.trim());
+    if !task_request.trim().is_empty() && !first_user_matches {
+        sections.push(format!(
+            "Original task request:\n{}",
+            truncate(task_request.trim(), MAX_RESTORED_MESSAGE_BYTES)
+        ));
+    }
+    if !history.is_empty() {
+        sections.push(format!("Prior thread history (text-only):\n{history}"));
+    }
+    if !staged_files.is_empty() {
+        sections.push(format!(
+            "Previously staged files:\n{}",
+            staged_files.join("\n")
+        ));
+    }
+
+    if !new_user_messages.is_empty() {
+        let guidance = new_user_messages
+            .iter()
+            .map(|message| message.content.as_str())
+            .collect::<Vec<_>>()
+            .join("\n\n");
+        let new_ids: Vec<i64> = new_user_messages.iter().map(|message| message.id).collect();
+        prompt.attachments = load_attachments_for_messages(db, &new_ids)?;
+        if new_user_messages.len() == 1
+            && !guidance.trim().contains(['\r', '\n'])
+            && antigravity::is_slash_command(&guidance)
+        {
+            prompt.content = guidance;
+            return Ok(true);
+        }
+        sections.push(format!("New guidance from the user:\n{guidance}"));
+    } else {
+        sections.push(
+            "Continue from the prior task context above without reattaching rejected media."
+                .to_string(),
+        );
+        prompt.attachments.clear();
+    }
+    prompt.content = sections.join("\n\n");
+    Ok(true)
 }
 
 /// Pick how this task enters its ACP conversation.
@@ -2924,7 +3345,20 @@ fn build_prompt(db: &Arc<Database>, item: &QueueItem, attempt_id: &str) -> Resul
 /// older task forks its saved branch, and first turns fork either their
 /// dependency or the project's active branch. Agents without `session/fork`
 /// support fall back to resuming the selected source inside `run_turn`.
+#[cfg(test)]
 fn session_start(db: &Arc<Database>, item: &QueueItem, runner: &str) -> Result<AcpSessionStart> {
+    let start = preferred_session_start(db, item, runner)?;
+    if runner == "antigravity" {
+        return antigravity::task_session(db, &item.agent_id, start);
+    }
+    Ok(start)
+}
+
+fn preferred_session_start(
+    db: &Arc<Database>,
+    item: &QueueItem,
+    runner: &str,
+) -> Result<AcpSessionStart> {
     let board = TaskBoard::new(db.clone());
     let task = board.get(&item.task_id)?;
     let thread_id = item
@@ -9815,6 +10249,576 @@ flows:
             session_start(&db, &item, "codex").unwrap(),
             AcpSessionStart::Fork("local-session".into())
         );
+    }
+
+    #[test]
+    fn antigravity_media_failure_blocks_work_and_avoids_inheriting_the_rejected_session() {
+        let db = Arc::new(Database::open_memory().unwrap());
+        add_test_agent(&db, "atlas");
+        let board = TaskBoard::new(db.clone());
+        let queue = TaskQueue::new(db.clone());
+        let sessions = SessionManager::new(db.clone());
+        let task = board
+            .create(&crate::tasks::board::CreateTask {
+                title: "Read a document".into(),
+                agent_id: Some("atlas".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        let first = queue.enqueue(&task.id, "atlas").unwrap();
+        let first_id = first.attempt_id.as_deref().unwrap();
+        db.with_conn(|conn| {
+            conn.execute(
+                "UPDATE work_attempts SET runner='antigravity', native_session_id='shared',
+                 status='completed', result='Ready' WHERE id=?1",
+                [first_id],
+            )
+        })
+        .unwrap();
+        queue.complete(first.id, "Ready").unwrap();
+        let item = queue.enqueue(&task.id, "atlas").unwrap();
+        assert_eq!(
+            session_start(&db, &item, "antigravity").unwrap(),
+            AcpSessionStart::Resume("shared".into())
+        );
+        assert_eq!(queue.claim("atlas").unwrap().unwrap().id, item.id);
+        let attempt_id = item.attempt_id.as_deref().unwrap();
+        db.with_conn(|conn| {
+            conn.execute(
+                "UPDATE work_attempts SET runner='antigravity', native_session_id='shared'
+                 WHERE id=?1",
+                [attempt_id],
+            )
+        })
+        .unwrap();
+        let error = antigravity::failure(antigravity::INVALID_MEDIA).to_string();
+        fail_item(&db, &item, &error, &Arc::new(ConversationEventBus::new())).unwrap();
+        assert_eq!(queue.get(item.id).unwrap().status, "failed");
+        let attempt = sessions.get_attempt(attempt_id).unwrap();
+        assert_eq!(attempt.status, "failed");
+        assert_eq!(attempt.error_message.as_deref(), Some(error.as_str()));
+        assert_eq!(board.get(&task.id).unwrap().status, TaskStatus::Blocked);
+        let retry = queue.ensure_enqueued(&task.id, "atlas").unwrap().unwrap();
+        assert_eq!(
+            session_start(&db, &retry, "antigravity").unwrap(),
+            AcpSessionStart::New
+        );
+        assert_eq!(
+            antigravity::task_session(&db, "atlas", AcpSessionStart::Fork("shared".into()))
+                .unwrap(),
+            AcpSessionStart::New
+        );
+        assert_eq!(
+            antigravity::task_session(&db, "atlas", AcpSessionStart::Fork("other".into())).unwrap(),
+            AcpSessionStart::Fork("other".into())
+        );
+
+        // Older builds persisted this exact warning as a successful result.
+        db.with_conn(|conn| {
+            conn.execute(
+                "UPDATE work_attempts SET status='completed', error_message=NULL, result=?1
+                 WHERE id=?2",
+                rusqlite::params![antigravity::INVALID_MEDIA, attempt_id],
+            )
+        })
+        .unwrap();
+        assert_eq!(
+            session_start(&db, &retry, "antigravity").unwrap(),
+            AcpSessionStart::New
+        );
+    }
+
+    #[test]
+    fn antigravity_rejected_session_restores_text_only_task_context_without_reattaching_media() {
+        use crate::tasks::attachments::DecodedImageAttachment;
+        use crate::tasks::board::CreateTask;
+        use crate::tasks::threads::{CreateTaskThread, TaskThreadManager};
+
+        let db = Arc::new(Database::open_memory().unwrap());
+        add_test_agent(&db, "atlas");
+        let board = TaskBoard::new(db.clone());
+        let queue = TaskQueue::new(db.clone());
+        let conversation = TaskConversation::new(db.clone());
+        let event_bus = Arc::new(ConversationEventBus::new());
+        let media_error = antigravity::failure(antigravity::INVALID_MEDIA).to_string();
+
+        // 1. Shared session: turn 1 succeeds, turn 2 with a document + rejected image fails,
+        //    and turn 3 guidance ("try again using extracted text") switches to a fresh session
+        //    with full text-only context and no reattached media.
+        let task = board
+            .create(&CreateTask {
+                title: "Summarize contract".into(),
+                description: Some("Review workspace/contract.docx for key obligations".into()),
+                agent_id: Some("atlas".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        let turn1 = queue.enqueue(&task.id, "atlas").unwrap();
+        let turn1_id = turn1.attempt_id.as_deref().unwrap();
+        conversation
+            .add_message(&task.id, "assistant", "Located workspace/contract.docx.")
+            .unwrap();
+        db.with_conn(|conn| {
+            conn.execute(
+                "UPDATE work_attempts SET runner='antigravity', native_session_id='shared',
+                 status='completed', started_at=CURRENT_TIMESTAMP, completed_at=CURRENT_TIMESTAMP,
+                 result='Located workspace/contract.docx.' WHERE id=?1",
+                [turn1_id],
+            )
+        })
+        .unwrap();
+        queue
+            .complete(turn1.id, "Located workspace/contract.docx.")
+            .unwrap();
+
+        let bad_png = DecodedImageAttachment {
+            name: "broken.png".into(),
+            mime_type: "image/png".into(),
+            data: b"\x89PNGbad".to_vec(),
+        };
+        let uploaded_docx = DecodedImageAttachment {
+            name: "appendix.docx".into(),
+            mime_type: "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+                .into(),
+            data: b"PK\x03\x04docx".to_vec(),
+        };
+        let (_, turn2) = conversation
+            .add_user_message_with_attachments_and_enqueue(
+                &task.id,
+                Some("atlas"),
+                "Inspect appendix.docx and broken.png",
+                &[bad_png.clone(), uploaded_docx],
+            )
+            .unwrap();
+        let turn2 = turn2.unwrap();
+        assert_eq!(queue.claim("atlas").unwrap().unwrap().id, turn2.id);
+        let turn2_id = turn2.attempt_id.as_deref().unwrap();
+        db.with_conn(|conn| {
+            conn.execute(
+                "UPDATE work_attempts
+                 SET runner='antigravity', native_session_id='shared',
+                     started_at=CURRENT_TIMESTAMP,
+                     prompt=?2
+                 WHERE id=?1",
+                rusqlite::params![
+                    turn2_id,
+                    "Inspect appendix.docx and broken.png\n\nAttached file (inspect with your file tools): {\"mime_type\":\"application/vnd.openxmlformats-officedocument.wordprocessingml.document\",\"name\":\"appendix.docx\",\"path\":\"/var/tmp/xpressclaw-uploads-abc/appendix.docx\"}"
+                ],
+            )
+        })
+        .unwrap();
+        fail_item(&db, &turn2, &media_error, &event_bus).unwrap();
+
+        // User sends text-only follow-up guidance.
+        let (_, turn3) = conversation
+            .add_user_message_with_attachments_and_enqueue(
+                &task.id,
+                Some("atlas"),
+                "try again using extracted text",
+                &[],
+            )
+            .unwrap();
+        let turn3 = turn3.unwrap();
+        let turn3_id = turn3.attempt_id.as_deref().unwrap();
+        let (start3, prompt3) =
+            prepare_task_session_and_prompt(&db, &turn3, turn3_id, "antigravity").unwrap();
+        assert_eq!(start3, AcpSessionStart::New);
+        assert!(
+            prompt3.attachments.is_empty(),
+            "rejected media from prior turns must not be reattached"
+        );
+        assert!(prompt3.content.contains("Summarize contract"));
+        assert!(prompt3
+            .content
+            .contains("Review workspace/contract.docx for key obligations"));
+        assert!(prompt3.content.contains("Located workspace/contract.docx."));
+        assert!(prompt3
+            .content
+            .contains("Inspect appendix.docx and broken.png"));
+        assert!(prompt3
+            .content
+            .contains("[attached file (not reattached): broken.png | image/png | 7 bytes]"));
+        assert!(prompt3.content.contains("appendix.docx"));
+        assert!(prompt3
+            .content
+            .contains("/var/tmp/xpressclaw-uploads-abc/appendix.docx"));
+        assert!(prompt3.content.contains("try again using extracted text"));
+
+        // Completing turn 3 on a fresh clean session resumes incremental prompting on turn 4.
+        assert_eq!(queue.claim("atlas").unwrap().unwrap().id, turn3.id);
+        db.with_conn(|conn| {
+            conn.execute(
+                "UPDATE work_attempts SET runner='antigravity', native_session_id='fresh-clean',
+                 status='completed', started_at=CURRENT_TIMESTAMP, completed_at=CURRENT_TIMESTAMP,
+                 result='Extracted summary.' WHERE id=?1",
+                [turn3_id],
+            )
+        })
+        .unwrap();
+        queue.complete(turn3.id, "Extracted summary.").unwrap();
+
+        let (_, turn4) = conversation
+            .add_user_message_with_attachments_and_enqueue(
+                &task.id,
+                Some("atlas"),
+                "Now list the dates",
+                &[],
+            )
+            .unwrap();
+        let turn4 = turn4.unwrap();
+        let turn4_id = turn4.attempt_id.as_deref().unwrap();
+        let (start4, prompt4) =
+            prepare_task_session_and_prompt(&db, &turn4, turn4_id, "antigravity").unwrap();
+        assert_eq!(start4, AcpSessionStart::Resume("fresh-clean".into()));
+        assert_eq!(prompt4.content, "Now list the dates");
+        assert_eq!(queue.claim("atlas").unwrap().unwrap().id, turn4.id);
+        db.with_conn(|conn| {
+            conn.execute(
+                "UPDATE work_attempts SET status='completed', completed_at=CURRENT_TIMESTAMP,
+                 result='Dates listed.' WHERE id=?1",
+                [turn4_id],
+            )
+        })
+        .unwrap();
+        queue.complete(turn4.id, "Dates listed.").unwrap();
+
+        // 2. First-turn media failure (no prior completed session) + Retry without a new message
+        //    AND follow-up with a brand-new attachment: must restore context without reattaching
+        //    the failed attempt's image, while keeping any new attachment on the follow-up.
+        let task2 = board
+            .create(&CreateTask {
+                title: "Inspect diagram".into(),
+                description: Some("Read workspace/spec.docx".into()),
+                agent_id: Some("atlas".into()),
+                context: Some(json!({"session_mode": "new"})),
+                ..Default::default()
+            })
+            .unwrap();
+        conversation
+            .add_message_with_attachments(
+                &task2.id,
+                "user",
+                "Check this uploaded diagram",
+                std::slice::from_ref(&bad_png),
+            )
+            .unwrap();
+        let first_failed = queue.enqueue(&task2.id, "atlas").unwrap();
+        let first_failed_id = first_failed.attempt_id.as_deref().unwrap();
+        assert_eq!(queue.claim("atlas").unwrap().unwrap().id, first_failed.id);
+        db.with_conn(|conn| {
+            conn.execute(
+                "UPDATE work_attempts SET runner='antigravity', native_session_id='bad-first',
+                 started_at=CURRENT_TIMESTAMP WHERE id=?1",
+                [first_failed_id],
+            )
+        })
+        .unwrap();
+        fail_item(&db, &first_failed, &media_error, &event_bus).unwrap();
+
+        // Retry without a new user message must keep context and clear rejected media.
+        let retry_turn = queue.ensure_enqueued(&task2.id, "atlas").unwrap().unwrap();
+        let retry_id = retry_turn.attempt_id.as_deref().unwrap();
+        let (retry_start, retry_prompt) =
+            prepare_task_session_and_prompt(&db, &retry_turn, retry_id, "antigravity").unwrap();
+        assert_eq!(retry_start, AcpSessionStart::New);
+        assert!(retry_prompt.attachments.is_empty());
+        assert!(retry_prompt.content.contains("Read workspace/spec.docx"));
+        assert!(retry_prompt.content.contains("Check this uploaded diagram"));
+        assert!(retry_prompt
+            .content
+            .contains("[attached file (not reattached): broken.png | image/png | 7 bytes]"));
+
+        // Slash command right after media rejection stays untouched.
+        let _ = queue.claim("atlas").unwrap();
+        queue.fail(retry_turn.id, "superseded").unwrap();
+        db.with_conn(|conn| {
+            conn.execute(
+                "UPDATE work_attempts SET status='cancelled' WHERE id=?1",
+                [retry_id],
+            )
+        })
+        .unwrap();
+        let (_, slash_turn) = conversation
+            .add_user_message_with_attachments_and_enqueue(&task2.id, Some("atlas"), "/usage", &[])
+            .unwrap();
+        let slash_turn = slash_turn.unwrap();
+        let slash_id = slash_turn.attempt_id.as_deref().unwrap();
+        let (_, slash_prompt) =
+            prepare_task_session_and_prompt(&db, &slash_turn, slash_id, "antigravity").unwrap();
+        assert_eq!(slash_prompt.content, "/usage");
+        let _ = queue.claim("atlas").unwrap();
+        queue.fail(slash_turn.id, "superseded").unwrap();
+        db.with_conn(|conn| {
+            conn.execute(
+                "UPDATE work_attempts SET status='cancelled' WHERE id=?1",
+                [slash_id],
+            )
+        })
+        .unwrap();
+
+        // Follow-up with a brand-new image attaches only the new image, not broken.png.
+        let fixed_png = DecodedImageAttachment {
+            name: "fixed.png".into(),
+            mime_type: "image/png".into(),
+            data: b"\x89PNGok".to_vec(),
+        };
+        let (_, followup_turn) = conversation
+            .add_user_message_with_attachments_and_enqueue(
+                &task2.id,
+                Some("atlas"),
+                "Try with this fixed image",
+                &[fixed_png],
+            )
+            .unwrap();
+        let followup_turn = followup_turn.unwrap();
+        let followup_id = followup_turn.attempt_id.as_deref().unwrap();
+        let (followup_start, followup_prompt) =
+            prepare_task_session_and_prompt(&db, &followup_turn, followup_id, "antigravity")
+                .unwrap();
+        assert_eq!(followup_start, AcpSessionStart::New);
+        assert_eq!(followup_prompt.attachments.len(), 1);
+        assert_eq!(followup_prompt.attachments[0].name, "fixed.png");
+        assert!(followup_prompt
+            .content
+            .contains("Check this uploaded diagram"));
+        assert!(followup_prompt
+            .content
+            .contains("Try with this fixed image"));
+
+        // 3. Explicit forked thread from a thread whose session failed with INVALID_MEDIA
+        //    restores the source thread's text-only context without reattaching source media.
+        let threads = TaskThreadManager::new(db.clone());
+        let main_thread_id = threads.resolve_default_thread_id(&task2.id).unwrap();
+        db.with_conn(|conn| {
+            conn.execute(
+                "UPDATE work_attempts SET status='completed', error_message=NULL, result=?1
+                 WHERE id=?2",
+                rusqlite::params![antigravity::INVALID_MEDIA, first_failed_id],
+            )
+        })
+        .unwrap();
+        let fork_thread = threads
+            .create(
+                &task2.id,
+                &CreateTaskThread {
+                    title: Some("Text-only fork".into()),
+                    fork_source_thread_id: Some(main_thread_id),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let (_, fork_turn) = conversation
+            .add_user_message_for_thread_with_attachments_and_enqueue(
+                &task2.id,
+                Some(&fork_thread.id),
+                Some("atlas"),
+                "Continue with plain text only",
+                &[],
+            )
+            .unwrap();
+        let fork_turn = fork_turn.unwrap();
+        let fork_id = fork_turn.attempt_id.as_deref().unwrap();
+        let (fork_start, fork_prompt) =
+            prepare_task_session_and_prompt(&db, &fork_turn, fork_id, "antigravity").unwrap();
+        assert_eq!(fork_start, AcpSessionStart::New);
+        assert!(fork_prompt.attachments.is_empty());
+        assert!(fork_prompt.content.contains("Check this uploaded diagram"));
+        assert!(fork_prompt
+            .content
+            .contains("[attached file (not reattached): broken.png | image/png | 7 bytes]"));
+        assert!(fork_prompt
+            .content
+            .contains("Continue with plain text only"));
+
+        // 4. Unrelated brand-new task that avoids inheriting a rejected project session
+        //    keeps its own prompt and attachments without cross-task context leakage.
+        let unrelated = board
+            .create(&CreateTask {
+                title: "Fix login button".into(),
+                agent_id: Some("atlas".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        let own_png = DecodedImageAttachment {
+            name: "login.png".into(),
+            mime_type: "image/png".into(),
+            data: b"\x89PNGlogin".to_vec(),
+        };
+        let (_, unrelated_turn) = conversation
+            .add_user_message_with_attachments_and_enqueue(
+                &unrelated.id,
+                Some("atlas"),
+                "Align the login button",
+                &[own_png],
+            )
+            .unwrap();
+        let unrelated_turn = unrelated_turn.unwrap();
+        let unrelated_id = unrelated_turn.attempt_id.as_deref().unwrap();
+        let (unrelated_start, unrelated_prompt) =
+            prepare_task_session_and_prompt(&db, &unrelated_turn, unrelated_id, "antigravity")
+                .unwrap();
+        assert_eq!(unrelated_start, AcpSessionStart::New);
+        assert_eq!(unrelated_prompt.content, "Align the login button");
+        assert_eq!(unrelated_prompt.attachments.len(), 1);
+        assert_eq!(unrelated_prompt.attachments[0].name, "login.png");
+
+        // 5. Explicit Retry of a media-rejected attempt with a trigger_message_id:
+        //    ensure_enqueued copies the failed attempt's trigger_message_id, so the retry
+        //    must still treat that message as consumed prior context and never reattach its media.
+        let task_retry = board
+            .create(&CreateTask {
+                title: "Analyze triggered diagram".into(),
+                description: Some("Check docs/architecture.docx".into()),
+                agent_id: Some("atlas".into()),
+                context: Some(json!({"session_mode": "new"})),
+                ..Default::default()
+            })
+            .unwrap();
+        let (triggered_msg, triggered_fail) = conversation
+            .add_user_message_with_attachments_and_enqueue(
+                &task_retry.id,
+                Some("atlas"),
+                "Analyze uploaded diagram",
+                std::slice::from_ref(&bad_png),
+            )
+            .unwrap();
+        let triggered_fail = triggered_fail.unwrap();
+        let triggered_fail_id = triggered_fail.attempt_id.as_deref().unwrap();
+        // Cancel queued items left from earlier sections before claiming task_retry.
+        db.with_conn(|conn| {
+            conn.execute(
+                "UPDATE task_queue SET status='cancelled' WHERE id != ?1 AND status='queued'",
+                [triggered_fail.id],
+            )?;
+            conn.execute(
+                "UPDATE work_attempts SET status='cancelled' WHERE id != ?1 AND status='queued'",
+                [triggered_fail_id],
+            )
+        })
+        .unwrap();
+        assert_eq!(queue.claim("atlas").unwrap().unwrap().id, triggered_fail.id);
+        db.with_conn(|conn| {
+            conn.execute(
+                "UPDATE work_attempts SET runner='antigravity', native_session_id='bad-triggered',
+                 started_at=CURRENT_TIMESTAMP WHERE id=?1",
+                [triggered_fail_id],
+            )
+        })
+        .unwrap();
+        fail_item(&db, &triggered_fail, &media_error, &event_bus).unwrap();
+
+        let explicit_retry = queue
+            .ensure_enqueued(&task_retry.id, "atlas")
+            .unwrap()
+            .unwrap();
+        let explicit_retry_id = explicit_retry.attempt_id.as_deref().unwrap();
+        let copied_trigger: Option<i64> = db
+            .with_conn(|conn| {
+                conn.query_row(
+                    "SELECT trigger_message_id FROM work_attempts WHERE id = ?1",
+                    [explicit_retry_id],
+                    |row| row.get(0),
+                )
+            })
+            .unwrap();
+        assert_eq!(copied_trigger, Some(triggered_msg.id));
+        let (explicit_retry_start, explicit_retry_prompt) =
+            prepare_task_session_and_prompt(&db, &explicit_retry, explicit_retry_id, "antigravity")
+                .unwrap();
+        assert_eq!(explicit_retry_start, AcpSessionStart::New);
+        assert!(
+            explicit_retry_prompt.attachments.is_empty(),
+            "explicit retry with copied trigger_message_id must not reattach rejected media"
+        );
+        assert!(explicit_retry_prompt
+            .content
+            .contains("Check docs/architecture.docx"));
+        assert!(explicit_retry_prompt
+            .content
+            .contains("Analyze uploaded diagram"));
+        assert!(explicit_retry_prompt
+            .content
+            .contains("[attached file (not reattached): broken.png | image/png | 7 bytes]"));
+
+        // 6. Cross-task thread fork storing BOTH fork_source_task_id and fork_source_thread_id
+        //    (matching POST /tasks/{id}/fork) must resolve history, request, and staged files
+        //    under the source task ID rather than failing with TaskNotFound.
+        let source_secondary = threads
+            .create(
+                &task2.id,
+                &CreateTaskThread {
+                    title: Some("Secondary review".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let (_, sec_turn) = conversation
+            .add_user_message_for_thread_with_attachments_and_enqueue(
+                &task2.id,
+                Some(&source_secondary.id),
+                Some("atlas"),
+                "Review secondary.docx",
+                std::slice::from_ref(&bad_png),
+            )
+            .unwrap();
+        let sec_turn = sec_turn.unwrap();
+        let sec_turn_id = sec_turn.attempt_id.as_deref().unwrap();
+        db.with_conn(|conn| {
+            conn.execute(
+                "UPDATE work_attempts
+                 SET runner='antigravity', native_session_id='sec-rejected',
+                     status='completed', started_at=CURRENT_TIMESTAMP, completed_at=CURRENT_TIMESTAMP,
+                     result=?2,
+                     prompt=?3
+                 WHERE id=?1",
+                rusqlite::params![
+                    sec_turn_id,
+                    antigravity::INVALID_MEDIA,
+                    "Review secondary.docx\n\nAttached file (inspect with your file tools): {\"mime_type\":\"application/vnd.openxmlformats-officedocument.wordprocessingml.document\",\"name\":\"secondary.docx\",\"path\":\"/var/tmp/xpressclaw-uploads-sec/secondary.docx\"}"
+                ],
+            )
+        })
+        .unwrap();
+        let cross_fork = board
+            .create(&CreateTask {
+                title: "Fork: Secondary review".into(),
+                agent_id: Some("atlas".into()),
+                context: Some(json!({
+                    "origin": "task_fork",
+                    "fork_source_task_id": task2.id,
+                    "fork_source_thread_id": source_secondary.id,
+                })),
+                ..Default::default()
+            })
+            .unwrap();
+        let (_, cross_fork_turn) = conversation
+            .add_user_message_with_attachments_and_enqueue(
+                &cross_fork.id,
+                Some("atlas"),
+                "Extract secondary text cleanly",
+                &[],
+            )
+            .unwrap();
+        let cross_fork_turn = cross_fork_turn.unwrap();
+        let cross_fork_id = cross_fork_turn.attempt_id.as_deref().unwrap();
+        let (cross_fork_start, cross_fork_prompt) =
+            prepare_task_session_and_prompt(&db, &cross_fork_turn, cross_fork_id, "antigravity")
+                .unwrap();
+        assert_eq!(cross_fork_start, AcpSessionStart::New);
+        assert!(cross_fork_prompt.attachments.is_empty());
+        assert!(cross_fork_prompt
+            .content
+            .contains("Read workspace/spec.docx"));
+        assert!(cross_fork_prompt.content.contains("Review secondary.docx"));
+        assert!(cross_fork_prompt
+            .content
+            .contains("/var/tmp/xpressclaw-uploads-sec/secondary.docx"));
+        assert!(cross_fork_prompt
+            .content
+            .contains("[attached file (not reattached): broken.png | image/png | 7 bytes]"));
+        assert!(cross_fork_prompt
+            .content
+            .contains("Extract secondary text cleanly"));
     }
 
     #[test]
