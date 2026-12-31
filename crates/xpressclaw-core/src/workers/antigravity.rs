@@ -12,14 +12,16 @@ pub(super) const INVALID_MEDIA: &str = "⚠ INVALID_ARGUMENT (code 400): Unable 
 // original prompt was text-only. File discovery happens inside the harness.
 const DOCX_GUIDANCE: &str = "For .docx files, extract text and tables locally with a document parser or unzip -p on word/document.xml. Keep DOCX binaries out of the file viewer and media inputs.";
 
-pub(super) fn prepare_prompt(prompt: &mut String) {
-    let Some(first) = prompt.split_whitespace().next() else {
-        return;
-    };
-    if first
-        .strip_prefix('/')
+pub(super) fn is_slash_command(prompt: &str) -> bool {
+    prompt
+        .split_whitespace()
+        .next()
+        .and_then(|first| first.strip_prefix('/'))
         .is_some_and(|name| !name.contains('/'))
-    {
+}
+
+pub(super) fn prepare_prompt(prompt: &mut String) {
+    if prompt.trim().is_empty() || is_slash_command(prompt) {
         return;
     }
     prompt.push_str("\n\n");
@@ -51,7 +53,7 @@ pub(super) fn task_session(
              FROM work_attempts
              WHERE session_id = ?1 AND runner = 'antigravity' AND native_session_id = ?2
                AND status IN ('completed', 'failed')
-             ORDER BY created_at DESC, rowid DESC LIMIT 1",
+             ORDER BY COALESCE(completed_at, created_at) DESC, rowid DESC LIMIT 1",
             rusqlite::params![
                 agent_id,
                 native_id,
@@ -67,6 +69,38 @@ pub(super) fn task_session(
     } else {
         start
     })
+}
+
+/// Whether the latest terminal attempt on this thread ended with an Antigravity
+/// media rejection, so the next turn cannot rely on that session's memory.
+pub(super) fn thread_ended_with_rejected_media(
+    db: &Database,
+    task_id: &str,
+    thread_id: &str,
+    exclude_attempt_id: &str,
+) -> Result<bool> {
+    let rejected = db.with_conn(|conn| {
+        conn.query_row(
+            "SELECT runner = 'antigravity'
+                AND ((status = 'completed' AND result IS ?4)
+                     OR (status = 'failed' AND error_message IS ?5))
+             FROM work_attempts
+             WHERE task_id = ?1 AND COALESCE(thread_id, task_id) = ?2
+               AND id != ?3
+               AND status IN ('completed', 'failed')
+             ORDER BY COALESCE(completed_at, created_at) DESC, rowid DESC LIMIT 1",
+            rusqlite::params![
+                task_id,
+                thread_id,
+                exclude_attempt_id,
+                INVALID_MEDIA,
+                failure(INVALID_MEDIA).to_string()
+            ],
+            |row| row.get::<_, bool>(0),
+        )
+        .optional()
+    })?;
+    Ok(rejected == Some(true))
 }
 
 /// Match a standalone Google provider notice, never a substring of a reply.
