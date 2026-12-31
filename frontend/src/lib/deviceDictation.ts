@@ -26,7 +26,7 @@ function recognitionConstructor(): RecognitionConstructor | undefined {
 }
 
 export function deviceDictationAvailable(): boolean {
-	return window.isSecureContext && recognitionConstructor() !== undefined;
+	return typeof window !== 'undefined' && window.isSecureContext && recognitionConstructor() !== undefined;
 }
 
 const errorMessages: Record<string, string> = {
@@ -58,18 +58,27 @@ export function startDeviceDictation(handlers: {
 	recognition.lang = navigator.language;
 	recognition.continuous = true;
 	recognition.interimResults = true;
-	const finalSegments: string[] = [];
+	let finalTranscript = '';
+	let latestTranscript = '';
 	let cancelled = false;
 	let failed = false;
 	recognition.onstart = () => { if (!cancelled) handlers.onlistening(); };
 	recognition.onresult = (event) => {
-		let interim = '';
-		for (let index = event.resultIndex; index < event.results.length; index += 1) {
+		// Rebuild from the full session result list rather than appending from
+		// event.resultIndex, which browsers like Chrome Android / WebKit can
+		// repeat with resultIndex = 0 and would otherwise duplicate sentences.
+		const finals: string[] = [];
+		const interims: string[] = [];
+		for (let index = 0; index < event.results.length; index += 1) {
 			const result = event.results[index];
-			if (result.isFinal) finalSegments.push(result[0].transcript.trim());
-			else interim += result[0].transcript;
+			const segment = result[0]?.transcript?.trim() ?? '';
+			if (!segment) continue;
+			if (result.isFinal) finals.push(segment);
+			else interims.push(segment);
 		}
-		if (!cancelled) handlers.onprogress?.([...finalSegments, interim.trim()].filter(Boolean).join(' '));
+		finalTranscript = finals.join(' ');
+		latestTranscript = [...finals, ...interims].join(' ');
+		if (!cancelled) handlers.onprogress?.(latestTranscript);
 	};
 	recognition.onerror = (event) => {
 		// "aborted" follows our own cancel; "no-speech" is reported by onend below.
@@ -80,7 +89,9 @@ export function startDeviceDictation(handlers: {
 	// The browser also ends recognition by itself after a long silence.
 	recognition.onend = () => {
 		if (cancelled || failed) return;
-		const transcript = finalSegments.filter(Boolean).join(' ');
+		// Fall back to the latest interim text if stop() ended before the browser
+		// promoted the final spoken phrase to isFinal.
+		const transcript = finalTranscript || latestTranscript;
 		if (transcript) handlers.ontranscript(transcript);
 		else handlers.onerror(errorMessages['no-speech']);
 	};

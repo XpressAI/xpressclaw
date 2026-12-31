@@ -544,3 +544,96 @@ test('read aloud decodes and plays provider audio through the native browser aud
 	await expect(reply.getByRole('button', { name: 'Read aloud', exact: true })).toBeVisible();
 	await expect(reply.getByRole('alert')).toHaveCount(0);
 });
+
+test('device dictation does not duplicate repeated final segments and keeps unfinalized words on stop', async ({ page }) => {
+	await mockApi(page, { enabled: false });
+	await page.addInitScript(() => {
+		const scope = window as unknown as Record<string, unknown>;
+		delete scope.SpeechRecognition;
+		class CumulativeRecognition {
+			onstart: (() => void) | null = null;
+			onresult: ((event: unknown) => void) | null = null;
+			onerror: ((event: { error: string }) => void) | null = null;
+			onend: (() => void) | null = null;
+			start() {
+				queueMicrotask(() => {
+					this.onstart?.();
+					// Simulate Chrome Android / WebKit repeating resultIndex = 0 across results,
+					// plus an interim tail that is never promoted to isFinal before onend.
+					this.onresult?.({
+						resultIndex: 0,
+						results: [{ isFinal: true, 0: { transcript: 'first phrase' } }],
+					});
+					this.onresult?.({
+						resultIndex: 0,
+						results: [
+							{ isFinal: true, 0: { transcript: 'first phrase' } },
+							{ isFinal: false, 0: { transcript: 'second phrase' } },
+						],
+					});
+				});
+			}
+			stop() {
+				queueMicrotask(() => { this.onend?.(); });
+			}
+			abort() { queueMicrotask(() => { this.onend?.(); }); }
+		}
+		scope.webkitSpeechRecognition = CumulativeRecognition;
+	});
+	await page.goto('/conversations/voice-chat');
+	const draft = page.locator('textarea').first();
+	await page.getByRole('button', { name: 'Dictate message' }).click();
+	await expect(draft).toHaveValue('first phrase second phrase');
+	await page.getByRole('button', { name: 'Finish dictation' }).click();
+	// Only finalized text is kept when finals exist, without duplicating "first phrase".
+	await expect(draft).toHaveValue('first phrase');
+	await expect(page.getByRole('alert')).toHaveCount(0);
+});
+
+test('device dictation keeps interim words if the browser stops without finalizing them', async ({ page }) => {
+	await mockApi(page, { enabled: false });
+	await page.addInitScript(() => {
+		const scope = window as unknown as Record<string, unknown>;
+		delete scope.SpeechRecognition;
+		class InterimOnlyRecognition {
+			onstart: (() => void) | null = null;
+			onresult: ((event: unknown) => void) | null = null;
+			onerror: ((event: { error: string }) => void) | null = null;
+			onend: (() => void) | null = null;
+			start() {
+				queueMicrotask(() => {
+					this.onstart?.();
+					this.onresult?.({
+						resultIndex: 0,
+						results: [{ isFinal: false, 0: { transcript: 'quick note' } }],
+					});
+				});
+			}
+			stop() { queueMicrotask(() => { this.onend?.(); }); }
+			abort() { queueMicrotask(() => { this.onend?.(); }); }
+		}
+		scope.webkitSpeechRecognition = InterimOnlyRecognition;
+	});
+	await page.goto('/conversations/voice-chat');
+	const draft = page.locator('textarea').first();
+	await page.getByRole('button', { name: 'Dictate message' }).click();
+	await expect(draft).toHaveValue('quick note');
+	await page.getByRole('button', { name: 'Finish dictation' }).click();
+	await expect(draft).toHaveValue('quick note');
+	await expect(page.getByRole('alert')).toHaveCount(0);
+});
+
+test('speech settings validate blank API fields and disable test dictation on plain HTTP', async ({ page }) => {
+	await mockApi(page, { enabled: true });
+	await page.addInitScript(() => {
+		Object.defineProperty(window, 'isSecureContext', { configurable: true, value: false });
+	});
+	await page.goto('/settings/speech');
+	const tryBox = page.locator('[data-dictation-test]');
+	await expect(tryBox).toContainText('The microphone needs HTTPS or localhost');
+	await expect(tryBox.getByRole('button', { name: 'Dictate message' })).toBeDisabled();
+
+	await page.getByRole('textbox', { name: 'Transcription API base URL' }).fill('');
+	await page.getByRole('button', { name: 'Save API details' }).click();
+	await expect(page.getByRole('alert')).toContainText('Enter both the transcription API base URL and model');
+});

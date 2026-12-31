@@ -10,6 +10,8 @@
 
 	let config = $state<SpeechSettings | null>(null);
 	let choice = $state<DictationSource>('device');
+	let baseUrl = $state('');
+	let sttModel = $state('');
 	let deviceAvailable = $state(true);
 	// Browsers allow the microphone only on HTTPS or localhost, so a plain HTTP address
 	// such as a Tailscale or LAN IP cannot dictate with either option.
@@ -31,6 +33,8 @@
 			config = await settings.getSpeech();
 			speechSettings.set(config);
 			choice = dictationSource(config);
+			baseUrl = config.base_url;
+			sttModel = config.stt_model;
 		} catch (cause) {
 			error = cause instanceof Error ? cause.message : 'Could not load speech settings.';
 		}
@@ -58,9 +62,23 @@
 	}
 
 	async function saveService() {
-		if (!config || !config.base_url.trim() || !config.stt_model.trim()) return;
-		serviceSaved = await store({ enabled: true, base_url: config.base_url, stt_model: config.stt_model, ...(apiKey.trim() ? { api_key: apiKey.trim() } : {}) });
-		if (serviceSaved) apiKey = '';
+		if (!config) return;
+		if (!baseUrl.trim() || !sttModel.trim()) {
+			error = 'Enter both the transcription API base URL and model.';
+			return;
+		}
+		serviceSaved = await store({
+			enabled: true,
+			dictation_source: choice,
+			base_url: baseUrl,
+			stt_model: sttModel,
+			...(apiKey.trim() ? { api_key: apiKey.trim() } : {}),
+		});
+		if (serviceSaved && config) {
+			baseUrl = config.base_url;
+			sttModel = config.stt_model;
+			apiKey = '';
+		}
 	}
 
 	function serviceKeydown(event: KeyboardEvent) {
@@ -98,13 +116,13 @@
 		</label>
 		{#if choice === 'service' && config}
 			<div role="group" aria-label="API Access" class="mt-3 grid gap-2 pl-7 sm:grid-cols-2">
-				<input type="url" bind:value={config.base_url} onkeydown={serviceKeydown} oninput={() => serviceSaved = false} aria-label="Transcription API base URL" placeholder="https://api.openai.com/v1" class={field} />
-				<input maxlength="256" bind:value={config.stt_model} onkeydown={serviceKeydown} oninput={() => serviceSaved = false} aria-label="Transcription model" class={field} />
+				<input type="url" bind:value={baseUrl} onkeydown={serviceKeydown} oninput={() => serviceSaved = false} aria-label="Transcription API base URL" placeholder="https://api.openai.com/v1" class={field} />
+				<input maxlength="256" bind:value={sttModel} onkeydown={serviceKeydown} oninput={() => serviceSaved = false} aria-label="Transcription model" class={field} />
 				<input type="password" autocomplete="new-password" bind:value={apiKey} onkeydown={serviceKeydown} oninput={() => serviceSaved = false} aria-label="Transcription API key" placeholder={config.has_api_key ? 'Saved. Enter a new key to replace it' : 'API key'} class="{field} sm:col-span-2" />
 				<div class="flex items-center gap-2 sm:col-span-2">
 					<button type="button" onclick={() => void saveService()} disabled={saving} class="rounded-lg border border-border px-3 py-1.5 text-xs hover:bg-accent disabled:opacity-50">{saving ? 'Saving…' : 'Save API details'}</button>
 					{#if serviceSaved}<span role="status" class="text-xs text-emerald-500">Saved</span>{/if}
-					{#if config.has_api_key}<button type="button" onclick={() => void store({ api_key: '' })} class="ml-auto text-xs text-muted-foreground hover:text-foreground hover:underline">Remove saved key</button>{/if}
+					{#if config.has_api_key}<button type="button" disabled={saving} onclick={() => void store({ api_key: '' })} class="ml-auto text-xs text-muted-foreground hover:text-foreground hover:underline disabled:opacity-50">Remove saved key</button>{/if}
 				</div>
 			</div>
 		{/if}
@@ -115,7 +133,7 @@
 		<div data-dictation-row class="flex h-10 items-center justify-end gap-3 px-3 pb-1">
 			{#if tryHint}<span class="text-xs text-muted-foreground">{tryHint}</span>{/if}
 			{#key choice}
-				<DictationButton source={choice} bind:error={testError} live={{ get: () => sample, set: (value) => { sample = value; } }}
+				<DictationButton source={choice} disabled={!canTry} bind:error={testError} live={{ get: () => sample, set: (value) => { sample = value; } }}
 					ontranscript={(text) => { sample = sample.trimEnd() ? `${sample.trimEnd()} ${text}` : text; }} />
 			{/key}
 		</div>

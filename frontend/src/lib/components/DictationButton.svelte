@@ -36,15 +36,19 @@
 		const row = container?.closest<HTMLElement>('[data-dictation-row]');
 		if (!row || !container) return;
 		waveWidth = Math.max(0, container.getBoundingClientRect().left - row.getBoundingClientRect().left - 24);
+		const maxBars = Math.floor(waveWidth / waveBarPitch);
+		if (maxBars <= 0) return;
+		let acquired: MediaStream | undefined;
 		try {
-			const measured = recordingStream ?? await navigator.mediaDevices.getUserMedia({ audio: true });
+			const measured = recordingStream ?? (acquired = await navigator.mediaDevices.getUserMedia({ audio: true }));
 			if (current !== generation || (phase !== 'recording' && phase !== 'permission')) {
-				if (!recordingStream) measured.getTracks().forEach((track) => track.stop());
+				acquired?.getTracks().forEach((track) => track.stop());
 				return;
 			}
-			if (!recordingStream) meterStream = measured;
-			meter = startAudioLevel(measured, (level) => { wave = [...wave, level].slice(-Math.floor(waveWidth / waveBarPitch)); });
+			meter = startAudioLevel(measured, (level) => { wave = [...wave, level].slice(-maxBars); });
+			if (acquired) meterStream = acquired;
 		} catch {
+			acquired?.getTracks().forEach((track) => track.stop());
 			// No wave; dictation itself is unaffected.
 		}
 	}
@@ -163,7 +167,15 @@
 
 	// Enter finishes dictation. It is caught before the composer sees it, so it does not also send.
 	function finishOnEnter(event: KeyboardEvent) {
-		if (phase !== 'recording' || event.key !== 'Enter' || event.shiftKey) return;
+		if (
+			phase !== 'recording' ||
+			event.key !== 'Enter' ||
+			event.shiftKey ||
+			event.ctrlKey ||
+			event.metaKey ||
+			event.altKey ||
+			event.isComposing
+		) return;
 		event.preventDefault();
 		event.stopPropagation();
 		finish();
