@@ -74,15 +74,66 @@
 		return prefix.trimEnd();
 	}
 
-	function unabsorbedSuffix(text: string, absorbed: string): string {
+	const isWordContinuation = (left: string, right: string) =>
+		/[\p{Script=Latin}\p{Script=Cyrillic}\p{Script=Greek}\p{N}]$/u.test(left) &&
+		/^[\p{Script=Latin}\p{Script=Cyrillic}\p{Script=Greek}\p{N}]/u.test(right);
+
+	const stripLeadingSeparators = (value: string) => value.replace(/^[\s,.;:!?。、！？]+/, '').trim();
+
+	function tokenizeWords(text: string): { norm: string; end: number }[] {
+		const tokens: { norm: string; end: number }[] = [];
+		for (const match of text.matchAll(/[\p{L}\p{N}]+(?:['’][\p{L}\p{N}]+)*/gu)) {
+			const start = match.index ?? 0;
+			tokens.push({ norm: match[0].toLowerCase().replaceAll('’', "'"), end: start + match[0].length });
+		}
+		return tokens;
+	}
+
+	function unabsorbedSuffix(text: string, absorbed: string, draft: string): string {
 		if (!absorbed) return text;
 		if (!text) return '';
 		const lowerText = text.toLowerCase();
 		const lowerAbsorbed = absorbed.toLowerCase();
-		if (lowerText === lowerAbsorbed || !lowerText.startsWith(lowerAbsorbed)) return '';
-		const rest = text.slice(absorbed.length);
-		if (!/^[\s,.;:!?]/.test(rest)) return '';
-		return rest.replace(/^[\s,.;:!?]+/, '').trim();
+		if (lowerText === lowerAbsorbed) return '';
+		const textTokens = tokenizeWords(text);
+		const draftTokens = tokenizeWords(draft);
+		let overlap = 0;
+		const maxOverlap = Math.min(draftTokens.length, textTokens.length);
+		for (let size = maxOverlap; size >= 1; size -= 1) {
+			let matches = true;
+			for (let index = 0; index < size; index += 1) {
+				if (draftTokens[draftTokens.length - size + index].norm !== textTokens[index].norm) {
+					matches = false;
+					break;
+				}
+			}
+			if (matches) {
+				overlap = size;
+				break;
+			}
+		}
+		const overlapEnd = overlap > 0 ? textTokens[overlap - 1].end : 0;
+		if (lowerText.startsWith(lowerAbsorbed)) {
+			const rest = text.slice(absorbed.length);
+			if (!isWordContinuation(absorbed, rest)) {
+				const cut = Math.max(absorbed.length, overlapEnd);
+				return stripLeadingSeparators(text.slice(cut));
+			}
+		}
+		if (!textTokens.length) return '';
+		const absorbedTokens = tokenizeWords(absorbed);
+		let absorbedCommon = 0;
+		while (
+			absorbedCommon < absorbedTokens.length &&
+			absorbedCommon < textTokens.length &&
+			absorbedTokens[absorbedCommon].norm === textTokens[absorbedCommon].norm
+		) {
+			absorbedCommon += 1;
+		}
+		const skip = overlap > absorbedCommon ? overlap : absorbedTokens.length;
+		if (skip <= 0) return text;
+		if (skip >= textTokens.length) return '';
+		return stripLeadingSeparators(text.slice(textTokens[skip - 1].end));
 	}
 
 	function applyLiveTranscript(text: string) {
@@ -99,7 +150,7 @@
 				lastTail = '';
 			}
 		}
-		const tail = unabsorbedSuffix(text, absorbedTranscript);
+		const tail = unabsorbedSuffix(text, absorbedTranscript, draftBefore);
 		const next = joinDraft(draftBefore, tail);
 		lastTranscript = text;
 		lastTail = tail;

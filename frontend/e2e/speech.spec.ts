@@ -773,6 +773,47 @@ test('manual edits during live device dictation are preserved across progress, f
 	});
 	await expect(page.getByRole('alert')).toContainText('Speech recognition could not be reached');
 	await expect(draft).toHaveValue('Second note edited manually');
+
+	// Correcting an interim mishearing ("turn write" -> "turn right!") must keep
+	// receiving subsequent words even when recognition later revises the absorbed phrase.
+	await draft.fill('');
+	await page.getByRole('button', { name: 'Dictate message' }).click();
+	await expect(draft).toHaveValue('spoken on');
+	await page.evaluate(() => {
+		const rec = (window as unknown as { __editableRecognition?: { onresult?: (event: unknown) => void } }).__editableRecognition;
+		rec?.onresult?.({ resultIndex: 0, results: [{ isFinal: false, 0: { transcript: 'turn write' } }] });
+	});
+	await expect(draft).toHaveValue('turn write');
+	await draft.fill('turn right!');
+	await page.evaluate(() => {
+		const rec = (window as unknown as { __editableRecognition?: { onresult?: (event: unknown) => void } }).__editableRecognition;
+		rec?.onresult?.({ resultIndex: 0, results: [{ isFinal: false, 0: { transcript: 'turn right at the next street then stop' } }] });
+	});
+	await expect(draft).toHaveValue('turn right! at the next street then stop');
+	await page.evaluate(() => {
+		const rec = (window as unknown as { __editableRecognition?: { onresult?: (event: unknown) => void; onend?: () => void } }).__editableRecognition;
+		rec?.onresult?.({ resultIndex: 0, results: [{ isFinal: true, 0: { transcript: 'turn right at the next street then stop now' } }] });
+		rec?.onend?.();
+	});
+	await expect(draft).toHaveValue('turn right! at the next street then stop now');
+
+	// Revising a multi-word absorbed phrase to fewer tokens ("two hundred" -> "200")
+	// must not drop the first newly spoken word after the revised phrase.
+	await draft.fill('');
+	await page.getByRole('button', { name: 'Dictate message' }).click();
+	await expect(draft).toHaveValue('spoken on');
+	await page.evaluate(() => {
+		const rec = (window as unknown as { __editableRecognition?: { onresult?: (event: unknown) => void } }).__editableRecognition;
+		rec?.onresult?.({ resultIndex: 0, results: [{ isFinal: false, 0: { transcript: 'two hundred' } }] });
+	});
+	await expect(draft).toHaveValue('two hundred');
+	await draft.fill('200');
+	await page.evaluate(() => {
+		const rec = (window as unknown as { __editableRecognition?: { onresult?: (event: unknown) => void; onend?: () => void } }).__editableRecognition;
+		rec?.onresult?.({ resultIndex: 0, results: [{ isFinal: true, 0: { transcript: '200 dollars please' } }] });
+		rec?.onend?.();
+	});
+	await expect(draft).toHaveValue('200 dollars please');
 });
 
 test('Enter only finishes dictation inside the originating composer', async ({ page }) => {
