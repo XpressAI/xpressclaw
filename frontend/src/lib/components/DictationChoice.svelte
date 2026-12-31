@@ -128,8 +128,8 @@
 		{/if}
 	</div>
 
-	<div data-dictation-test class="ai-card overflow-hidden focus-within:ring-1 focus-within:ring-primary/35">
-		<textarea bind:value={sample} rows="2" aria-label="Dictation test" placeholder="Try it. Press the microphone and speak." class="block w-full resize-none bg-transparent px-3 pb-1 pt-2.5 text-sm text-foreground placeholder:text-muted-foreground focus:outline-none"></textarea>
+	<div data-dictation-test data-dictation-composer class="ai-card overflow-hidden focus-within:ring-1 focus-within:ring-primary/35">
+		<textarea data-dictation-input bind:value={sample} rows="2" aria-label="Dictation test" placeholder="Try it. Press the microphone and speak." class="block w-full resize-none bg-transparent px-3 pb-1 pt-2.5 text-sm text-foreground placeholder:text-muted-foreground focus:outline-none"></textarea>
 		<div data-dictation-row class="flex h-10 items-center justify-end gap-3 px-3 pb-1">
 			{#if tryHint}<span class="text-xs text-muted-foreground">{tryHint}</span>{/if}
 			{#key choice}

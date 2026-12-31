@@ -1,5 +1,5 @@
 <script lang="ts">
-	import { onMount, onDestroy } from 'svelte';
+	import { onMount, onDestroy, tick } from 'svelte';
 	import { preparePcmRecording } from '$lib/pcmRecording';
 	import { isTauri } from '@tauri-apps/api/core';
 	import { Mic, Square, X, LoaderCircle } from '@lucide/svelte';
@@ -18,14 +18,19 @@
 	let device: DeviceDictation | undefined;
 	// True while device dictation is writing into the caller's draft.
 	let writingDraft = $state(false);
-	// The draft as it was when dictation started.
+	// The draft as it was when dictation started (or after a manual edit).
 	let draftBefore = '';
+	let absorbedTranscript = '';
+	let lastTranscript = '';
+	let lastTail = '';
+	let lastWrittenDraft = '';
 	let meter: AudioLevelMeter | undefined;
 	// Recent voice levels (0 to 1), oldest first, drawn as the scrolling wave. Empty when not listening.
 	let wave = $state<number[]>([]);
 	// The wave covers the composer's toolbar row to the left of the button. The row is
 	// the nearest ancestor marked data-dictation-row; without one no wave is drawn.
 	let container = $state<HTMLElement>();
+	let actionButton = $state<HTMLButtonElement>();
 	let waveWidth = $state(0);
 	const waveBarPitch = 5;
 	// Device dictation records inside the browser, so the wave needs its own microphone stream.
@@ -60,7 +65,56 @@
 		meterStream = undefined;
 		wave = [];
 	}
-	const appended = (text: string) => !text ? draftBefore : draftBefore.trimEnd() ? `${draftBefore.trimEnd()} ${text}` : text;
+	const joinDraft = (base: string, text: string) => !text ? base : base.trimEnd() ? `${base.trimEnd()} ${text}` : text;
+
+	function extractEditedPrefix(current: string, tail: string): string | null {
+		if (!tail || !current.endsWith(tail)) return null;
+		const prefix = current.slice(0, current.length - tail.length);
+		if (prefix && !/\s$/.test(prefix)) return null;
+		return prefix.trimEnd();
+	}
+
+	function unabsorbedSuffix(text: string, absorbed: string): string {
+		if (!absorbed) return text;
+		if (!text) return '';
+		const lowerText = text.toLowerCase();
+		const lowerAbsorbed = absorbed.toLowerCase();
+		if (lowerText === lowerAbsorbed || !lowerText.startsWith(lowerAbsorbed)) return '';
+		const rest = text.slice(absorbed.length);
+		if (!/^[\s,.;:!?]/.test(rest)) return '';
+		return rest.replace(/^[\s,.;:!?]+/, '').trim();
+	}
+
+	function applyLiveTranscript(text: string) {
+		const current = live.get();
+		if (current !== lastWrittenDraft) {
+			const editedPrefix = extractEditedPrefix(current, lastTail);
+			if (editedPrefix !== null) {
+				draftBefore = editedPrefix;
+			} else {
+				// User edited inside or after the dictated tail; keep their draft as the base
+				// and absorb what was already recognized so it is not overwritten or duplicated.
+				draftBefore = current;
+				absorbedTranscript = lastTranscript;
+				lastTail = '';
+			}
+		}
+		const tail = unabsorbedSuffix(text, absorbedTranscript);
+		const next = joinDraft(draftBefore, tail);
+		lastTranscript = text;
+		lastTail = tail;
+		lastWrittenDraft = next;
+		if (next !== current) live.set(next);
+	}
+
+	function restoreActionFocus(current: number) {
+		void tick().then(() => {
+			if (current !== generation || phase !== 'recording') return;
+			if (!document.activeElement || document.activeElement === document.body) {
+				actionButton?.focus({ preventScroll: true });
+			}
+		});
+	}
 	const useService = $derived(Boolean($speechSettings?.enabled) && (source === 'service' || (source === 'auto' && (dictationSource($speechSettings) === 'service' || !deviceAvailable))));
 	const available = $derived(useService || (source !== 'service' && deviceAvailable));
 	let recorder: MediaRecorder | undefined;
@@ -93,7 +147,7 @@
 		recorder = undefined;
 		pcm?.cancel();
 		pcm = undefined;
-		if (device && restoreDraft) live.set(draftBefore);
+		if (device && restoreDraft && live.get() === lastWrittenDraft) live.set(draftBefore);
 		device?.cancel();
 		device = undefined;
 		writingDraft = false;
@@ -138,6 +192,10 @@
 		const current = ++generation;
 		phase = 'permission';
 		draftBefore = live.get();
+		absorbedTranscript = '';
+		lastTranscript = '';
+		lastTail = '';
+		lastWrittenDraft = draftBefore;
 		writingDraft = true;
 		const settle = (apply: () => void) => {
 			if (current !== generation) return;
@@ -154,15 +212,30 @@
 					if (current !== generation) return;
 					phase = 'recording';
 					timer = setTimeout(finish, 5 * 60 * 1000);
+					restoreActionFocus(current);
 					void startMeter(current);
 				},
-				onprogress: (text) => { if (current === generation) live.set(appended(text)); },
-				ontranscript: (text) => settle(() => live.set(appended(text))),
-				onerror: (message) => settle(() => { live.set(draftBefore); error = message; }),
+				onprogress: (text) => { if (current === generation) applyLiveTranscript(text); },
+				ontranscript: (text) => settle(() => applyLiveTranscript(text)),
+				onerror: (message) => settle(() => {
+					if (live.get() === lastWrittenDraft) live.set(draftBefore);
+					error = message;
+				}),
 			});
 		} catch (cause) {
 			settle(() => { error = cause instanceof Error ? cause.message : 'Speech recognition is unavailable in this browser.'; });
 		}
+	}
+
+	function isOwnEnterTarget(target: EventTarget | null): boolean {
+		if (!(target instanceof HTMLElement)) return false;
+		if (target === actionButton) return true;
+		const composer = container?.closest<HTMLElement>('[data-dictation-composer]')
+			?? container?.closest<HTMLElement>('[data-dictation-row]')?.parentElement;
+		if (!composer?.contains(target)) return false;
+		const markedInput = composer.querySelector<HTMLElement>('[data-dictation-input]');
+		if (markedInput) return target === markedInput;
+		return target instanceof HTMLTextAreaElement;
 	}
 
 	// Enter finishes dictation. It is caught before the composer sees it, so it does not also send.
@@ -170,11 +243,14 @@
 		if (
 			phase !== 'recording' ||
 			event.key !== 'Enter' ||
+			event.repeat ||
 			event.shiftKey ||
 			event.ctrlKey ||
 			event.metaKey ||
 			event.altKey ||
-			event.isComposing
+			event.isComposing ||
+			event.keyCode === 229 ||
+			!isOwnEnterTarget(event.target)
 		) return;
 		event.preventDefault();
 		event.stopPropagation();
@@ -237,6 +313,7 @@
 			}
 			phase = 'recording';
 			timer = setTimeout(finish, 5 * 60 * 1000);
+			restoreActionFocus(current);
 			void startMeter(current, acquired);
 		} catch (cause) {
 			if (current !== generation) return;
@@ -271,6 +348,7 @@
 			<button type="button" onclick={() => cancel(true)} aria-label="Cancel dictation" title="Cancel dictation" class="rounded p-1 text-muted-foreground hover:text-foreground"><X size={14} /></button>
 		{/if}
 		<button
+			bind:this={actionButton}
 			type="button"
 			onclick={() => phase === 'recording' ? finish() : start()}
 			disabled={disabled || phase === 'permission' || phase === 'transcribing'}

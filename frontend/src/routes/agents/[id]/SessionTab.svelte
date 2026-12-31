@@ -343,7 +343,7 @@
 
 	{#if overview}
 		{@const projectStatus = statusMeta(overview.session.status)}
-		<section class="overflow-hidden rounded-2xl border border-border bg-card shadow-sm">
+		<section data-dictation-composer class="overflow-hidden rounded-2xl border border-border bg-card shadow-sm">
 			<div class="flex flex-col gap-3 border-b border-border px-4 py-3 sm:flex-row sm:items-center sm:justify-between">
 				<div class="flex items-center gap-2 text-sm font-medium {projectStatus.text}">
 					<span class="h-2.5 w-2.5 rounded-full {projectStatus.dot}"></span>
@@ -354,7 +354,7 @@
 					{#if overview.queued_attempts.length > 0} · {overview.queued_attempts.length} queued{/if}
 				</div>
 			</div>
-			<textarea bind:this={composerInput} bind:value={message} onkeydown={handleKeydown} onpaste={handlePaste} rows="4" placeholder="Send work or ask a question…" class="w-full resize-y bg-transparent px-5 pb-3 pt-5 text-sm leading-relaxed outline-none placeholder:text-muted-foreground"></textarea>
+			<textarea bind:this={composerInput} data-dictation-input bind:value={message} onkeydown={handleKeydown} onpaste={handlePaste} rows="4" placeholder="Send work or ask a question…" class="w-full resize-y bg-transparent px-5 pb-3 pt-5 text-sm leading-relaxed outline-none placeholder:text-muted-foreground"></textarea>
 			<DictationError bind:message={dictationError} />
 			<ImageAttachmentPreviews attachments={imagePreviews} onremove={(index) => (imageAttachments = imageAttachments.filter((_, itemIndex) => itemIndex !== index))} />
 			<div data-dictation-row class="flex flex-col gap-3 px-4 pb-4 sm:flex-row sm:items-center sm:justify-between">

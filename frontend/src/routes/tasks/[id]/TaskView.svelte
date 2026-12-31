@@ -3919,7 +3919,7 @@
 						{:else if !activeAgentId}
 							<div class="text-xs text-muted-foreground mb-2">Assign an agent before sending a message</div>
 						{/if}
-						<div bind:this={composerEl} class="ai-card relative transition-all focus-within:ring-1 focus-within:ring-primary/35">
+						<div bind:this={composerEl} data-dictation-composer class="ai-card relative transition-all focus-within:ring-1 focus-within:ring-primary/35">
 							{#if slashMenuOpen}
 								<div class="ai-raised absolute bottom-full left-0 right-0 z-40 mb-2 max-h-72 overflow-y-auto p-1.5 sm:right-auto sm:w-96">
 									{#if filteredCommands.length > 0}
@@ -4004,6 +4004,7 @@
 							<textarea
 								bind:this={composerInput}
 								id="task-message-input-{taskId}"
+								data-dictation-input
 								bind:value={messageInput}
 								oninput={handleMessageInput}
 								onfocus={() => (messageInputFocused = true)}

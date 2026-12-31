@@ -748,7 +748,7 @@
 					</div></div>
 
 					<div class="shrink-0 border-t border-border bg-background p-3 sm:p-4">
-						<div data-conversation-composer class="ai-card mx-auto max-w-4xl focus-within:ring-1 focus-within:ring-ring/40">
+						<div data-conversation-composer data-dictation-composer class="ai-card mx-auto max-w-4xl focus-within:ring-1 focus-within:ring-ring/40">
 							<div class="flex flex-wrap gap-1 px-3 pt-2">
 								{#each participantAgents as agent}
 									<button type="button" onclick={() => mention(agent)} class="rounded-full bg-muted px-2 py-1 text-[10px] text-muted-foreground hover:text-foreground">@{agent.title || agent.name}</button>
@@ -768,7 +768,7 @@
 									{/each}
 								</div>
 							{/if}
-							<textarea bind:this={composerInput} bind:value={content} onkeydown={handleKeydown} onpaste={handlePaste} oncompositionstart={() => (composing = true)} oncompositionend={() => (composing = false)} rows="3" placeholder="Message #{conversation.title || 'conversation'}…" class="block max-h-[min(9rem,calc(var(--workspace-pane-height,var(--workspace-viewport-height,100dvh))/4))] w-full resize-none bg-transparent px-3.5 py-2.5 text-sm outline-none"></textarea>
+							<textarea bind:this={composerInput} data-dictation-input bind:value={content} onkeydown={handleKeydown} onpaste={handlePaste} oncompositionstart={() => (composing = true)} oncompositionend={() => (composing = false)} rows="3" placeholder="Message #{conversation.title || 'conversation'}…" class="block max-h-[min(9rem,calc(var(--workspace-pane-height,var(--workspace-viewport-height,100dvh))/4))] w-full resize-none bg-transparent px-3.5 py-2.5 text-sm outline-none"></textarea>
 							<DictationError bind:message={dictationError} />
 							{#if attachmentError}<div class="px-3.5 pb-2 text-xs text-destructive" role="alert">{attachmentError}</div>{/if}
 							<div data-dictation-row class="flex items-center justify-between px-2 pb-2">

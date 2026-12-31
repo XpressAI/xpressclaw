@@ -714,3 +714,87 @@ test('switching task threads while device dictation is listening does not overwr
 	await page.getByRole('tab', { name: 'Main' }).click();
 	await expect(draft).toHaveValue('Main prefix main thread speech');
 });
+
+test('manual edits during live device dictation are preserved across progress, finalization, and errors', async ({ page }) => {
+	await mockApi(page, { enabled: false });
+	await page.addInitScript(() => {
+		const scope = window as unknown as Record<string, unknown>;
+		delete scope.SpeechRecognition;
+		class EditableRecognition {
+			onstart: (() => void) | null = null;
+			onresult: ((event: unknown) => void) | null = null;
+			onerror: ((event: { error: string }) => void) | null = null;
+			onend: (() => void) | null = null;
+			start() {
+				scope.__editableRecognition = this;
+				queueMicrotask(() => {
+					this.onstart?.();
+					this.onresult?.({ resultIndex: 0, results: [{ isFinal: false, 0: { transcript: 'spoken on' } }] });
+				});
+			}
+			stop() {
+				queueMicrotask(() => {
+					this.onresult?.({ resultIndex: 0, results: [{ isFinal: true, 0: { transcript: 'spoken on the device' } }] });
+					this.onend?.();
+				});
+			}
+			abort() { queueMicrotask(() => { this.onerror?.({ error: 'aborted' }); this.onend?.(); }); }
+		}
+		scope.webkitSpeechRecognition = EditableRecognition;
+	});
+	await page.goto('/conversations/voice-chat');
+	const draft = page.locator('textarea').first();
+	await draft.fill('Typed');
+	await page.getByRole('button', { name: 'Dictate message' }).click();
+	await expect(draft).toHaveValue('Typed spoken on');
+
+	// Edit the prefix before the live tail; subsequent recognition keeps the edited prefix.
+	await draft.fill('Edited spoken on');
+	await page.evaluate(() => {
+		const rec = (window as unknown as { __editableRecognition?: { onresult?: (event: unknown) => void } }).__editableRecognition;
+		rec?.onresult?.({ resultIndex: 0, results: [{ isFinal: false, 0: { transcript: 'spoken on the' } }] });
+	});
+	await expect(draft).toHaveValue('Edited spoken on the');
+
+	// Edit inside/after the live tail; finalization appends only new words after the edit.
+	await draft.fill('Edited spoken on the!');
+	await page.getByRole('button', { name: 'Finish dictation' }).click();
+	await expect(draft).toHaveValue('Edited spoken on the! device');
+
+	// Start another dictation, manually edit the draft, and trigger a recognition error;
+	// the manual edit must not be reverted.
+	await draft.fill('Second note');
+	await page.getByRole('button', { name: 'Dictate message' }).click();
+	await expect(draft).toHaveValue('Second note spoken on');
+	await draft.fill('Second note edited manually');
+	await page.evaluate(() => {
+		const rec = (window as unknown as { __editableRecognition?: { onerror?: (event: { error: string }) => void } }).__editableRecognition;
+		rec?.onerror?.({ error: 'network' });
+	});
+	await expect(page.getByRole('alert')).toContainText('Speech recognition could not be reached');
+	await expect(draft).toHaveValue('Second note edited manually');
+});
+
+test('Enter only finishes dictation inside the originating composer', async ({ page }) => {
+	const state = await mockApi(page, { enabled: false });
+	await mockDeviceRecognition(page);
+	await page.goto('/settings/speech');
+	const tryBox = page.locator('[data-dictation-test]');
+	const tryInput = tryBox.getByRole('textbox', { name: 'Dictation test' });
+	await tryBox.getByRole('button', { name: 'Dictate message' }).click();
+	await expect(tryBox.getByRole('button', { name: 'Finish dictation' })).toBeVisible();
+	await expect(tryInput).toHaveValue('spoken on');
+
+	// Pressing Enter in an unrelated form input outside the recording composer must keep
+	// dictation running and let the focused form handle Enter normally.
+	const voiceInput = page.getByLabel('Voice', { exact: true });
+	await voiceInput.fill('custom-voice');
+	await voiceInput.press('Enter');
+	await expect.poll(() => state.saved.at(-1)?.voice).toBe('custom-voice');
+	await expect(tryBox.getByRole('button', { name: 'Finish dictation' })).toBeVisible();
+
+	// Pressing Enter inside the recording composer's own textarea finishes dictation.
+	await tryInput.press('Enter');
+	await expect(tryInput).toHaveValue('spoken on the device');
+	await expect(tryBox.getByRole('button', { name: 'Dictate message' })).toBeVisible();
+});

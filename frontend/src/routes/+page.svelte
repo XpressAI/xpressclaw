@@ -534,7 +534,7 @@
 					</div>
 
 					<div>
-						<div data-new-work-composer class="ai-card relative z-10 overflow-hidden transition-all focus-within:ring-1 focus-within:ring-primary/35">
+						<div data-new-work-composer data-dictation-composer class="ai-card relative z-10 overflow-hidden transition-all focus-within:ring-1 focus-within:ring-primary/35">
 							{#if composerMode === 'workflow'}
 								{#if compatibleWorkflows.length > 0}
 									<div class="flex items-start gap-2 px-4 pb-2 pt-3">
@@ -554,6 +554,7 @@
 
 									{#if workflowGoalInput}
 										<textarea
+											data-dictation-input
 											value={message}
 											oninput={(event) => setWorkflowInputValue('goal', workflowGoalInput, event.currentTarget.value)}
 											onkeydown={handleKeydown}
@@ -610,6 +611,7 @@
 								{/if}
 							{:else}
 								<textarea
+									data-dictation-input
 									bind:value={message}
 									onkeydown={handleKeydown}
 									oncompositionstart={() => (composing = true)}
@@ -655,7 +657,7 @@
 									<div class="flex-1"></div>
 								{/if}
 								{#if composerMode === 'agent' || workflowGoalInput}
-									{#key composerMode + selectedWorkflow}<DictationButton bind:error={dictationError} disabled={sending} live={{ get: () => message, set: (value) => {
+									{#key `${composerMode}:${selectedWorkflow}`}<DictationButton bind:error={dictationError} disabled={sending} live={{ get: () => message, set: (value) => {
 										if (composerMode === 'workflow' && workflowGoalInput) setWorkflowInputValue('goal', workflowGoalInput, value);
 										else message = value;
 									} }} ontranscript={(text) => {
